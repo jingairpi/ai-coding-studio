@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { PrismaClient } from "@prisma/client";
 import type { CodeFile, Rubric } from "@ais/shared";
+import { encryptSecret } from "@ais/ai";
 
 const prisma = new PrismaClient();
 
@@ -485,6 +486,29 @@ async function main() {
       maxOutputTokens: 2048,
       inputCostPer1k: 0.001,
       outputCostPer1k: 0.002,
+      enabled: true,
+    },
+  });
+
+  await prisma.modelProfile.upsert({
+    where: { name: "Ollama Qwen2.5-Coder 14B (Local)" },
+    update: {
+      baseUrl: "http://127.0.0.1:11434/v1",
+      modelId: "qwen2.5-coder:14b",
+      enabled: true,
+    },
+    create: {
+      name: "Ollama Qwen2.5-Coder 14B (Local)",
+      provider: "OPENAI_COMPATIBLE",
+      modelId: "qwen2.5-coder:14b",
+      roleScope: "BOTH",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      encryptedApiKey: encryptSecret("ollama"),
+      maskedKeyHint: "olla...lama",
+      temperature: 0.2,
+      maxOutputTokens: 4096,
+      inputCostPer1k: 0,
+      outputCostPer1k: 0,
       enabled: true,
     },
   });
