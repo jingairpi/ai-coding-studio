@@ -36,6 +36,7 @@ const ExerciseManifestSchema = z.object({
       })
     )
     .default([]),
+  hiddenTestPhases: z.record(z.string(), z.string().min(1)).default({}),
 });
 
 async function readFilesRecursive(dir: string, rootDir = dir): Promise<Array<{ rel: string; content: string }>> {
@@ -113,11 +114,16 @@ async function main() {
     }));
 
     const hiddenRaw = await readFilesRecursive(path.join(folder, "tests/hidden"));
-    const hiddenTests: CodeFile[] = hiddenRaw.map((f) => ({
-      path: sanitizeWorkspacePath(`tests/${f.rel}`),
-      content: f.content,
-      readOnly: true,
-    }));
+    const hiddenTests: CodeFile[] = hiddenRaw.map((f) => {
+      const mappedPhase =
+        manifest.hiddenTestPhases[f.rel] ?? manifest.hiddenTestPhases[`tests/${f.rel}`];
+      return {
+        path: sanitizeWorkspacePath(`tests/${f.rel}`),
+        content: f.content,
+        readOnly: true,
+        ...(mappedPhase ? { phaseId: mappedPhase } : {}),
+      };
+    });
 
     const hiddenPhases: HiddenPhase[] = [];
     for (const ph of manifest.hiddenPhases) {

@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { executeInSandbox, parseGoTestJsonOutput } from "../src/index.ts";
+import {
+  buildGoExactTestRegex,
+  executeInSandbox,
+  isDockerInfraFailure,
+  parseGoTestJsonOutput,
+} from "../src/index.ts";
 
 describe("packages/sandbox — execution & security isolation", () => {
   it("runs Python unit tests and parses pass/fail cases", async () => {
@@ -194,6 +199,74 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(res.status).toBe("PASSED");
     expect(res.passedCount).toBe(1);
     expect(res.totalCount).toBe(1);
+
+    // Zero-match exact filter must NOT fuzzy-match another test and must return ERROR
+    const zeroRes = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      testNameFilter: "test_nonexistent_case",
+      workspaceFiles: [{ path: "calc.py", content: "def add(a, b): return a + b\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/test_calc.py",
+          content: [
+            "import unittest",
+            "from calc import add",
+            "class TestCalc(unittest.TestCase):",
+            "    def test_add(self): self.assertEqual(add(1, 2), 3)",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(zeroRes.status).toBe("ERROR");
+    expect(zeroRes.totalCount).toBe(0);
+    expect(zeroRes.stderr).toContain("No test matched exact filter");
+  });
+
+  it("matches exact single TypeScript test and rejects zero-match without false file-level pass", async () => {
+    const tsFiles = [
+      {
+        path: "math.ts",
+        content: "export function add(a: number, b: number): number { return a + b; }\n",
+        readOnly: false,
+      },
+    ];
+    const tsTests = [
+      {
+        path: "tests/math.test.ts",
+        content: [
+          'import test from "node:test";',
+          'import assert from "node:assert/strict";',
+          'import { add } from "../math.ts";',
+          'test("add", () => { assert.equal(add(1, 2), 3); });',
+          'test("add_many", () => { assert.fail("should not run"); });',
+        ].join("\n"),
+        readOnly: true,
+      },
+    ];
+
+    const exactRes = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "add",
+      workspaceFiles: tsFiles,
+      testFiles: tsTests,
+    });
+    expect(exactRes.status).toBe("PASSED");
+    expect(exactRes.passedCount).toBe(1);
+    expect(exactRes.totalCount).toBe(1);
+
+    const zeroTsRes = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "nonexistent_ts_case",
+      workspaceFiles: tsFiles,
+      testFiles: tsTests,
+    });
+    expect(zeroTsRes.status).toBe("ERROR");
+    expect(zeroTsRes.totalCount).toBe(0);
+    expect(zeroTsRes.stderr).toContain("No test matched exact filter");
   });
 
   it("blocks forged static result marker printed by candidate code", async () => {
@@ -238,9 +311,40 @@ describe("packages/sandbox — execution & security isolation", () => {
       });
       expect(res.status).toBe("UNAVAILABLE");
       expect(res.stderr).toContain("SANDBOX_REQUIRE_DOCKER");
+      expect(isDockerInfraFailure(125)).toBe(true);
+      expect(isDockerInfraFailure(126)).toBe(true);
+      expect(isDockerInfraFailure(127)).toBe(true);
+      expect(isDockerInfraFailure(1)).toBe(false);
+      expect(buildGoExactTestRegex("TestAdd/case")).toBe("^TestAdd$/^case$");
     } finally {
       if (prev === undefined) delete process.env.SANDBOX_REQUIRE_DOCKER;
       else process.env.SANDBOX_REQUIRE_DOCKER = prev;
     }
+  });
+
+  it("reports Python failing subTest as FAILED instead of false PASSED", async () => {
+    const res = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "calc.py", content: "def add(a, b): return a + b\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/test_sub.py",
+          content: [
+            "import unittest",
+            "from calc import add",
+            "class TestSub(unittest.TestCase):",
+            "    def test_cases(self):",
+            "        for a, b, exp in [(1, 2, 3), (2, 2, 99)]:",
+            "            with self.subTest(a=a, b=b):",
+            "                self.assertEqual(add(a, b), exp)",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(res.status).toBe("FAILED");
+    expect(res.passedCount).toBe(0);
+    expect(res.totalCount).toBe(1);
   });
 });

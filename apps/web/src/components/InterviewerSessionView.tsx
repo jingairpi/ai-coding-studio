@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Bot,
@@ -47,6 +47,7 @@ interface SessionDetail {
   candidateName: string;
   candidateEmail: string;
   status: string;
+  evaluationEpoch: number;
   inviteToken: string;
   hasCandidateBinding: boolean;
   candidateOnline: boolean;
@@ -122,6 +123,7 @@ interface SessionDetail {
   }>;
   evaluation: {
     id: string;
+    evaluationEpoch?: number;
     status: string;
     errorMessage: string | null;
     deterministicMetrics: Record<string, number | boolean>;
@@ -130,8 +132,9 @@ interface SessionDetail {
       score: number;
       rationale: string;
       evidenceRefs: string[];
+      insufficientEvidence?: boolean;
     }>;
-    aiWeightedScore: number;
+    aiWeightedScore: number | null;
     aiSummary: string;
     aiStrengths: string[];
     aiRisks: string[];
@@ -165,6 +168,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
   const [controlFeedback, setControlFeedback] = useState<string | null>(null);
 
   const [overrides, setOverrides] = useState<Record<string, { score: number; note: string }>>({});
+  const lastEvalKeyRef = useRef<string | null>(null);
   const [interviewerSummary, setInterviewerSummary] = useState("");
   const [decision, setDecision] = useState("HIRE");
   const [decisionRationale, setDecisionRationale] = useState("");
@@ -180,21 +184,19 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
       if (prev && s.files.some((f) => f.path === prev)) return prev;
       return s.files.find((f) => !f.readOnly)?.path ?? s.files[0]?.path ?? "";
     });
-    if (s.evaluation && s.evaluation.status === "COMPLETED") {
-      setOverrides((prev) => {
-        if (Object.keys(prev).length > 0) return prev;
+    if (!s.evaluation) {
+      lastEvalKeyRef.current = null;
+      setOverrides({});
+    } else {
+      const evalKey = `${s.evaluation.id}:${s.evaluation.evaluationEpoch ?? 0}:${s.evaluation.status}`;
+      if (lastEvalKeyRef.current !== evalKey) {
+        lastEvalKeyRef.current = evalKey;
         const init: Record<string, { score: number; note: string }> = {};
-        for (const d of s.evaluation!.aiDimensionScores) {
-          const existingOv = s.evaluation!.interviewerOverrides.find(
-            (o) => o.dimensionKey === d.dimensionKey
-          );
-          init[d.dimensionKey] = {
-            score: existingOv?.score ?? d.score,
-            note: existingOv?.note ?? "",
-          };
+        for (const ov of s.evaluation.interviewerOverrides) {
+          init[ov.dimensionKey] = { score: ov.score, note: ov.note ?? "" };
         }
-        return init;
-      });
+        setOverrides(init);
+      }
       if (s.evaluation.interviewerSummary) setInterviewerSummary(s.evaluation.interviewerSummary);
       if (s.evaluation.decision) setDecision(s.evaluation.decision);
       if (s.evaluation.decisionRationale) setDecisionRationale(s.evaluation.decisionRationale);
@@ -254,19 +256,29 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
     return errEvt ? (errEvt.payload as { modelName?: string; diagnostic?: string }) : null;
   }, [session]);
 
+  const applicableRubric = useMemo(() => {
+    if (!session) return [];
+    const revealed = new Set(session.revealedPhaseIds ?? []);
+    return session.rubricSnapshot.filter((d) => {
+      const pid = (d as { phaseId?: string }).phaseId;
+      return !pid || revealed.has(pid);
+    });
+  }, [session]);
+
   const previewFinalScore = useMemo(() => {
-    if (!session?.evaluation || session.evaluation.status !== "COMPLETED") return null;
+    if (!session?.evaluation) return null;
     let sum = 0;
     let totalW = 0;
-    for (const dim of session.rubricSnapshot) {
-      const aiScore =
-        session.evaluation.aiDimensionScores.find((d) => d.dimensionKey === dim.key)?.score ?? 2;
-      const sc = overrides[dim.key]?.score ?? aiScore;
+    for (const dim of applicableRubric) {
+      const aiDim = session.evaluation.aiDimensionScores.find((d) => d.dimensionKey === dim.key);
+      const fallbackScore = aiDim && !aiDim.insufficientEvidence ? aiDim.score : null;
+      const sc = overrides[dim.key]?.score ?? fallbackScore;
+      if (sc === null) return null;
       sum += dim.weight * ((Math.min(4, Math.max(1, sc)) - 1) / 3);
       totalW += dim.weight;
     }
     return totalW > 0 ? Math.round((sum / totalW) * 1000) / 10 : 0;
-  }, [session, overrides]);
+  }, [session, overrides, applicableRubric]);
 
   async function handleAddNote(e: React.FormEvent) {
     e.preventDefault();
@@ -292,22 +304,40 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
       body: JSON.stringify(payload),
     });
     if (res.ok) {
-      setControlFeedback(message);
-      setTimeout(() => setControlFeedback(null), 3500);
+      const data = await res.json().catch(() => ({}));
+      const skipped = Array.isArray(data.skippedFiles) && data.skippedFiles.length > 0
+        ? ` (preserved candidate edits: ${data.skippedFiles.join(", ")})`
+        : "";
+      setControlFeedback(`${message}${skipped}`);
+      setTimeout(() => setControlFeedback(null), 4500);
       await fetchSession();
     }
   }
 
   async function handleSubmitDecision(e: React.FormEvent) {
     e.preventDefault();
-    if (!session?.evaluation) return;
+    if (!session || (!session.evaluation && session.status !== "EVALUATION_FAILED")) return;
+    const aiScores = session.evaluation?.aiDimensionScores ?? [];
+    const missingDims = applicableRubric.filter((dim) => {
+      const aiDim = aiScores.find((d) => d.dimensionKey === dim.key);
+      const hasGroundedAi = Boolean(aiDim && !aiDim.insufficientEvidence);
+      return !hasGroundedAi && overrides[dim.key]?.score === undefined;
+    });
+    if (missingDims.length > 0) {
+      setControlFeedback(
+        `Please assign a manual score for: ${missingDims.map((d) => d.name).join(", ")}`
+      );
+      return;
+    }
     setSubmittingDecision(true);
     try {
-      const overrideList = session.rubricSnapshot.map((dim) => ({
-        dimensionKey: dim.key,
-        score: overrides[dim.key]?.score ?? 3,
-        note: overrides[dim.key]?.note || undefined,
-      }));
+      const overrideList = applicableRubric
+        .filter((dim) => overrides[dim.key]?.score !== undefined)
+        .map((dim) => ({
+          dimensionKey: dim.key,
+          score: overrides[dim.key].score,
+          note: overrides[dim.key]?.note || undefined,
+        }));
       const res = await fetch(`/api/sessions/${sessionId}/decision`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -316,11 +346,16 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
           interviewerSummary,
           decision,
           decisionRationale,
+          expectedEvaluationEpoch:
+            session.evaluation?.evaluationEpoch ?? session.evaluationEpoch,
         }),
       });
       if (res.ok) {
         setControlFeedback("Final hiring decision persisted.");
         await fetchSession();
+      } else {
+        const errBody = await res.json().catch(() => ({}));
+        setControlFeedback(errBody.error || "Failed to persist final decision.");
       }
     } finally {
       setSubmittingDecision(false);
@@ -529,8 +564,25 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
             </>
           )}
 
+          {session.status !== "DECIDED" && (
+            <button
+              type="button"
+              data-testid="reset-binding-btn"
+              onClick={() =>
+                void handleControl(
+                  { action: "RESET_CANDIDATE_BINDING" },
+                  "Candidate browser binding reset. Share the invite link for the new device."
+                )
+              }
+              className="inline-flex items-center gap-1 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 px-2.5 py-1.5 text-xs font-medium cursor-pointer"
+            >
+              Reset Binding
+            </button>
+          )}
+
           {(session.status === "SUBMITTED" ||
             session.status === "TIMED_OUT" ||
+            session.status === "EVALUATING" ||
             session.status === "REVIEWED" ||
             session.status === "EVALUATION_FAILED") && (
             <button
@@ -548,15 +600,16 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
             </button>
           )}
 
-          {/* Progressive Hidden Phase Reveal Pills */}
+          {/* Progressive Hidden Phase Reveal Pills (ACTIVE only) */}
           {hiddenPhases.map((phase) => {
             const isRevealed = session.revealedPhaseIds.includes(phase.id);
+            const canReveal = !isRevealed && session.status === "ACTIVE";
             return (
               <button
                 key={phase.id}
                 type="button"
                 data-testid={`reveal-phase-${phase.id}`}
-                disabled={isRevealed}
+                disabled={!canReveal}
                 onClick={() =>
                   void handleControl(
                     { action: "REVEAL_PHASE", phaseId: phase.id },
@@ -566,7 +619,9 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
                   isRevealed
                     ? "bg-emerald-50 border-emerald-200 text-emerald-700 cursor-default"
-                    : "bg-indigo-50 hover:bg-indigo-100 border-indigo-200 text-indigo-700 cursor-pointer"
+                    : canReveal
+                      ? "bg-indigo-50 hover:bg-indigo-100 border-indigo-200 text-indigo-700 cursor-pointer"
+                      : "bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed"
                 }`}
               >
                 {isRevealed ? <Unlock className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
@@ -632,9 +687,11 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
           { key: "notes", label: `Notes & Audit Timeline (${session.notes.length} notes)` },
           {
             key: "evaluation",
-            label: session.evaluation
-              ? `Evaluation & Decision (${(session.evaluation.finalWeightedScore ?? session.evaluation.aiWeightedScore).toFixed(1)}/100)`
-              : "Evaluation & Decision",
+            label:
+              session.evaluation &&
+              (session.evaluation.finalWeightedScore ?? session.evaluation.aiWeightedScore) !== null
+                ? `Evaluation & Decision (${(session.evaluation.finalWeightedScore ?? session.evaluation.aiWeightedScore)!.toFixed(1)}/100)`
+                : "Evaluation & Decision",
           },
         ].map((t) => (
           <button
@@ -923,31 +980,38 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                 Once the candidate submits (or you end the interview), hidden tests and grounded rubric evaluation run automatically.
               </p>
             </div>
-          ) : session.evaluation.status === "FAILED" ? (
-            <div className="bg-rose-50 rounded-xl border border-rose-200 p-6 space-y-3 text-xs text-rose-800">
-              <div className="font-semibold flex items-center gap-1.5">
-                <ShieldAlert className="h-4 w-4" /> Evaluation Failed
-              </div>
-              <p>{session.evaluation.errorMessage}</p>
-              <button
-                type="button"
-                onClick={() =>
-                  void handleControl({ action: "RERUN_EVALUATION" }, "Retrying evaluation...")
-                }
-                className="rounded-lg bg-rose-600 text-white px-3 py-1.5 font-medium cursor-pointer"
-              >
-                Retry Evaluation
-              </button>
-            </div>
           ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="space-y-4">
+              {session.evaluation.status === "FAILED" && (
+                <div className="bg-rose-50 rounded-xl border border-rose-200 p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-800">
+                  <div>
+                    <div className="font-semibold flex items-center gap-1.5">
+                      <ShieldAlert className="h-4 w-4" /> Automated Evaluation Failed — Manual Scoring Available
+                    </div>
+                    <p className="mt-1">{session.evaluation.errorMessage}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleControl({ action: "RERUN_EVALUATION" }, "Retrying evaluation...")
+                    }
+                    className="rounded-lg bg-rose-600 text-white px-3 py-1.5 font-medium cursor-pointer"
+                  >
+                    Retry Evaluation
+                  </button>
+                </div>
+              )}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
               {/* Left: Compact KPI strip + Rubric Dimensions immediately above the fold */}
               <div className="lg:col-span-7 space-y-3">
                 <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
                   {[
                     {
                       label: "AI Score",
-                      value: `${session.evaluation.aiWeightedScore.toFixed(1)}`,
+                      value:
+                        session.evaluation.aiWeightedScore !== null
+                          ? `${session.evaluation.aiWeightedScore.toFixed(1)}`
+                          : "—",
                       testId: "eval-ai-score",
                     },
                     {
@@ -986,50 +1050,96 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                 {/* Rubric Dimension Cards (visible immediately above the fold!) */}
                 <div className="space-y-2.5">
                   {session.rubricSnapshot.map((dim) => {
+                    const dimPhaseId = (dim as { phaseId?: string }).phaseId;
+                    const isApplicable =
+                      !dimPhaseId || (session.revealedPhaseIds ?? []).includes(dimPhaseId);
                     const aiDim = session.evaluation!.aiDimensionScores.find(
                       (d) => d.dimensionKey === dim.key
                     );
-                    const currentVal = overrides[dim.key]?.score ?? aiDim?.score ?? 2;
+                    const hasGroundedAi = Boolean(aiDim && !aiDim.insufficientEvidence);
+                    const overrideEntry = overrides[dim.key] as
+                      | { score: number; note: string }
+                      | undefined;
+                    const currentVal: number | "" =
+                      overrideEntry !== undefined
+                        ? overrideEntry.score
+                        : hasGroundedAi
+                          ? aiDim!.score
+                          : "";
                     return (
                       <div
                         key={dim.key}
-                        className="bg-white rounded-xl border border-slate-200 p-3.5 space-y-1.5 text-xs"
+                        className={`bg-white rounded-xl border border-slate-200 p-3.5 space-y-1.5 text-xs ${
+                          !isApplicable ? "opacity-60" : ""
+                        }`}
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div>
                             <span className="font-semibold text-slate-900">{dim.name}</span>
                             <span className="ml-1.5 text-slate-400">({dim.weight}%)</span>
+                            {!isApplicable && (
+                              <span className="ml-2 px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-[10px]">
+                                N/A (Phase Unrevealed)
+                              </span>
+                            )}
                           </div>
-                          <div className="flex items-center gap-3">
-                            <span className="text-slate-500">
-                              AI: <strong className="text-slate-800">{aiDim?.score ?? "-"}/4</strong>
-                            </span>
-                            <label className="flex items-center gap-1.5 font-medium text-indigo-700">
-                              Override:
-                              <select
-                                data-testid={`override-score-${dim.key}`}
-                                value={currentVal}
-                                onChange={(e) =>
-                                  setOverrides((prev) => ({
-                                    ...prev,
-                                    [dim.key]: {
-                                      score: Number(e.target.value),
-                                      note: prev[dim.key]?.note ?? "",
-                                    },
-                                  }))
-                                }
-                                className="rounded border border-indigo-300 bg-indigo-50 px-2 py-0.5 text-xs font-semibold"
-                              >
-                                <option value={1}>1 / 4</option>
-                                <option value={2}>2 / 4</option>
-                                <option value={3}>3 / 4</option>
-                                <option value={4}>4 / 4</option>
-                              </select>
-                            </label>
-                          </div>
+                          {isApplicable && (
+                            <div className="flex items-center gap-3">
+                              <span className="text-slate-500">
+                                AI:{" "}
+                                <strong className="text-slate-800">
+                                  {hasGroundedAi ? `${aiDim!.score}/4` : "Insufficient evidence"}
+                                </strong>
+                              </span>
+                              <label className="flex items-center gap-1.5 font-medium text-indigo-700">
+                                Score:
+                                <select
+                                  data-testid={`override-score-${dim.key}`}
+                                  value={currentVal}
+                                  onChange={(e) =>
+                                    setOverrides((prev) => ({
+                                      ...prev,
+                                      [dim.key]: {
+                                        score: Number(e.target.value),
+                                        note: prev[dim.key]?.note ?? "",
+                                      },
+                                    }))
+                                  }
+                                  className="rounded border border-indigo-300 bg-indigo-50 px-2 py-0.5 text-xs font-semibold"
+                                >
+                                  {currentVal === "" && <option value="">Select…</option>}
+                                  <option value={1}>1 / 4</option>
+                                  <option value={2}>2 / 4</option>
+                                  <option value={3}>3 / 4</option>
+                                  <option value={4}>4 / 4</option>
+                                </select>
+                              </label>
+                            </div>
+                          )}
                         </div>
 
                         <p className="text-slate-600">{aiDim?.rationale}</p>
+                        {isApplicable && (
+                          <input
+                            type="text"
+                            data-testid={`override-note-${dim.key}`}
+                            placeholder="Optional override rationale..."
+                            value={overrides[dim.key]?.note ?? ""}
+                            onChange={(e) => {
+                              const nextNote = e.target.value;
+                              setOverrides((prev) => {
+                                const existingScore =
+                                  prev[dim.key]?.score ?? (hasGroundedAi ? aiDim!.score : undefined);
+                                if (existingScore === undefined) return prev;
+                                return {
+                                  ...prev,
+                                  [dim.key]: { score: existingScore, note: nextNote },
+                                };
+                              });
+                            }}
+                            className="w-full rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-700"
+                          />
+                        )}
                         {aiDim && aiDim.evidenceRefs.length > 0 && (
                           <div className="flex flex-wrap gap-1.5">
                             {aiDim.evidenceRefs.map((ref, idx) => (
@@ -1165,13 +1275,13 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                   <button
                     type="submit"
                     data-testid="submit-decision-btn"
-                    disabled={submittingDecision}
+                    disabled={submittingDecision || session.status === "DECIDED"}
                     className="w-full rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-medium py-2.5 text-xs transition cursor-pointer"
                   >
-                    {submittingDecision
-                      ? "Saving Final Decision..."
-                      : session.evaluation.decision
-                        ? "Update Final Decision"
+                    {session.status === "DECIDED"
+                      ? "Final Decision Locked"
+                      : submittingDecision
+                        ? "Saving Final Decision..."
                         : "Submit Final Decision"}
                   </button>
 
@@ -1182,10 +1292,14 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                     >
                       Decision <strong>{session.evaluation.decision}</strong> recorded by{" "}
                       {session.evaluation.decidedBy?.name} (Human-AI Delta:{" "}
-                      {session.evaluation.humanAiDelta ?? 0}).
+                      {session.evaluation.humanAiDelta !== null
+                        ? session.evaluation.humanAiDelta
+                        : "N/A (Manual)"}
+                      ).
                     </div>
                   )}
                 </form>
+              </div>
               </div>
             </div>
           )}

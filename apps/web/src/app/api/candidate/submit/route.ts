@@ -2,7 +2,7 @@ import { appendTimelineEvent } from "@/lib/event-bus";
 import { prisma } from "@/lib/prisma";
 import {
   checkAndEnforceTimeout,
-  createWorkspaceSnapshot,
+  freezeSubmissionAndCreateSnapshot,
   requireCandidateSession,
   triggerEvaluationAsync,
 } from "@/lib/session-service";
@@ -15,16 +15,9 @@ export async function POST() {
   if (!latest) return Response.json({ error: "Session not found" }, { status: 404 });
 
   if (latest.status === "ACTIVE") {
-    const claimed = await prisma.interviewSession.updateMany({
-      where: { id: latest.id, status: "ACTIVE" },
-      data: {
-        status: "SUBMITTED",
-        submittedAt: new Date(),
-      },
-    });
+    const froze = await freezeSubmissionAndCreateSnapshot(latest.id, "SUBMITTED");
 
-    if (claimed.count > 0) {
-      await createWorkspaceSnapshot(latest.id, "SUBMIT");
+    if (froze) {
       await appendTimelineEvent({
         sessionId: latest.id,
         type: "STATUS_CHANGED",

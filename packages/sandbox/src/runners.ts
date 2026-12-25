@@ -15,6 +15,8 @@ class AisTestResult(unittest.TestResult):
         super().__init__()
         self.cases = []
         self._starts = {}
+        self._subtest_failures = {}
+        self._recorded = set()
 
     def startTest(self, test):
         super().startTest(test)
@@ -24,16 +26,47 @@ class AisTestResult(unittest.TestResult):
         start = self._starts.get(test.id(), time.perf_counter())
         return round((time.perf_counter() - start) * 1000, 2)
 
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        if err is not None:
+            self._subtest_failures.setdefault(test.id(), []).append(
+                self._exc_info_to_string(err, subtest)
+            )
+
+    def stopTest(self, test):
+        super().stopTest(test)
+        tid = test.id()
+        if tid in self._subtest_failures and tid not in self._recorded:
+            self._recorded.add(tid)
+            self.cases.append({
+                "name": tid,
+                "passed": False,
+                "durationMs": self._duration_ms(test),
+                "error": "\\n".join(self._subtest_failures[tid]),
+            })
+
     def addSuccess(self, test):
         super().addSuccess(test)
+        tid = test.id()
+        self._recorded.add(tid)
+        sub_errs = self._subtest_failures.get(tid)
+        if sub_errs:
+            self.cases.append({
+                "name": tid,
+                "passed": False,
+                "durationMs": self._duration_ms(test),
+                "error": "\\n".join(sub_errs),
+            })
+            return
         self.cases.append({
-            "name": test.id(),
+            "name": tid,
             "passed": True,
             "durationMs": self._duration_ms(test),
         })
 
     def addFailure(self, test, err):
         super().addFailure(test, err)
+        self._recorded.add(test.id())
         self.cases.append({
             "name": test.id(),
             "passed": False,
@@ -43,6 +76,7 @@ class AisTestResult(unittest.TestResult):
 
     def addError(self, test, err):
         super().addError(test, err)
+        self._recorded.add(test.id())
         self.cases.append({
             "name": test.id(),
             "passed": False,
@@ -62,14 +96,15 @@ def main():
     loader = unittest.TestLoader()
     target_dir = "tests" if os.path.isdir("tests") else "."
     discovered = loader.discover(start_dir=target_dir, pattern="test_*.py")
-    test_filter = os.environ.get("AIS_TEST_FILTER", "").strip().lower()
+    test_filter = os.environ.get("AIS_TEST_FILTER", "").strip()
     if test_filter:
         all_tests = list(_flatten_tests(discovered))
-        exact = [
-            t for t in all_tests
-            if t.id().lower() == test_filter or t.id().lower().endswith("." + test_filter)
-        ]
-        matched = exact if exact else [t for t in all_tests if test_filter in t.id().lower()]
+        exact_full = [t for t in all_tests if t.id() == test_filter]
+        if exact_full:
+            matched = exact_full
+        else:
+            suffix = [t for t in all_tests if t.id().endswith("." + test_filter)]
+            matched = suffix if len(suffix) == 1 else []
         suite = unittest.TestSuite()
         for t in matched:
             suite.addTest(t)
@@ -116,6 +151,7 @@ function collectTestFiles(dir) {
 }
 
 const files = collectTestFiles(path.join(process.cwd(), "tests"));
+const fileNameSet = new Set(files.flatMap((f) => [f, path.relative(process.cwd(), f), path.basename(f)]));
 const rawFilter = (process.env.AIS_TEST_FILTER || "").trim();
 const escapedFilter = rawFilter.replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&");
 
@@ -125,7 +161,12 @@ async function executeRun(pattern) {
   const stream = run(runOpts);
   for await (const event of stream) {
     if (event.type === "test:pass") {
-      if (event.data.nesting === 0 && event.data.name) {
+      if (
+        event.data.nesting === 0 &&
+        event.data.name &&
+        !fileNameSet.has(event.data.name) &&
+        event.data.name !== event.data.file
+      ) {
         localCases.push({
           name: event.data.name,
           passed: true,
@@ -151,10 +192,7 @@ async function executeRun(pattern) {
   return localCases;
 }
 
-let cases = await executeRun(escapedFilter ? new RegExp("^" + escapedFilter + "$", "i") : null);
-if (escapedFilter && cases.length === 0) {
-  cases = await executeRun(new RegExp(escapedFilter, "i"));
-}
+const cases = await executeRun(escapedFilter ? new RegExp("^" + escapedFilter + "$") : null);
 
 const passed = cases.filter((c) => c.passed).length;
 const total = cases.length;

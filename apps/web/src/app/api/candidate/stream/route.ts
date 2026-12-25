@@ -14,7 +14,6 @@ const ALLOWED_CANDIDATE_EVENTS = new Set([
   "PHASE_REVEALED",
   "INTERVIEW_ENDED",
   "INTERVIEW_RESUMED",
-  "BINDING_RESET",
   "STATUS_CHANGED",
 ]);
 
@@ -71,9 +70,17 @@ export async function GET(req: Request) {
         } catch {
           closeStream();
         }
-        if (evt.type === "BINDING_RESET") {
-          closeStream();
+      };
+
+      let initialCatchUpDone = false;
+      const pendingLive: EmittedTimelineEvent[] = [];
+
+      const onLiveEvent = (evt: EmittedTimelineEvent) => {
+        if (!initialCatchUpDone) {
+          pendingLive.push(evt);
+          return;
         }
+        sendIfAllowed(evt);
       };
 
       const catchUp = async () => {
@@ -101,7 +108,7 @@ export async function GET(req: Request) {
         }
       };
 
-      unsubscribe = subscribeSessionEvents(sessionId, sendIfAllowed);
+      unsubscribe = subscribeSessionEvents(sessionId, onLiveEvent);
       unsubscribeEphemeral = subscribeEphemeralEvents(sessionId, (evt) => {
         if (closed || evt.type !== "BINDING_RESET") return;
         try {
@@ -119,6 +126,12 @@ export async function GET(req: Request) {
         closeStream();
       });
       await catchUp();
+      initialCatchUpDone = true;
+      pendingLive.sort((a, b) => a.seq - b.seq);
+      for (const evt of pendingLive) {
+        sendIfAllowed(evt);
+      }
+      pendingLive.length = 0;
       if (!closed) {
         controller.enqueue(encoder.encode(`: connected\n\n`));
       }

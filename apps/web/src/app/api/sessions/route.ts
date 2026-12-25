@@ -18,6 +18,7 @@ export async function GET(req: Request) {
   const sessions = await prisma.interviewSession.findMany({
     where: {
       ...(status ? { status } : {}),
+      ...(auth.staff.role === "ADMIN" ? {} : { interviewerId: auth.staff.userId }),
     },
     include: {
       problem: { select: { id: true, title: true, language: true, difficulty: true } },
@@ -107,6 +108,14 @@ export async function POST(req: Request) {
     const codingModelId = data.codingModelId || problem.defaultCodingModelId || fallbackModel.id;
     const evaluatorModelId = data.evaluatorModelId || codingModelId;
 
+    const [codingModel, evaluatorModel] = await Promise.all([
+      prisma.modelProfile.findUnique({ where: { id: codingModelId } }),
+      prisma.modelProfile.findUnique({ where: { id: evaluatorModelId } }),
+    ]);
+    if (!codingModel || !evaluatorModel) {
+      return Response.json({ error: "Selected model profile not found" }, { status: 400 });
+    }
+
     const starterFiles = JSON.parse(problem.starterFilesJson) as CodeFile[];
     const visibleTests = JSON.parse(problem.visibleTestsJson) as CodeFile[];
     const hiddenTests = JSON.parse(problem.hiddenTestsJson) as CodeFile[];
@@ -129,11 +138,25 @@ export async function POST(req: Request) {
       hiddenPhases: JSON.parse(problem.hiddenPhasesJson || "[]"),
     };
 
+    const freezeModel = (m: typeof codingModel) => ({
+      id: m.id,
+      name: m.name,
+      provider: m.provider,
+      modelId: m.modelId,
+      baseUrl: m.baseUrl,
+      temperature: m.temperature,
+      maxOutputTokens: m.maxOutputTokens,
+      inputCostPer1k: m.inputCostPer1k,
+      outputCostPer1k: m.outputCostPer1k,
+    });
+
     const aiPolicySnapshot = {
       systemPrompt: data.systemPrompt || problem.defaultSystemPrompt,
       maxTurns: data.maxAiTurns ?? problem.defaultMaxAiTurns,
       maxTokens: data.maxAiTokens ?? problem.defaultMaxAiTokens,
       allowFileContext: true,
+      codingModel: freezeModel(codingModel),
+      evaluatorModel: freezeModel(evaluatorModel),
     };
 
     const durationSec = (data.durationMin ?? problem.defaultDurationMin) * 60;

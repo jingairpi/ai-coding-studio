@@ -5,6 +5,7 @@ import {
   type EmittedTimelineEvent,
 } from "@/lib/event-bus";
 import { ensureDbReady, prisma } from "@/lib/prisma";
+import { checkAndEnforceTimeout } from "@/lib/session-service";
 
 export const dynamic = "force-dynamic";
 
@@ -16,6 +17,20 @@ export async function GET(
   const auth = await requireStaff(["ADMIN", "INTERVIEWER"]);
   if ("error" in auth) return auth.error;
   const { id } = await context.params;
+
+  const targetSession = await prisma.interviewSession.findUnique({
+    where: { id },
+    select: { interviewerId: true },
+  });
+  if (!targetSession) {
+    return Response.json({ error: "Session not found" }, { status: 404 });
+  }
+  if (auth.staff.role !== "ADMIN" && targetSession.interviewerId !== auth.staff.userId) {
+    return Response.json(
+      { error: "Only the assigned interviewer or an admin can subscribe to this session" },
+      { status: 403 }
+    );
+  }
 
   const url = new URL(req.url);
   let lastSeq = Number(
@@ -67,8 +82,20 @@ export async function GET(
         }
       };
 
-      // Subscribe before initial DB catch-up so zero events slip through
-      unsubscribe = subscribeSessionEvents(id, sendEvent);
+      let initialCatchUpDone = false;
+      const pendingLive: EmittedTimelineEvent[] = [];
+
+      const onLiveEvent = (evt: EmittedTimelineEvent) => {
+        if (!initialCatchUpDone) {
+          pendingLive.push(evt);
+          return;
+        }
+        sendEvent(evt);
+      };
+
+      // Subscribe before initial DB catch-up and buffer live events until catch-up finishes
+      // so out-of-order live events can never advance lastSeq past missed DB rows.
+      unsubscribe = subscribeSessionEvents(id, onLiveEvent);
       unsubscribeEphemeral = subscribeEphemeralEvents(id, (evt) => {
         if (closed || evt.type !== "PRESENCE") return;
         try {
@@ -80,11 +107,49 @@ export async function GET(
         }
       });
       await catchUpFromDb();
+      initialCatchUpDone = true;
+      pendingLive.sort((a, b) => a.seq - b.seq);
+      for (const evt of pendingLive) {
+        sendEvent(evt);
+      }
+      pendingLive.length = 0;
       controller.enqueue(encoder.encode(`: connected\n\n`));
 
-      // 1.5s DB catch-up fallback + heartbeat
+      // 1.5s DB catch-up fallback + server-side timeout + online/offline transition check
+      let lastKnownOnline: boolean | null = null;
+      const checkPresenceFlip = async () => {
+        if (closed) return;
+        try {
+          const row = await prisma.interviewSession.findUnique({
+            where: { id },
+            select: { candidateLastSeenAt: true, candidateActiveFile: true },
+          });
+          if (!row) return;
+          const isOnline = Boolean(
+            row.candidateLastSeenAt &&
+              Date.now() - row.candidateLastSeenAt.getTime() < 25_000
+          );
+          if (lastKnownOnline !== null && isOnline !== lastKnownOnline) {
+            controller.enqueue(
+              encoder.encode(
+                `event: presence\ndata: ${JSON.stringify({
+                  online: isOnline,
+                  activeFilePath: row.candidateActiveFile,
+                })}\n\n`
+              )
+            );
+          }
+          lastKnownOnline = isOnline;
+        } catch {
+          // ignore transient poll errors
+        }
+      };
+      void checkPresenceFlip();
+
       pollInterval = setInterval(() => {
         if (closed) return;
+        void checkAndEnforceTimeout(id).catch(() => undefined);
+        void checkPresenceFlip();
         void catchUpFromDb();
         try {
           controller.enqueue(encoder.encode(`: ping\n\n`));

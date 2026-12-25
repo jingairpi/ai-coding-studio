@@ -136,14 +136,15 @@ describe("packages/ai — crypto, zero-leakage prompt, and grounded evaluation",
     expect(evalRes.output.dimensions[1].evidenceRefs).toContain("chat:msg_1");
   });
 
-  it("strips hallucinated evidence references and redacts secrets from diagnostics", () => {
-    const verified = verifyEvidenceRefs(
+  it("strips hallucinated evidence references, checks snapshot line bounds, and redacts secrets", () => {
+    const check = verifyEvidenceRefs(
       [
         "run:run_real",
         "run:run_fake",
         "chat:chat_real",
         "chat:chat_fake",
-        "file:policy.py:L12",
+        "file:policy.py:L2",
+        "file:policy.py:L999",
         "file:secret_hidden.py:L1",
         "metric:aiTurnsUsed",
       ],
@@ -151,14 +152,30 @@ describe("packages/ai — crypto, zero-leakage prompt, and grounded evaluation",
         runs: [{ id: "run_real", kind: "VISIBLE", status: "PASSED", passedCount: 1, totalCount: 1 }],
         chatTranscript: [{ id: "chat_real", role: "USER", content: "hi", appliedCount: 0 }],
         finalFilePaths: ["policy.py"],
+        snapshotFiles: [{ path: "policy.py", content: "line1\nline2\nline3" }],
       }
     );
-    expect(verified).toEqual([
+    expect(check.insufficientEvidence).toBe(false);
+    expect(check.verified).toEqual([
       "run:run_real",
       "chat:chat_real",
-      "file:policy.py:L12",
+      "file:policy.py:L2",
       "metric:aiTurnsUsed",
     ]);
+
+    // When only hallucinated or bare metric refs exist (no concrete run/chat/file citation),
+    // report insufficientEvidence=true instead of fabricating a grounded score.
+    const emptyCheck = verifyEvidenceRefs(
+      ["run:nonexistent", "file:policy.py:L500", "metric:visiblePassRate"],
+      {
+        runs: [],
+        chatTranscript: [],
+        finalFilePaths: ["policy.py"],
+        snapshotFiles: [{ path: "policy.py", content: "line1\nline2" }],
+      }
+    );
+    expect(emptyCheck.verified).toEqual([]);
+    expect(emptyCheck.insufficientEvidence).toBe(true);
 
     const redacted = redactDiagnosticSecrets(
       "401 Unauthorized for Authorization: Bearer eyJhbGciOiJIUzI1NiJ9 with key sk-proj-secret123456789 at https://api.example.com?api_key=abc999"

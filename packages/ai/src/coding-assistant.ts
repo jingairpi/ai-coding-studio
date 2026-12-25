@@ -543,10 +543,12 @@ export async function runCodingAssistant(
   const prompt = buildCodingPrompt(input);
 
   if (modelConfig.provider === "MOCK") {
-    const content = buildMockCodingReply(input);
+    const rawContent = buildMockCodingReply(input);
+    const maxChars = Math.max(64, modelConfig.maxOutputTokens * 4);
+    const content = rawContent.length > maxChars ? rawContent.slice(0, maxChars) : rawContent;
     const inputText = prompt.system + prompt.messages.map((m) => m.content).join("\n");
     const inputTokens = estimateTokensRough(inputText);
-    const outputTokens = estimateTokensRough(content);
+    const outputTokens = Math.min(modelConfig.maxOutputTokens, estimateTokensRough(content));
     return {
       content,
       inputTokens,
@@ -566,7 +568,8 @@ export async function runCodingAssistant(
     maxTokens: modelConfig.maxOutputTokens,
   });
 
-  const inputTokens = result.usage?.promptTokens ?? estimateTokensRough(prompt.system);
+  const fullPromptText = prompt.system + "\n" + prompt.messages.map((m) => m.content).join("\n");
+  const inputTokens = result.usage?.promptTokens ?? estimateTokensRough(fullPromptText);
   const outputTokens = result.usage?.completionTokens ?? estimateTokensRough(result.text);
 
   return {
@@ -588,7 +591,9 @@ export async function streamCodingAssistant(
   const prompt = buildCodingPrompt(input);
 
   if (modelConfig.provider === "MOCK") {
-    const content = buildMockCodingReply(input);
+    const rawContent = buildMockCodingReply(input);
+    const maxChars = Math.max(64, modelConfig.maxOutputTokens * 4);
+    const content = rawContent.length > maxChars ? rawContent.slice(0, maxChars) : rawContent;
     const chunkSize = 80;
     for (let i = 0; i < content.length; i += chunkSize) {
       onDelta(content.slice(i, i + chunkSize));
@@ -596,7 +601,7 @@ export async function streamCodingAssistant(
     }
     const inputText = prompt.system + prompt.messages.map((m) => m.content).join("\n");
     const inputTokens = estimateTokensRough(inputText);
-    const outputTokens = estimateTokensRough(content);
+    const outputTokens = Math.min(modelConfig.maxOutputTokens, estimateTokensRough(content));
     return {
       content,
       inputTokens,
@@ -623,7 +628,8 @@ export async function streamCodingAssistant(
   }
 
   const usage = await stream.usage;
-  const inputTokens = usage?.promptTokens ?? estimateTokensRough(prompt.system);
+  const fullPromptText = prompt.system + "\n" + prompt.messages.map((m) => m.content).join("\n");
+  const inputTokens = usage?.promptTokens ?? estimateTokensRough(fullPromptText);
   const outputTokens = usage?.completionTokens ?? estimateTokensRough(fullText);
 
   return {

@@ -2,13 +2,14 @@ import { computeRemainingSec } from "@ais/shared";
 import { decryptSecret } from "@ais/ai";
 import { requireStaff } from "@/lib/auth";
 import { ensureDbReady, prisma } from "@/lib/prisma";
-import { checkAndEnforceTimeout } from "@/lib/session-service";
+import { checkAndEnforceTimeout, recoverInterruptedSessionsOnce } from "@/lib/session-service";
 
 export async function GET(
   _req: Request,
   context: { params: Promise<{ id: string }> }
 ) {
   await ensureDbReady();
+  void recoverInterruptedSessionsOnce().catch(() => undefined);
   const auth = await requireStaff(["ADMIN", "INTERVIEWER"]);
   if ("error" in auth) return auth.error;
   const { id } = await context.params;
@@ -39,6 +40,12 @@ export async function GET(
   if (!session) {
     return Response.json({ error: "Session not found" }, { status: 404 });
   }
+  if (auth.staff.role !== "ADMIN" && session.interviewerId !== auth.staff.userId) {
+    return Response.json(
+      { error: "Only the assigned interviewer or an admin can view this session" },
+      { status: 403 }
+    );
+  }
 
   return Response.json({
     session: {
@@ -46,6 +53,7 @@ export async function GET(
       candidateName: session.candidateName,
       candidateEmail: session.candidateEmail,
       status: session.status,
+      evaluationEpoch: session.evaluationEpoch,
       inviteToken: decryptSecret(session.inviteTokenEncrypted),
       hasCandidateBinding: Boolean(session.candidateBindingHash),
       interviewer: session.interviewer,
@@ -123,14 +131,16 @@ export async function GET(
         testCases: JSON.parse(r.testCasesJson || "[]"),
         createdAt: r.createdAt.toISOString(),
       })),
-      notes: session.notes.map((n) => ({
-        id: n.id,
-        elapsedSec: n.elapsedSec,
-        rubricDimensionKey: n.rubricDimensionKey,
-        content: n.content,
-        author: n.author,
-        createdAt: n.createdAt.toISOString(),
-      })),
+      notes: session.notes
+        .filter((n) => auth.staff.role === "ADMIN" || n.authorId === auth.staff.userId)
+        .map((n) => ({
+          id: n.id,
+          elapsedSec: n.elapsedSec,
+          rubricDimensionKey: n.rubricDimensionKey,
+          content: n.content,
+          author: n.author,
+          createdAt: n.createdAt.toISOString(),
+        })),
       timeline: session.timeline.map((e) => ({
         id: e.id,
         seq: e.seq,
@@ -143,6 +153,7 @@ export async function GET(
       evaluation: session.evaluation
         ? {
             id: session.evaluation.id,
+            evaluationEpoch: session.evaluation.evaluationEpoch,
             status: session.evaluation.status,
             errorMessage: session.evaluation.errorMessage,
             deterministicMetrics: JSON.parse(session.evaluation.deterministicMetricsJson || "{}"),
@@ -169,4 +180,25 @@ export async function GET(
         : null,
     },
   });
+}
+
+/**
+ * Policy-driven session deletion (cascade removes files, snapshots, chat, runs, notes, report).
+ * Strictly restricted to ADMIN and allowed regardless of DECIDED business lock.
+ */
+export async function DELETE(
+  _req: Request,
+  context: { params: Promise<{ id: string }> }
+) {
+  await ensureDbReady();
+  const auth = await requireStaff(["ADMIN"]);
+  if ("error" in auth) return auth.error;
+  const { id } = await context.params;
+
+  const existing = await prisma.interviewSession.findUnique({ where: { id }, select: { id: true } });
+  if (!existing) {
+    return Response.json({ error: "Session not found" }, { status: 404 });
+  }
+  await prisma.interviewSession.delete({ where: { id } });
+  return Response.json({ ok: true, deletedId: id });
 }

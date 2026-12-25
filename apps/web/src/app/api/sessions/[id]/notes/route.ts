@@ -21,6 +21,12 @@ export async function POST(
     const body = NoteSchema.parse(await req.json());
     const session = await prisma.interviewSession.findUnique({ where: { id } });
     if (!session) return Response.json({ error: "Session not found" }, { status: 404 });
+    if (auth.staff.role !== "ADMIN" && session.interviewerId !== auth.staff.userId) {
+      return Response.json(
+        { error: "Only the assigned interviewer or an admin can add notes to this session" },
+        { status: 403 }
+      );
+    }
 
     const elapsedSec = session.startedAt
       ? Math.max(0, Math.round((Date.now() - session.startedAt.getTime()) / 1000))

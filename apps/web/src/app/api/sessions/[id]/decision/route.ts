@@ -1,6 +1,7 @@
 import {
   AiDimensionScoreSchema,
   computeFinalScoreWithOverrides,
+  getApplicableRubric,
   parseJsonWithSchema,
   RubricSchema,
   SubmitDecisionSchema,
@@ -26,39 +27,100 @@ export async function POST(
       include: { evaluation: true },
     });
     if (!session) return Response.json({ error: "Session not found" }, { status: 404 });
-    if (!session.evaluation || session.evaluation.status !== "COMPLETED") {
+    if (auth.staff.role !== "ADMIN" && session.interviewerId !== auth.staff.userId) {
       return Response.json(
-        { error: "Automated evaluation must complete before submitting a final decision" },
+        { error: "Only the assigned interviewer or an admin can submit a final decision" },
+        { status: 403 }
+      );
+    }
+    if (session.status === "DECIDED") {
+      return Response.json(
+        { error: "Final decision is already locked for this session" },
+        { status: 409 }
+      );
+    }
+    if (session.status !== "REVIEWED" && session.status !== "EVALUATION_FAILED") {
+      return Response.json(
+        { error: "Interview must be in REVIEWED or EVALUATION_FAILED status before submitting a decision" },
         { status: 409 }
       );
     }
 
     const rubric = parseJsonWithSchema(session.rubricSnapshotJson, RubricSchema);
-    const aiScores = parseJsonWithSchema(
-      session.evaluation.aiDimensionScoresJson,
-      z.array(AiDimensionScoreSchema)
-    );
+    const revealedPhaseIds = JSON.parse(session.revealedPhaseIdsJson || "[]") as string[];
+    const applicableRubric = getApplicableRubric(rubric, revealedPhaseIds);
 
-    const computed = computeFinalScoreWithOverrides(rubric, aiScores, body.overrides);
+    const aiScores =
+      session.evaluation &&
+      session.evaluation.status === "COMPLETED" &&
+      session.evaluation.evaluationEpoch === session.evaluationEpoch
+        ? parseJsonWithSchema(
+            session.evaluation.aiDimensionScoresJson,
+            z.array(AiDimensionScoreSchema)
+          )
+        : [];
 
-    const updatedReport = await prisma.evaluationReport.update({
-      where: { sessionId: id },
-      data: {
-        interviewerOverridesJson: JSON.stringify(body.overrides),
-        finalWeightedScore: computed.finalWeightedScore,
-        humanAiDelta: computed.humanAiDelta,
-        interviewerSummary: body.interviewerSummary.trim(),
-        decision: body.decision,
-        decisionRationale: body.decisionRationale.trim(),
-        decidedById: auth.staff.userId,
-        decidedAt: new Date(),
-      },
+    const computed = computeFinalScoreWithOverrides(applicableRubric, aiScores, body.overrides);
+
+    if (body.expectedEvaluationEpoch === undefined) {
+      return Response.json(
+        { error: "expectedEvaluationEpoch is required to lock a final decision" },
+        { status: 400 }
+      );
+    }
+    const expectedEpoch = body.expectedEvaluationEpoch;
+    const updatedReport = await prisma.$transaction(async (tx) => {
+      const locked = await tx.interviewSession.updateMany({
+        where: {
+          id,
+          status: { in: ["REVIEWED", "EVALUATION_FAILED"] },
+          evaluationEpoch: expectedEpoch,
+        },
+        data: { status: "DECIDED" },
+      });
+      if (locked.count === 0) {
+        return null;
+      }
+
+      return tx.evaluationReport.upsert({
+        where: { sessionId: id },
+        update: {
+          interviewerOverridesJson: JSON.stringify(body.overrides),
+          finalWeightedScore: computed.finalWeightedScore,
+          humanAiDelta: computed.humanAiDelta,
+          interviewerSummary: body.interviewerSummary.trim(),
+          decision: body.decision,
+          decisionRationale: body.decisionRationale.trim(),
+          decidedById: auth.staff.userId,
+          decidedAt: new Date(),
+        },
+        create: {
+          sessionId: id,
+          evaluationEpoch: session.evaluationEpoch,
+          evaluatorModelId: session.evaluatorModelId,
+          status: "FAILED",
+          deterministicMetricsJson: "{}",
+          aiDimensionScoresJson: "[]",
+          aiWeightedScore: null,
+          aiSummary: "Manual evaluation completed by interviewer.",
+          interviewerOverridesJson: JSON.stringify(body.overrides),
+          finalWeightedScore: computed.finalWeightedScore,
+          humanAiDelta: computed.humanAiDelta,
+          interviewerSummary: body.interviewerSummary.trim(),
+          decision: body.decision,
+          decisionRationale: body.decisionRationale.trim(),
+          decidedById: auth.staff.userId,
+          decidedAt: new Date(),
+        },
+      });
     });
 
-    await prisma.interviewSession.update({
-      where: { id },
-      data: { status: "DECIDED" },
-    });
+    if (!updatedReport) {
+      return Response.json(
+        { error: "Session status changed concurrently; decision could not be locked" },
+        { status: 409 }
+      );
+    }
 
     await appendTimelineEvent({
       sessionId: id,

@@ -12,6 +12,7 @@ const MonacoEditor = dynamic(() => import("@monaco-editor/react"), {
 interface CodeEditorProps {
   value: string;
   language: string;
+  filePath?: string;
   readOnly?: boolean;
   diffBaseline?: string | null;
   onChange?: (val: string) => void;
@@ -35,6 +36,7 @@ function mapLanguage(lang: string): string {
 export function CodeEditor({
   value,
   language,
+  filePath,
   readOnly = false,
   diffBaseline = null,
   onChange,
@@ -275,6 +277,7 @@ export function CodeEditor({
       <div className="flex-1 min-h-0">
         <MonacoEditor
           height="100%"
+          path={filePath}
           language={mapLanguage(language)}
           theme="vs-dark"
           defaultValue={value}

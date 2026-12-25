@@ -20,6 +20,21 @@ import type {
 const MAX_OUTPUT_BYTES = 65_536;
 const DEFAULT_TIMEOUT_MS = 12_000;
 
+/**
+ * Docker CLI returns 125 (daemon/run error), 126 (cannot invoke container command),
+ * or 127 (command not found in image) on infrastructure failures rather than test failures.
+ */
+export function isDockerInfraFailure(exitCode: number): boolean {
+  return exitCode === 125 || exitCode === 126 || exitCode === 127;
+}
+
+export function buildGoExactTestRegex(filter: string): string {
+  return filter
+    .split("/")
+    .map((seg) => `^${seg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`)
+    .join("/");
+}
+
 const DOCKER_IMAGES: Record<Language, string> = {
   python: "python:3.12-alpine",
   typescript: "node:22-alpine",
@@ -62,7 +77,12 @@ function buildSanitizedEnv(workDir: string, testNameFilter?: string): Record<str
 function runSubprocess(
   command: string,
   args: string[],
-  options: { cwd: string; env: Record<string, string | undefined>; timeoutMs: number }
+  options: {
+    cwd: string;
+    env: Record<string, string | undefined>;
+    timeoutMs: number;
+    onTimeout?: () => void;
+  }
 ): Promise<{ exitCode: number; stdout: string; stderr: string; timedOut: boolean }> {
   return new Promise((resolve) => {
     let stdout = "";
@@ -94,6 +114,7 @@ function runSubprocess(
 
     const timer = setTimeout(() => {
       timedOut = true;
+      options.onTimeout?.();
       killTree();
     }, options.timeoutMs);
 
@@ -154,12 +175,14 @@ async function writeSafeFile(rootDir: string, relativePath: string, content: str
 }
 
 function isStrictDockerRequired(requested?: SandboxModeOption): boolean {
-  if (requested === "local-fallback") return false;
-  if (requested === "docker") return true;
   if (process.env.SANDBOX_REQUIRE_DOCKER === "true") return true;
+  if (requested === "docker") return true;
   if (
     process.env.NODE_ENV === "production" &&
-    process.env.SANDBOX_ALLOW_LOCAL_FALLBACK !== "true"
+    !(
+      requested === "local-fallback" &&
+      process.env.AIS_ALLOW_TRUSTED_LOCAL_FALLBACK === "true"
+    )
   ) {
     return true;
   }
@@ -172,12 +195,13 @@ function resolveMode(
 ): { mode: ResolvedSandboxMode; unavailableReason?: string } {
   const option: SandboxModeOption =
     requested ?? ((process.env.SANDBOX_MODE as SandboxModeOption | undefined) || "auto");
+  const strictRequired = isStrictDockerRequired(option);
   if (option === "local-fallback") {
-    if (process.env.SANDBOX_REQUIRE_DOCKER === "true") {
+    if (strictRequired) {
       return {
         mode: "DOCKER",
         unavailableReason:
-          "Isolated Docker sandbox is strictly required (SANDBOX_REQUIRE_DOCKER=true); local fallback is disabled.",
+          "Isolated Docker sandbox is strictly required in production or when SANDBOX_REQUIRE_DOCKER=true; local fallback is disabled.",
       };
     }
     return { mode: "LOCAL_FALLBACK" };
@@ -185,7 +209,7 @@ function resolveMode(
   const image = DOCKER_IMAGES[language];
   const dockerReady = isDockerAvailableForImage(image);
   if (dockerReady) return { mode: "DOCKER" };
-  if (isStrictDockerRequired(option)) {
+  if (strictRequired) {
     return {
       mode: "DOCKER",
       unavailableReason: `Isolated Docker sandbox image (${image}) is unavailable and fail-closed isolation is enforced.`,
@@ -262,23 +286,32 @@ export async function executeInSandbox(
 
     let command: string;
     let args: string[];
+    const dockerContainerName = sandboxMode === "DOCKER" ? `ais-run-${runNonce}` : null;
 
     if (sandboxMode === "DOCKER") {
       const image = DOCKER_IMAGES[request.language];
-      const goRegex = safeFilter ? safeFilter.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "";
+      const goRegex = safeFilter ? buildGoExactTestRegex(safeFilter) : "";
       const innerCmd =
         request.language === "python"
           ? ["python3", "_ais_runner.py"]
           : request.language === "typescript"
             ? ["node", "--experimental-strip-types", "_ais_runner.mjs"]
             : safeFilter
-              ? ["go", "test", "-json", "-run", `^${goRegex}$`, "./..."]
+              ? ["go", "test", "-json", "-run", goRegex, "./..."]
               : ["go", "test", "-json", "./..."];
+
+      const uidGidFlags =
+        typeof process.getuid === "function" && typeof process.getgid === "function"
+          ? ["--user", `${process.getuid()}:${process.getgid()}`]
+          : [];
 
       command = "docker";
       args = [
         "run",
         "--rm",
+        "--name",
+        dockerContainerName!,
+        ...uidGidFlags,
         "--network=none",
         "--memory=256m",
         "--memory-swap=256m",
@@ -286,6 +319,12 @@ export async function executeInSandbox(
         "--pids-limit=64",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
+        "-e",
+        "HOME=/work",
+        "-e",
+        "GOCACHE=/work/.gocache",
+        "-e",
+        "GOPATH=/work/.gopath",
         ...(safeFilter ? ["-e", `AIS_TEST_FILTER=${safeFilter}`] : []),
         "-v",
         `${workDir}:/work:rw`,
@@ -346,9 +385,9 @@ export async function executeInSandbox(
           };
         }
         command = "go";
-        const goRegex = safeFilter ? safeFilter.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "";
+        const goRegex = safeFilter ? buildGoExactTestRegex(safeFilter) : "";
         args = safeFilter
-          ? ["test", "-json", "-run", `^${goRegex}$`, "./..."]
+          ? ["test", "-json", "-run", goRegex, "./..."]
           : ["test", "-json", "./..."];
       }
     }
@@ -358,6 +397,19 @@ export async function executeInSandbox(
       cwd: workDir,
       env,
       timeoutMs,
+      onTimeout: dockerContainerName
+        ? () => {
+            try {
+              const killer = spawn("docker", ["rm", "-f", dockerContainerName], {
+                stdio: "ignore",
+                detached: true,
+              });
+              killer.unref();
+            } catch {
+              // ignore cleanup errors
+            }
+          }
+        : undefined,
     });
 
     const durationMs = Date.now() - startedAt;
@@ -376,14 +428,54 @@ export async function executeInSandbox(
       };
     }
 
+    if (sandboxMode === "DOCKER" && runResult.exitCode === 137) {
+      return {
+        status: "TIMEOUT",
+        sandboxMode,
+        passedCount: 0,
+        totalCount: 0,
+        exitCode: 137,
+        durationMs,
+        stdout: runResult.stdout.trim(),
+        stderr: [
+          "Execution terminated due to container memory/resource limit (exit code 137).",
+          runResult.stderr.trim(),
+        ]
+          .filter(Boolean)
+          .join("\n"),
+        testCases: [],
+      };
+    }
+
+    if (sandboxMode === "DOCKER" && isDockerInfraFailure(runResult.exitCode)) {
+      return {
+        status: "UNAVAILABLE",
+        sandboxMode,
+        passedCount: 0,
+        totalCount: 0,
+        exitCode: runResult.exitCode,
+        durationMs,
+        stdout: runResult.stdout.trim(),
+        stderr:
+          runResult.stderr.trim() ||
+          `Docker container infrastructure failure (exit code ${runResult.exitCode}).`,
+        testCases: [],
+      };
+    }
+
     if (request.language === "go") {
       const parsed = parseGoTestJsonOutput(runResult.stdout);
+      const exactGoHit = !safeFilter || parsed.cases.some((c) => c.name === safeFilter);
       const status =
-        parsed.total === 0
+        parsed.total === 0 || !exactGoHit
           ? "ERROR"
           : parsed.passed === parsed.total && runResult.exitCode === 0
             ? "PASSED"
             : "FAILED";
+      const zeroMatchNote =
+        (parsed.total === 0 || !exactGoHit) && safeFilter
+          ? `No test matched exact filter "${safeFilter}".`
+          : "";
       return {
         status,
         sandboxMode,
@@ -392,7 +484,7 @@ export async function executeInSandbox(
         exitCode: runResult.exitCode,
         durationMs,
         stdout: parsed.cleanedStdout,
-        stderr: runResult.stderr.trim(),
+        stderr: [zeroMatchNote, runResult.stderr.trim()].filter(Boolean).join("\n"),
         testCases: parsed.cases,
       };
     }
@@ -418,6 +510,10 @@ export async function executeInSandbox(
         : parsed.passed === parsed.total && runResult.exitCode === 0
           ? "PASSED"
           : "FAILED";
+    const zeroMatchNote =
+      parsed.total === 0 && safeFilter
+        ? `No test matched exact filter "${safeFilter}".`
+        : "";
 
     return {
       status,
@@ -427,7 +523,7 @@ export async function executeInSandbox(
       exitCode: runResult.exitCode,
       durationMs,
       stdout: parsed.cleanedStdout,
-      stderr: runResult.stderr.trim(),
+      stderr: [zeroMatchNote, runResult.stderr.trim()].filter(Boolean).join("\n"),
       testCases: parsed.cases,
     };
   } finally {

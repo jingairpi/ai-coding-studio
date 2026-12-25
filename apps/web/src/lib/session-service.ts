@@ -1,7 +1,9 @@
 import {
   computeRemainingSec,
   computeWorkspaceDiff,
+  filterApplicableByPhases,
   FollowUpPromptSchema,
+  getApplicableRubric,
   isSessionExpired,
   parseJsonWithSchema,
   ProblemSnapshotSchema,
@@ -9,11 +11,13 @@ import {
   AiPolicySnapshotSchema,
   type CodeFile,
   type DeterministicMetrics,
+  type FrozenModelConfig,
   type SessionStatus,
 } from "@ais/shared";
 import { executeInSandbox } from "@ais/sandbox";
 import {
   evaluateInterviewWithRubric,
+  redactDiagnosticSecrets,
   sha256Hex,
   type RuntimeModelConfig,
 } from "@ais/ai";
@@ -50,19 +54,22 @@ export function serializeModelProfile(model: ModelProfile) {
   };
 }
 
-export function toRuntimeModelConfig(model: ModelProfile): RuntimeModelConfig {
+export function toRuntimeModelConfig(
+  model: ModelProfile,
+  frozen?: FrozenModelConfig | null
+): RuntimeModelConfig {
   return {
-    id: model.id,
-    name: model.name,
-    provider: model.provider as RuntimeModelConfig["provider"],
-    modelId: model.modelId,
-    baseUrl: model.baseUrl,
+    id: frozen?.id ?? model.id,
+    name: frozen?.name ?? model.name,
+    provider: (frozen?.provider ?? model.provider) as RuntimeModelConfig["provider"],
+    modelId: frozen?.modelId ?? model.modelId,
+    baseUrl: frozen ? (frozen.baseUrl ?? null) : model.baseUrl,
     apiKeyEnvVar: model.apiKeyEnvVar,
     encryptedApiKey: model.encryptedApiKey,
-    temperature: model.temperature,
-    maxOutputTokens: model.maxOutputTokens,
-    inputCostPer1k: model.inputCostPer1k,
-    outputCostPer1k: model.outputCostPer1k,
+    temperature: frozen?.temperature ?? model.temperature,
+    maxOutputTokens: frozen?.maxOutputTokens ?? model.maxOutputTokens,
+    inputCostPer1k: frozen?.inputCostPer1k ?? model.inputCostPer1k,
+    outputCostPer1k: frozen?.outputCostPer1k ?? model.outputCostPer1k,
   };
 }
 
@@ -228,6 +235,76 @@ export async function createWorkspaceSnapshot(
   });
 }
 
+/**
+ * Atomically transitions ACTIVE -> SUBMITTED/TIMED_OUT AND captures the frozen SUBMIT
+ * WorkspaceSnapshot in a single DB transaction so no in-flight file save can cross the freeze boundary.
+ */
+export async function freezeSubmissionAndCreateSnapshot(
+  sessionId: string,
+  targetStatus: "SUBMITTED" | "TIMED_OUT",
+  extraData: { endedByInterviewer?: boolean } = {}
+): Promise<boolean> {
+  await ensureDbReady();
+  const claimed = await prisma.$transaction(async (tx) => {
+    const res = await tx.interviewSession.updateMany({
+      where: { id: sessionId, status: "ACTIVE" },
+      data: {
+        status: targetStatus,
+        submittedAt: new Date(),
+        ...(extraData.endedByInterviewer !== undefined
+          ? { endedByInterviewer: extraData.endedByInterviewer }
+          : {}),
+      },
+    });
+    if (res.count === 0) return false;
+
+    const session = await tx.interviewSession.findUnique({
+      where: { id: sessionId },
+      include: { files: true },
+    });
+    if (!session) return false;
+
+    const problemSnapshot = parseJsonWithSchema(session.problemSnapshotJson, ProblemSnapshotSchema);
+    const currentFiles: CodeFile[] = session.files.map((f) => ({
+      path: f.path,
+      content: f.content,
+      readOnly: f.readOnly,
+    }));
+    const { summary } = computeWorkspaceDiff(problemSnapshot.starterFiles, currentFiles);
+
+    const updated = await tx.interviewSession.update({
+      where: { id: sessionId },
+      data: { lastSeq: { increment: 1 } },
+      select: { lastSeq: true },
+    });
+
+    await tx.timelineEvent.create({
+      data: {
+        sessionId,
+        seq: updated.lastSeq,
+        type: "SNAPSHOT_CREATED",
+        actorRole: "SYSTEM",
+        visibility: "INTERVIEWER_ONLY",
+        payloadJson: JSON.stringify({ trigger: "SUBMIT", diffSummary: summary }),
+      },
+    });
+
+    await tx.workspaceSnapshot.create({
+      data: {
+        sessionId,
+        seq: updated.lastSeq,
+        trigger: "SUBMIT",
+        filesJson: JSON.stringify(currentFiles),
+        diffSummaryJson: JSON.stringify(summary),
+      },
+    });
+
+    return true;
+  });
+
+  return claimed;
+}
+
 export async function checkAndEnforceTimeout(sessionId: string): Promise<InterviewSession | null> {
   const session = await prisma.interviewSession.findUnique({ where: { id: sessionId } });
   if (!session) return null;
@@ -235,16 +312,8 @@ export async function checkAndEnforceTimeout(sessionId: string): Promise<Intervi
     return session;
   }
 
-  const res = await prisma.interviewSession.updateMany({
-    where: { id: sessionId, status: "ACTIVE" },
-    data: {
-      status: "TIMED_OUT",
-      submittedAt: new Date(),
-    },
-  });
-
-  if (res.count > 0) {
-    await createWorkspaceSnapshot(sessionId, "SUBMIT");
+  const froze = await freezeSubmissionAndCreateSnapshot(sessionId, "TIMED_OUT");
+  if (froze) {
     await appendTimelineEvent({
       sessionId,
       type: "STATUS_CHANGED",
@@ -258,39 +327,134 @@ export async function checkAndEnforceTimeout(sessionId: string): Promise<Intervi
   return prisma.interviewSession.findUnique({ where: { id: sessionId } });
 }
 
+const globalForRecovery = globalThis as unknown as {
+  __aisStartupRecoveryPromise?: Promise<void>;
+};
+
+/**
+ * Single-instance startup recovery: memoizes the in-flight recovery Promise so
+ * concurrent callers await completion of the single scan before starting new evaluations.
+ */
+export function recoverInterruptedSessionsOnce(): Promise<void> {
+  if (!globalForRecovery.__aisStartupRecoveryPromise) {
+    globalForRecovery.__aisStartupRecoveryPromise = (async () => {
+      await ensureDbReady();
+
+      // 1. Scan orphaned EVALUATING rows FIRST before expiring/triggering new evaluations,
+      //    so newly started evaluations are never falsely marked failed.
+      const orphaned = await prisma.interviewSession.findMany({
+        where: { status: "EVALUATING" },
+        select: { id: true, evaluatorModelId: true, evaluationEpoch: true },
+      });
+      for (const s of orphaned) {
+        // Never mark a live evaluation started in this process as orphaned
+        if (activeEvaluations.has(s.id)) continue;
+        await prisma.$transaction(async (tx) => {
+          const updated = await tx.interviewSession.updateMany({
+            where: { id: s.id, status: "EVALUATING", evaluationEpoch: s.evaluationEpoch },
+            data: { status: "EVALUATION_FAILED" },
+          });
+          if (updated.count === 0) return;
+          await tx.evaluationReport.upsert({
+            where: { sessionId: s.id },
+            update: {
+              evaluationEpoch: s.evaluationEpoch,
+              status: "FAILED",
+              errorMessage: "Evaluation was interrupted by a server restart. Retry or complete manually.",
+              aiDimensionScoresJson: "[]",
+              aiWeightedScore: null,
+              interviewerOverridesJson: null,
+              finalWeightedScore: null,
+              humanAiDelta: null,
+            },
+            create: {
+              sessionId: s.id,
+              evaluationEpoch: s.evaluationEpoch,
+              evaluatorModelId: s.evaluatorModelId,
+              status: "FAILED",
+              errorMessage: "Evaluation was interrupted by a server restart. Retry or complete manually.",
+              deterministicMetricsJson: "{}",
+              aiDimensionScoresJson: "[]",
+              aiWeightedScore: null,
+              aiSummary: "",
+            },
+          });
+        });
+      }
+
+      // 2. Expire overdue ACTIVE sessions and trigger pending SUBMITTED/TIMED_OUT evaluations
+      const now = new Date();
+      const overdue = await prisma.interviewSession.findMany({
+        where: { status: "ACTIVE", expiresAt: { lte: now } },
+        select: { id: true },
+      });
+      for (const s of overdue) {
+        await checkAndEnforceTimeout(s.id);
+      }
+
+      const pending = await prisma.interviewSession.findMany({
+        where: { status: { in: ["SUBMITTED", "TIMED_OUT"] } },
+        select: { id: true },
+      });
+      for (const s of pending) {
+        triggerEvaluationAsync(s.id);
+      }
+    })();
+  }
+  return globalForRecovery.__aisStartupRecoveryPromise;
+}
+
 const activeEvaluations = new Set<string>();
 
 export function triggerEvaluationAsync(sessionId: string): void {
   if (activeEvaluations.has(sessionId)) return;
   activeEvaluations.add(sessionId);
-  void runEvaluationPipeline(sessionId)
+  void recoverInterruptedSessionsOnce()
+    .catch(() => undefined)
+    .then(() => runEvaluationPipeline(sessionId))
     .catch((err) => {
       console.error(`[Evaluator] Failed for session ${sessionId}:`, err);
     })
     .finally(() => {
       activeEvaluations.delete(sessionId);
+      // If session was resumed & resubmitted while the stale evaluation was still running,
+      // immediately kick off evaluation for the new submission so it never stalls in SUBMITTED.
+      void prisma.interviewSession
+        .findUnique({ where: { id: sessionId }, select: { status: true } })
+        .then((row) => {
+          if (row && (row.status === "SUBMITTED" || row.status === "TIMED_OUT")) {
+            triggerEvaluationAsync(sessionId);
+          }
+        })
+        .catch(() => undefined);
     });
 }
 
 export async function runEvaluationPipeline(sessionId: string): Promise<void> {
   await ensureDbReady();
 
-  // Atomically claim transition into EVALUATING and capture evaluationEpoch
-  const claimed = await prisma.interviewSession.updateMany({
-    where: {
-      id: sessionId,
-      status: { in: ["SUBMITTED", "TIMED_OUT", "EVALUATION_FAILED", "REVIEWED"] },
-    },
-    data: { status: "EVALUATING" },
+  // Atomically claim transition into EVALUATING and bump evaluationEpoch on EVERY claim
+  // so both resumes AND retries isolate stale in-flight workers.
+  const evaluationEpoch = await prisma.$transaction(async (tx) => {
+    const claimed = await tx.interviewSession.updateMany({
+      where: {
+        id: sessionId,
+        status: { in: ["SUBMITTED", "TIMED_OUT", "EVALUATION_FAILED", "REVIEWED"] },
+      },
+      data: {
+        status: "EVALUATING",
+        evaluationEpoch: { increment: 1 },
+      },
+    });
+    if (claimed.count === 0) return null;
+    const row = await tx.interviewSession.findUnique({
+      where: { id: sessionId },
+      select: { evaluationEpoch: true },
+    });
+    return row?.evaluationEpoch ?? null;
   });
-  if (claimed.count === 0) return;
 
-  const initialSession = await prisma.interviewSession.findUnique({
-    where: { id: sessionId },
-    select: { evaluationEpoch: true },
-  });
-  if (!initialSession) return;
-  const evaluationEpoch = initialSession.evaluationEpoch;
+  if (evaluationEpoch === null) return;
 
   await appendTimelineEvent({
     sessionId,
@@ -305,6 +469,7 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
       where: { id: sessionId },
       include: {
         files: true,
+        snapshots: { orderBy: { seq: "desc" } },
         aiMessages: { orderBy: { seq: "asc" } },
         runs: { orderBy: { seq: "asc" } },
         timeline: { orderBy: { seq: "asc" } },
@@ -315,58 +480,86 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
 
     const problemSnapshot = parseJsonWithSchema(session.problemSnapshotJson, ProblemSnapshotSchema);
     const rubric = parseJsonWithSchema(session.rubricSnapshotJson, RubricSchema);
-    const currentFiles: CodeFile[] = session.files.map((f) => ({
-      path: f.path,
-      content: f.content,
-      readOnly: f.readOnly,
-    }));
+    const revealedPhaseIds = JSON.parse(session.revealedPhaseIdsJson || "[]") as string[];
 
-    // Run both visible & hidden evaluation tests against final candidate workspace
+    // Strictly evaluate against the frozen SUBMIT snapshot (fallback to current files only if absent)
+    const submitSnapshot = session.snapshots.find((s) => s.trigger === "SUBMIT");
+    const frozenFiles: CodeFile[] = submitSnapshot
+      ? (JSON.parse(submitSnapshot.filesJson) as CodeFile[])
+      : session.files.map((f) => ({
+          path: f.path,
+          content: f.content,
+          readOnly: f.readOnly,
+        }));
+
+    // Phase-scoped fairness: exclude unrevealed phase hidden tests & rubric dimensions
+    const applicableHiddenTests = filterApplicableByPhases(
+      problemSnapshot.hiddenTests,
+      revealedPhaseIds
+    );
+    const applicableRubric = getApplicableRubric(rubric, revealedPhaseIds);
+
+    // Run both visible & applicable hidden evaluation tests against frozen submission snapshot.
+    // Never fall back to unrevealed phase hidden tests when applicableHiddenTests is empty.
     const visibleEval = await executeInSandbox({
       language: problemSnapshot.language,
-      workspaceFiles: currentFiles,
+      workspaceFiles: frozenFiles,
       testFiles: problemSnapshot.visibleTests,
     });
-    const hiddenEval = await executeInSandbox({
-      language: problemSnapshot.language,
-      workspaceFiles: currentFiles,
-      testFiles: problemSnapshot.hiddenTests,
-    });
+    const hiddenEval =
+      applicableHiddenTests.length > 0
+        ? await executeInSandbox({
+            language: problemSnapshot.language,
+            workspaceFiles: frozenFiles,
+            testFiles: applicableHiddenTests,
+          })
+        : null;
 
-    const runEvt = await appendTimelineEvent({
-      sessionId,
-      type: "RUN_COMPLETED",
-      actorRole: "SYSTEM",
-      visibility: "INTERVIEWER_ONLY",
-      payload: {
-        kind: "HIDDEN_EVAL",
-        status: hiddenEval.status,
-        passedCount: hiddenEval.passedCount,
-        totalCount: hiddenEval.totalCount,
-      },
-    });
+    if (visibleEval.status === "UNAVAILABLE" || hiddenEval?.status === "UNAVAILABLE") {
+      throw new Error(
+        `Isolated sandbox runtime unavailable during evaluation (${visibleEval.stderr || hiddenEval?.stderr || "UNAVAILABLE"}). Platform outage is never counted as a candidate failure.`
+      );
+    }
 
-    const hiddenRunRecord = await prisma.executionRun.create({
-      data: {
+    let hiddenRunRecord: ExecutionRun | null = null;
+    if (hiddenEval) {
+      const runEvt = await appendTimelineEvent({
         sessionId,
-        seq: runEvt.seq,
-        kind: "HIDDEN_EVAL",
-        language: problemSnapshot.language,
-        sandboxMode: hiddenEval.sandboxMode,
-        status: hiddenEval.status,
-        passedCount: hiddenEval.passedCount,
-        totalCount: hiddenEval.totalCount,
-        exitCode: hiddenEval.exitCode,
-        durationMs: hiddenEval.durationMs,
-        stdout: hiddenEval.stdout,
-        stderr: hiddenEval.stderr,
-        testCasesJson: JSON.stringify(hiddenEval.testCases),
-      },
-    });
+        type: "RUN_COMPLETED",
+        actorRole: "SYSTEM",
+        visibility: "INTERVIEWER_ONLY",
+        payload: {
+          kind: "HIDDEN_EVAL",
+          evaluationEpoch,
+          status: hiddenEval.status,
+          passedCount: hiddenEval.passedCount,
+          totalCount: hiddenEval.totalCount,
+        },
+      });
+
+      hiddenRunRecord = await prisma.executionRun.create({
+        data: {
+          sessionId,
+          seq: runEvt.seq,
+          evaluationEpoch,
+          kind: "HIDDEN_EVAL",
+          language: problemSnapshot.language,
+          sandboxMode: hiddenEval.sandboxMode,
+          status: hiddenEval.status,
+          passedCount: hiddenEval.passedCount,
+          totalCount: hiddenEval.totalCount,
+          exitCode: hiddenEval.exitCode,
+          durationMs: hiddenEval.durationMs,
+          stdout: hiddenEval.stdout,
+          stderr: hiddenEval.stderr,
+          testCasesJson: JSON.stringify(hiddenEval.testCases),
+        },
+      });
+    }
 
     const { summary: diffSummary, unifiedDiff } = computeWorkspaceDiff(
       problemSnapshot.starterFiles,
-      currentFiles
+      frozenFiles
     );
 
     // Derive process telemetry counts from timeline
@@ -407,12 +600,13 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
       visibleTotal: visibleEval.totalCount,
       visiblePassRate:
         visibleEval.totalCount > 0 ? visibleEval.passedCount / visibleEval.totalCount : 0,
-      hiddenPassed: hiddenEval.passedCount,
-      hiddenTotal: hiddenEval.totalCount,
+      hiddenPassed: hiddenEval?.passedCount ?? 0,
+      hiddenTotal: hiddenEval?.totalCount ?? 0,
       hiddenPassRate:
-        hiddenEval.totalCount > 0 ? hiddenEval.passedCount / hiddenEval.totalCount : 0,
-      sandboxUnavailable:
-        visibleEval.status === "UNAVAILABLE" || hiddenEval.status === "UNAVAILABLE",
+        hiddenEval && hiddenEval.totalCount > 0
+          ? hiddenEval.passedCount / hiddenEval.totalCount
+          : 0,
+      sandboxUnavailable: false,
       totalRuns: session.runs.filter((r) => r.kind === "VISIBLE").length,
       timeSpentSec,
       filesModified: diffSummary.filesChanged,
@@ -430,7 +624,10 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
       tabBlurCount,
     };
 
-    const allRuns = [...session.runs, hiddenRunRecord].map((r) => ({
+    const allRuns = [
+      ...session.runs.filter((r) => r.kind === "VISIBLE"),
+      ...(hiddenRunRecord ? [hiddenRunRecord] : []),
+    ].map((r) => ({
       id: r.id,
       kind: r.kind as "VISIBLE" | "HIDDEN_EVAL",
       status: r.status,
@@ -438,15 +635,17 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
       totalCount: r.totalCount,
     }));
 
+    const aiPolicy = parseJsonWithSchema(session.aiPolicySnapshotJson, AiPolicySnapshotSchema);
     const evalRes = await evaluateInterviewWithRubric(
-      toRuntimeModelConfig(session.evaluatorModel),
+      toRuntimeModelConfig(session.evaluatorModel, aiPolicy.evaluatorModel),
       {
         problemTitle: problemSnapshot.title,
         problemDescriptionMd: problemSnapshot.descriptionMd,
-        rubric,
+        rubric: applicableRubric,
         metrics,
         unifiedDiff,
-        finalFilePaths: currentFiles.filter((f) => !f.readOnly).map((f) => f.path),
+        finalFilePaths: frozenFiles.filter((f) => !f.readOnly).map((f) => f.path),
+        snapshotFiles: frozenFiles.map((f) => ({ path: f.path, content: f.content })),
         chatTranscript: session.aiMessages.map((m) => ({
           id: m.id,
           role: m.role as "USER" | "ASSISTANT",
@@ -457,54 +656,55 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
       }
     );
 
-    // Epoch guard: if the interviewer resumed the session while evaluation was running,
-    // discard stale results instead of overwriting the active session.
-    const finalized = await prisma.interviewSession.updateMany({
-      where: { id: sessionId, status: "EVALUATING", evaluationEpoch },
-      data: {
-        status: "REVIEWED",
-        completedAt: new Date(),
-      },
-    });
-    if (finalized.count === 0) {
-      return;
-    }
+    // Atomic epoch-guarded transaction: update status AND persist report together.
+    const committed = await prisma.$transaction(async (tx) => {
+      const finalized = await tx.interviewSession.updateMany({
+        where: { id: sessionId, status: "EVALUATING", evaluationEpoch },
+        data: {
+          status: "REVIEWED",
+          completedAt: new Date(),
+        },
+      });
+      if (finalized.count === 0) return false;
 
-    await prisma.evaluationReport.upsert({
-      where: { sessionId },
-      update: {
-        evaluationEpoch,
-        evaluatorModelId: session.evaluatorModelId,
-        status: "COMPLETED",
-        errorMessage: null,
-        deterministicMetricsJson: JSON.stringify(metrics),
-        aiDimensionScoresJson: JSON.stringify(evalRes.output.dimensions),
-        aiWeightedScore: evalRes.aiWeightedScore,
-        aiSummary: evalRes.output.summary,
-        aiStrengthsJson: JSON.stringify(evalRes.output.strengths),
-        aiRisksJson: JSON.stringify(evalRes.output.risks),
-        openQuestionsJson: JSON.stringify(evalRes.output.openQuestionsForDebrief ?? []),
-        evaluatorInputTokens: evalRes.inputTokens,
-        evaluatorOutputTokens: evalRes.outputTokens,
-        evaluatorCostUsd: evalRes.estimatedCostUsd,
-      },
-      create: {
-        sessionId,
-        evaluationEpoch,
-        evaluatorModelId: session.evaluatorModelId,
-        status: "COMPLETED",
-        deterministicMetricsJson: JSON.stringify(metrics),
-        aiDimensionScoresJson: JSON.stringify(evalRes.output.dimensions),
-        aiWeightedScore: evalRes.aiWeightedScore,
-        aiSummary: evalRes.output.summary,
-        aiStrengthsJson: JSON.stringify(evalRes.output.strengths),
-        aiRisksJson: JSON.stringify(evalRes.output.risks),
-        openQuestionsJson: JSON.stringify(evalRes.output.openQuestionsForDebrief ?? []),
-        evaluatorInputTokens: evalRes.inputTokens,
-        evaluatorOutputTokens: evalRes.outputTokens,
-        evaluatorCostUsd: evalRes.estimatedCostUsd,
-      },
+      await tx.evaluationReport.upsert({
+        where: { sessionId },
+        update: {
+          evaluationEpoch,
+          evaluatorModelId: session.evaluatorModelId,
+          status: "COMPLETED",
+          errorMessage: null,
+          deterministicMetricsJson: JSON.stringify(metrics),
+          aiDimensionScoresJson: JSON.stringify(evalRes.output.dimensions),
+          aiWeightedScore: evalRes.aiWeightedScore,
+          aiSummary: evalRes.output.summary,
+          aiStrengthsJson: JSON.stringify(evalRes.output.strengths),
+          aiRisksJson: JSON.stringify(evalRes.output.risks),
+          openQuestionsJson: JSON.stringify(evalRes.output.openQuestionsForDebrief ?? []),
+          evaluatorInputTokens: evalRes.inputTokens,
+          evaluatorOutputTokens: evalRes.outputTokens,
+          evaluatorCostUsd: evalRes.estimatedCostUsd,
+        },
+        create: {
+          sessionId,
+          evaluationEpoch,
+          evaluatorModelId: session.evaluatorModelId,
+          status: "COMPLETED",
+          deterministicMetricsJson: JSON.stringify(metrics),
+          aiDimensionScoresJson: JSON.stringify(evalRes.output.dimensions),
+          aiWeightedScore: evalRes.aiWeightedScore,
+          aiSummary: evalRes.output.summary,
+          aiStrengthsJson: JSON.stringify(evalRes.output.strengths),
+          aiRisksJson: JSON.stringify(evalRes.output.risks),
+          openQuestionsJson: JSON.stringify(evalRes.output.openQuestionsForDebrief ?? []),
+          evaluatorInputTokens: evalRes.inputTokens,
+          evaluatorOutputTokens: evalRes.outputTokens,
+          evaluatorCostUsd: evalRes.estimatedCostUsd,
+        },
+      });
+      return true;
     });
+    if (!committed) return;
 
     await appendTimelineEvent({
       sessionId,
@@ -518,31 +718,45 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
       },
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    const failedUpdate = await prisma.interviewSession.updateMany({
-      where: { id: sessionId, status: "EVALUATING", evaluationEpoch },
-      data: { status: "EVALUATION_FAILED" },
-    });
-    if (failedUpdate.count === 0) return;
-
-    const session = await prisma.interviewSession.findUnique({ where: { id: sessionId } });
-    if (session) {
-      await prisma.evaluationReport.upsert({
-        where: { sessionId },
-        update: { evaluationEpoch, status: "FAILED", errorMessage: message },
-        create: {
-          sessionId,
-          evaluationEpoch,
-          evaluatorModelId: session.evaluatorModelId,
-          status: "FAILED",
-          errorMessage: message,
-          deterministicMetricsJson: "{}",
-          aiDimensionScoresJson: "[]",
-          aiWeightedScore: 0,
-          aiSummary: "",
-        },
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    const message = redactDiagnosticSecrets(rawMessage);
+    const failedCommitted = await prisma.$transaction(async (tx) => {
+      const failedUpdate = await tx.interviewSession.updateMany({
+        where: { id: sessionId, status: "EVALUATING", evaluationEpoch },
+        data: { status: "EVALUATION_FAILED" },
       });
-    }
+      if (failedUpdate.count === 0) return false;
+      const session = await tx.interviewSession.findUnique({ where: { id: sessionId } });
+      if (session) {
+        await tx.evaluationReport.upsert({
+          where: { sessionId },
+          update: {
+            evaluationEpoch,
+            status: "FAILED",
+            errorMessage: message,
+            aiDimensionScoresJson: "[]",
+            aiWeightedScore: null,
+            interviewerOverridesJson: null,
+            finalWeightedScore: null,
+            humanAiDelta: null,
+          },
+          create: {
+            sessionId,
+            evaluationEpoch,
+            evaluatorModelId: session.evaluatorModelId,
+            status: "FAILED",
+            errorMessage: message,
+            deterministicMetricsJson: "{}",
+            aiDimensionScoresJson: "[]",
+            aiWeightedScore: null,
+            aiSummary: "",
+          },
+        });
+      }
+      return true;
+    });
+    if (!failedCommitted) return;
+
     await appendTimelineEvent({
       sessionId,
       type: "EVALUATION_FAILED",

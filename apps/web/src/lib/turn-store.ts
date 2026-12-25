@@ -31,6 +31,7 @@ export interface ActiveTurnState {
 
 const globalForTurns = globalThis as unknown as {
   __aisActiveTurns?: Map<string, ActiveTurnState>;
+  __aisInFlightLocks?: Map<string, string>;
 };
 
 function getTurnMap(): Map<string, ActiveTurnState> {
@@ -38,6 +39,34 @@ function getTurnMap(): Map<string, ActiveTurnState> {
     globalForTurns.__aisActiveTurns = new Map();
   }
   return globalForTurns.__aisActiveTurns;
+}
+
+function getLockMap(): Map<string, string> {
+  if (!globalForTurns.__aisInFlightLocks) {
+    globalForTurns.__aisInFlightLocks = new Map();
+  }
+  return globalForTurns.__aisInFlightLocks;
+}
+
+/**
+ * Synchronously claims the single-in-flight-turn mutex for `sessionId` BEFORE any async I/O.
+ * Returns a lock token if acquired, or `null` if another turn is already active.
+ */
+export function tryAcquireInFlightSlot(sessionId: string): string | null {
+  const locks = getLockMap();
+  if (locks.has(sessionId) || hasInFlightTurn(sessionId)) {
+    return null;
+  }
+  const token = crypto.randomUUID();
+  locks.set(sessionId, token);
+  return token;
+}
+
+export function releaseInFlightSlot(sessionId: string, token: string): void {
+  const locks = getLockMap();
+  if (locks.get(sessionId) === token) {
+    locks.delete(sessionId);
+  }
 }
 
 export function hasInFlightTurn(sessionId: string): boolean {

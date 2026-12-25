@@ -31,8 +31,11 @@ export async function GET(req: Request) {
   });
 
   const totalSessions = sessions.length;
-  const completedSessions = sessions.filter((s) =>
-    ["SUBMITTED", "TIMED_OUT", "EVALUATING", "REVIEWED", "DECIDED"].includes(s.status)
+  const startedSessions = sessions.filter((s) => s.startedAt !== null);
+  const completedSessions = startedSessions.filter((s) =>
+    ["SUBMITTED", "TIMED_OUT", "EVALUATING", "EVALUATION_FAILED", "REVIEWED", "DECIDED"].includes(
+      s.status
+    )
   );
   const decidedSessions = sessions.filter((s) => s.evaluation?.decision);
   const hiredSessions = decidedSessions.filter(
@@ -68,7 +71,8 @@ export async function GET(req: Request) {
       difficulty: string;
       sessionCount: number;
       scores: number[];
-      hiddenPassRates: number[];
+      hiddenPassedSum: number;
+      hiddenTotalSum: number;
       durations: number[];
     }
   >();
@@ -114,7 +118,8 @@ export async function GET(req: Request) {
       difficulty: s.problem.difficulty,
       sessionCount: 0,
       scores: [],
-      hiddenPassRates: [],
+      hiddenPassedSum: 0,
+      hiddenTotalSum: 0,
       durations: [],
     };
     pEntry.sessionCount += 1;
@@ -145,32 +150,43 @@ export async function GET(req: Request) {
     };
     iEntry.sessionCount += 1;
 
-    if (s.evaluation && s.evaluation.status === "COMPLETED") {
-      aiScores.push(s.evaluation.aiWeightedScore);
-      const effectiveScore = s.evaluation.finalWeightedScore ?? s.evaluation.aiWeightedScore;
-      pEntry.scores.push(effectiveScore);
+    if (s.evaluation) {
+      const hasCompletedAi = s.evaluation.status === "COMPLETED";
+      const aiScore = hasCompletedAi ? s.evaluation.aiWeightedScore : null;
+      if (aiScore !== null) {
+        aiScores.push(aiScore);
+      }
+      const effectiveScore = s.evaluation.finalWeightedScore ?? aiScore;
+      if (effectiveScore !== null) {
+        pEntry.scores.push(effectiveScore);
+      }
 
       if (s.evaluation.finalWeightedScore !== null) {
         finalScores.push(s.evaluation.finalWeightedScore);
         iEntry.avgFinalScoreSum += s.evaluation.finalWeightedScore;
         iEntry.avgFinalScoreCount += 1;
       }
-      if (s.evaluation.humanAiDelta !== null) {
+      if (aiScore !== null && s.evaluation.humanAiDelta !== null) {
         absDeltas.push(Math.abs(s.evaluation.humanAiDelta));
       }
       if (s.evaluation.decision) {
         iEntry.decidedCount += 1;
         if (HIRE_DECISIONS.has(s.evaluation.decision)) iEntry.hireCount += 1;
       }
-      try {
-        const metrics = parseJsonWithSchema(
-          s.evaluation.deterministicMetricsJson,
-          DeterministicMetricsSchema
-        );
-        pEntry.hiddenPassRates.push(metrics.hiddenPassRate);
-        if (metrics.timeSpentSec > 0) pEntry.durations.push(metrics.timeSpentSec);
-      } catch {
-        // ignore
+      if (hasCompletedAi) {
+        try {
+          const metrics = parseJsonWithSchema(
+            s.evaluation.deterministicMetricsJson,
+            DeterministicMetricsSchema
+          );
+          if (!metrics.sandboxUnavailable && metrics.hiddenTotal > 0) {
+            pEntry.hiddenPassedSum += metrics.hiddenPassed;
+            pEntry.hiddenTotalSum += metrics.hiddenTotal;
+          }
+          if (metrics.timeSpentSec > 0) pEntry.durations.push(metrics.timeSpentSec);
+        } catch {
+          // ignore
+        }
       }
     }
 
@@ -186,7 +202,9 @@ export async function GET(req: Request) {
       totalSessions,
       completedCount: completedSessions.length,
       completionRatePct:
-        totalSessions > 0 ? roundToOneDecimal((completedSessions.length / totalSessions) * 100) : 0,
+        startedSessions.length > 0
+          ? roundToOneDecimal((completedSessions.length / startedSessions.length) * 100)
+          : 0,
       decidedCount: decidedSessions.length,
       hireRatePct:
         decidedSessions.length > 0
@@ -211,11 +229,9 @@ export async function GET(req: Request) {
       sessionCount: p.sessionCount,
       avgScore: avg(p.scores),
       avgHiddenPassRatePct:
-        p.hiddenPassRates.length > 0
-          ? roundToOneDecimal(
-              (p.hiddenPassRates.reduce((a, b) => a + b, 0) / p.hiddenPassRates.length) * 100
-            )
-          : 0,
+        p.hiddenTotalSum > 0
+          ? roundToOneDecimal((p.hiddenPassedSum / p.hiddenTotalSum) * 100)
+          : null,
       avgDurationSec: Math.round(avg(p.durations)),
     })),
     byModel: Array.from(modelMap.values()).map((m) => ({

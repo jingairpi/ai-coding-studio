@@ -76,6 +76,7 @@ export const CodeFileSchema = z.object({
   path: z.string().min(1).max(200),
   content: z.string(),
   readOnly: z.boolean().default(false),
+  phaseId: z.string().min(1).max(64).optional(),
 });
 export type CodeFile = z.infer<typeof CodeFileSchema>;
 
@@ -84,6 +85,7 @@ export const RubricDimensionSchema = z.object({
   name: z.string().min(1).max(120),
   description: z.string().min(1).max(500),
   weight: z.number().positive().max(100),
+  phaseId: z.string().min(1).max(64).optional(),
   anchors: z.object({
     "1": z.string().min(1),
     "2": z.string().min(1),
@@ -106,14 +108,33 @@ export const RubricSchema = z
   .refine(
     (dims) => new Set(dims.map((d) => d.key)).size === dims.length,
     { message: "Rubric dimension keys must be unique" }
+  )
+  .refine(
+    (dims) => dims.some((d) => !d.phaseId),
+    { message: "Rubric must include at least one base dimension without phaseId" }
   );
 export type Rubric = z.infer<typeof RubricSchema>;
+
+export const FrozenModelConfigSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  provider: ModelProviderSchema,
+  modelId: z.string(),
+  baseUrl: z.string().nullable().optional(),
+  temperature: z.number(),
+  maxOutputTokens: z.number().int(),
+  inputCostPer1k: z.number(),
+  outputCostPer1k: z.number(),
+});
+export type FrozenModelConfig = z.infer<typeof FrozenModelConfigSchema>;
 
 export const AiPolicySnapshotSchema = z.object({
   systemPrompt: z.string().min(1),
   maxTurns: z.number().int().min(1).max(200),
   maxTokens: z.number().int().min(500).max(500000),
   allowFileContext: z.boolean().default(true),
+  codingModel: FrozenModelConfigSchema.optional(),
+  evaluatorModel: FrozenModelConfigSchema.optional(),
 });
 export type AiPolicySnapshot = z.infer<typeof AiPolicySnapshotSchema>;
 
@@ -184,12 +205,17 @@ export const DeterministicMetricsSchema = z.object({
 });
 export type DeterministicMetrics = z.infer<typeof DeterministicMetricsSchema>;
 
-export const AiDimensionScoreSchema = z.object({
-  dimensionKey: z.string().min(1),
-  score: z.number().min(1).max(4),
-  rationale: z.string().min(1),
-  evidenceRefs: z.array(z.string().min(1)).min(1),
-});
+export const AiDimensionScoreSchema = z
+  .object({
+    dimensionKey: z.string().min(1),
+    score: z.number().min(1).max(4),
+    rationale: z.string().min(1),
+    evidenceRefs: z.array(z.string().min(1)),
+    insufficientEvidence: z.boolean().optional(),
+  })
+  .refine((d) => d.evidenceRefs.length >= 1 || d.insufficientEvidence === true, {
+    message: "Dimension must include at least one verified evidenceRef or set insufficientEvidence=true",
+  });
 export type AiDimensionScore = z.infer<typeof AiDimensionScoreSchema>;
 
 export const AiEvaluationOutputSchema = z.object({
@@ -269,6 +295,7 @@ export const SubmitDecisionSchema = z.object({
   interviewerSummary: z.string().min(1).max(4000),
   decision: HiringDecisionSchema,
   decisionRationale: z.string().min(1).max(4000),
+  expectedEvaluationEpoch: z.number().int().min(0).optional(),
 });
 
 export function parseJsonWithSchema<S extends z.ZodTypeAny>(raw: string, schema: S): z.output<S> {

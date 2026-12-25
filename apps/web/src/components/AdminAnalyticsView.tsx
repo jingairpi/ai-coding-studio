@@ -27,7 +27,7 @@ interface AnalyticsPayload {
     difficulty: string;
     sessionCount: number;
     avgScore: number;
-    avgHiddenPassRatePct: number;
+    avgHiddenPassRatePct: number | null;
     avgDurationSec: number;
   }>;
   byModel: Array<{
@@ -233,7 +233,9 @@ export function AdminAnalyticsView() {
                   <td className="py-3 px-4 font-mono uppercase text-[11px]">{p.language}</td>
                   <td className="py-3 px-4 tabular-nums">{p.sessionCount}</td>
                   <td className="py-3 px-4 tabular-nums font-semibold">{p.avgScore} / 100</td>
-                  <td className="py-3 px-4 tabular-nums">{p.avgHiddenPassRatePct}%</td>
+                  <td className="py-3 px-4 tabular-nums">
+                    {p.avgHiddenPassRatePct !== null ? `${p.avgHiddenPassRatePct}%` : "N/A"}
+                  </td>
                   <td className="py-3 px-4 tabular-nums">{p.avgDurationSec}s</td>
                 </tr>
               ))

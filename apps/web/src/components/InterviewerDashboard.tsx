@@ -27,7 +27,7 @@ interface SessionSummary {
   inviteToken: string | null;
   evaluation: {
     status: string;
-    aiWeightedScore: number;
+    aiWeightedScore: number | null;
     finalWeightedScore: number | null;
     decision: string | null;
   } | null;
@@ -283,7 +283,9 @@ export function InterviewerDashboard() {
                     {s.evaluation ? (
                       <div>
                         <div className="font-semibold text-slate-900">
-                          {(s.evaluation.finalWeightedScore ?? s.evaluation.aiWeightedScore).toFixed(1)} / 100
+                          {(s.evaluation.finalWeightedScore ?? s.evaluation.aiWeightedScore) !== null
+                            ? `${(s.evaluation.finalWeightedScore ?? s.evaluation.aiWeightedScore)!.toFixed(1)} / 100`
+                            : "Manual review"}
                         </div>
                         <div className="text-[11px] text-slate-500">
                           {s.evaluation.decision || "Pending human decision"}

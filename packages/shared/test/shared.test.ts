@@ -4,10 +4,13 @@ import {
   assertValidSessionTransition,
   BrandConfigSchema,
   canTransitionSessionStatus,
+  computeAiWeightedScore,
   computeFinalScoreWithOverrides,
   computeLineDiffHunks,
   computeWeightedScore,
   computeWorkspaceDiff,
+  filterApplicableByPhases,
+  getApplicableRubric,
   isSessionExpired,
   revertDiffHunk,
   RubricSchema,
@@ -77,6 +80,20 @@ describe("packages/shared — rubric weighted scoring", () => {
         },
       ])
     ).toThrow();
+
+    // Reject rubrics with zero base dimensions (all tied to hidden phases)
+    expect(() =>
+      RubricSchema.parse([
+        {
+          key: "p2_only",
+          name: "Phase 2 Only",
+          description: "Desc",
+          weight: 100,
+          phaseId: "phase-2",
+          anchors: { "1": "a", "2": "b", "3": "c", "4": "d" },
+        },
+      ])
+    ).toThrow(/base dimension/);
   });
 
   it("computes 0..100 weighted scores and human-AI deltas deterministically", () => {
@@ -117,6 +134,64 @@ describe("packages/shared — rubric weighted scoring", () => {
     // Final: 50*(2/3) + 30*(3/3) + 20*(2/3) = 33.333 + 30 + 13.333 = 76.7
     expect(res.finalWeightedScore).toBe(76.7);
     expect(res.humanAiDelta).toBe(20);
+  });
+
+  it("excludes unrevealed phase tests/dimensions and renormalizes weights fairly", () => {
+    const phasedRubric = RubricSchema.parse([
+      {
+        key: "base_correctness",
+        name: "Base Correctness",
+        description: "Base tasks",
+        weight: 70,
+        anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+      },
+      {
+        key: "phase2_ext",
+        name: "Phase 2 Extension",
+        description: "Follow-up phase",
+        weight: 30,
+        phaseId: "phase-2",
+        anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+      },
+    ]);
+
+    const phasedTests = [
+      { path: "tests/test_base.py", content: "", readOnly: true },
+      { path: "tests/test_phase2.py", content: "", readOnly: true, phaseId: "phase-2" },
+    ];
+
+    expect(filterApplicableByPhases(phasedTests, [])).toHaveLength(1);
+    expect(filterApplicableByPhases(phasedTests, ["phase-2"])).toHaveLength(2);
+
+    const applicableUnrevealed = getApplicableRubric(phasedRubric, []);
+    expect(applicableUnrevealed.map((d) => d.key)).toEqual(["base_correctness"]);
+    // Scoring 4/4 on the 70% base dimension renormalizes to 100.0 when phase-2 is unrevealed
+    expect(
+      computeWeightedScore(applicableUnrevealed, new Map([["base_correctness", 4]]))
+    ).toBe(100);
+
+    // Manual completion fallback when AI evaluation failed (empty aiScores)
+    const manualRes = computeFinalScoreWithOverrides(
+      applicableUnrevealed,
+      [],
+      [{ dimensionKey: "base_correctness", score: 3, note: "Manual fallback" }]
+    );
+    expect(manualRes.aiWeightedScore).toBeNull();
+    expect(manualRes.humanAiDelta).toBeNull();
+    expect(manualRes.finalWeightedScore).toBe(66.7);
+
+    // Dimensions flagged insufficientEvidence must return null AI score (never auto-scored)
+    expect(
+      computeAiWeightedScore(applicableUnrevealed, [
+        {
+          dimensionKey: "base_correctness",
+          score: 4,
+          rationale: "ungrounded",
+          evidenceRefs: [],
+          insufficientEvidence: true,
+        },
+      ])
+    ).toBeNull();
   });
 });
 

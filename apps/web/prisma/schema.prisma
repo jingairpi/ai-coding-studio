@@ -111,7 +111,6 @@ model InterviewSession {
   candidateActiveFile    String?
   candidateLastSeenAt    DateTime?
   endedByInterviewer     Boolean   @default(false)
-  preEndStatus           String?
   pendingAiReviewNote    String?
   durationSec            Int
   extraTimeSec           Int       @default(0)
@@ -194,10 +193,11 @@ model AiMessage {
 }
 
 model ExecutionRun {
-  id            String   @id @default(cuid())
-  sessionId     String
-  seq           Int
-  kind          String   // VISIBLE | HIDDEN_EVAL
+  id              String   @id @default(cuid())
+  sessionId       String
+  seq             Int
+  evaluationEpoch Int      @default(0)
+  kind            String   // VISIBLE | HIDDEN_EVAL
   language      String
   sandboxMode   String   // DOCKER | LOCAL_FALLBACK
   status        String   // PASSED | FAILED | ERROR | TIMEOUT | UNAVAILABLE
@@ -255,7 +255,7 @@ model EvaluationReport {
   errorMessage             String?
   deterministicMetricsJson String
   aiDimensionScoresJson    String
-  aiWeightedScore          Float     @default(0)
+  aiWeightedScore          Float?
   aiSummary                String    @default("")
   aiStrengthsJson          String    @default("[]")
   aiRisksJson              String    @default("[]")

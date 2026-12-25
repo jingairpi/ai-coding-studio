@@ -8,7 +8,11 @@ import {
 import { requireStaff } from "@/lib/auth";
 import { appendTimelineEvent, emitEphemeralSessionEvent } from "@/lib/event-bus";
 import { ensureDbReady, prisma } from "@/lib/prisma";
-import { createWorkspaceSnapshot, triggerEvaluationAsync } from "@/lib/session-service";
+import {
+  createWorkspaceSnapshot,
+  freezeSubmissionAndCreateSnapshot,
+  triggerEvaluationAsync,
+} from "@/lib/session-service";
 
 const ControlSchema = z.discriminatedUnion("action", [
   z.object({
@@ -55,6 +59,12 @@ export async function POST(
       return Response.json(
         { error: "Only the assigned interviewer or an admin can control this session" },
         { status: 403 }
+      );
+    }
+    if (session.status === "DECIDED") {
+      return Response.json(
+        { error: "Session final decision is locked and cannot be modified" },
+        { status: 409 }
       );
     }
 
@@ -118,15 +128,34 @@ export async function POST(
       if (!phase) {
         return Response.json({ error: "Hidden phase not found in problem snapshot" }, { status: 404 });
       }
-      const revealed = JSON.parse(session.revealedPhaseIdsJson || "[]") as string[];
-      if (!revealed.includes(phase.id)) {
+      const revealResult = await prisma.$transaction(async (tx) => {
+        // Lock the ACTIVE session row so PostgreSQL serializes phase reveals against submission freeze
+        const activeLock = await tx.interviewSession.updateMany({
+          where: { id, status: "ACTIVE" },
+          data: { updatedAt: new Date() },
+        });
+        if (activeLock.count === 0) {
+          return { notActive: true, applied: false, skippedFiles: [] as string[] };
+        }
+        const current = await tx.interviewSession.findUnique({
+          where: { id },
+          select: { revealedPhaseIdsJson: true },
+        });
+        if (!current) {
+          return { notActive: true, applied: false, skippedFiles: [] as string[] };
+        }
+        const revealed = JSON.parse(current.revealedPhaseIdsJson || "[]") as string[];
+        if (revealed.includes(phase.id)) {
+          return { notActive: false, applied: false, skippedFiles: [] as string[] };
+        }
         const nextRevealed = [...revealed, phase.id];
+        const skippedFiles: string[] = [];
         for (const f of phase.files) {
-          const existing = await prisma.workspaceFile.findUnique({
+          const existing = await tx.workspaceFile.findUnique({
             where: { sessionId_path: { sessionId: id, path: f.path } },
           });
           if (!existing) {
-            await prisma.workspaceFile.create({
+            await tx.workspaceFile.create({
               data: {
                 sessionId: id,
                 path: f.path,
@@ -134,18 +163,30 @@ export async function POST(
                 readOnly: Boolean(f.readOnly),
               },
             });
-          } else if (existing.readOnly || f.readOnly) {
-            // Only update read-only spec/reference files; never clobber candidate edits
-            await prisma.workspaceFile.update({
+          } else if (existing.readOnly) {
+            await tx.workspaceFile.update({
               where: { sessionId_path: { sessionId: id, path: f.path } },
               data: { content: f.content, readOnly: Boolean(f.readOnly) },
             });
+          } else {
+            skippedFiles.push(f.path);
           }
         }
-        await prisma.interviewSession.update({
+        await tx.interviewSession.update({
           where: { id },
           data: { revealedPhaseIdsJson: JSON.stringify(nextRevealed) },
         });
+        return { notActive: false, applied: true, skippedFiles };
+      });
+
+      if (revealResult.notActive) {
+        return Response.json(
+          { error: "Hidden phases can only be revealed while the interview is ACTIVE" },
+          { status: 409 }
+        );
+      }
+
+      if (revealResult.applied) {
         await createWorkspaceSnapshot(id, "PERIODIC");
         await appendTimelineEvent({
           sessionId: id,
@@ -156,27 +197,18 @@ export async function POST(
             phaseId: phase.id,
             title: phase.title,
             files: phase.files.map((f) => f.path),
+            skippedFiles: revealResult.skippedFiles,
           },
         });
       }
-      return Response.json({ ok: true, phaseId: phase.id });
+      return Response.json({ ok: true, phaseId: phase.id, skippedFiles: revealResult.skippedFiles });
     }
 
     if (cmd.action === "END_INTERVIEW") {
-      if (session.status === "DECIDED") {
-        return Response.json({ error: "Session already decided" }, { status: 409 });
-      }
-      const claimed = await prisma.interviewSession.updateMany({
-        where: { id, status: "ACTIVE" },
-        data: {
-          status: "SUBMITTED",
-          endedByInterviewer: true,
-          preEndStatus: "ACTIVE",
-          submittedAt: new Date(),
-        },
+      const froze = await freezeSubmissionAndCreateSnapshot(id, "SUBMITTED", {
+        endedByInterviewer: true,
       });
-      if (claimed.count > 0) {
-        await createWorkspaceSnapshot(id, "SUBMIT");
+      if (froze) {
         await appendTimelineEvent({
           sessionId: id,
           type: "INTERVIEW_ENDED",
@@ -190,12 +222,6 @@ export async function POST(
     }
 
     if (cmd.action === "RESUME_INTERVIEW") {
-      if (session.status === "DECIDED") {
-        return Response.json(
-          { error: "Cannot resume an interview after the final decision is locked" },
-          { status: 409 }
-        );
-      }
       const now = Date.now();
       const requestedExtraMs = (cmd.extraMinutes ?? 0) * 60 * 1000;
       const existingExpiryMs = session.expiresAt ? session.expiresAt.getTime() : 0;
@@ -204,16 +230,37 @@ export async function POST(
           ? new Date(now + Math.max(requestedExtraMs, 5 * 60 * 1000))
           : new Date(existingExpiryMs + requestedExtraMs);
 
-      await prisma.interviewSession.update({
-        where: { id },
-        data: {
-          status: "ACTIVE",
-          endedByInterviewer: false,
-          evaluationEpoch: { increment: 1 },
-          expiresAt: nextExpiresAt,
-          submittedAt: null,
-        },
+      const resumedCount = await prisma.$transaction(async (tx) => {
+        const resumed = await tx.interviewSession.updateMany({
+          where: {
+            id,
+            status: {
+              in: ["SUBMITTED", "TIMED_OUT", "EVALUATING", "EVALUATION_FAILED", "REVIEWED"],
+            },
+          },
+          data: {
+            status: "ACTIVE",
+            endedByInterviewer: false,
+            evaluationEpoch: { increment: 1 },
+            expiresAt: nextExpiresAt,
+            submittedAt: null,
+          },
+        });
+        if (resumed.count > 0) {
+          // Clear any pre-decision EvaluationReport so stale scores from the prior attempt
+          // can never bleed into the next submission's review or manual fallback.
+          await tx.evaluationReport.deleteMany({
+            where: { sessionId: id, decidedAt: null },
+          });
+        }
+        return resumed.count;
       });
+      if (resumedCount === 0) {
+        return Response.json(
+          { error: "Session cannot be resumed from its current status" },
+          { status: 409 }
+        );
+      }
       await appendTimelineEvent({
         sessionId: id,
         type: "INTERVIEW_RESUMED",
@@ -229,11 +276,13 @@ export async function POST(
         where: { id },
         data: { candidateBindingHash: null },
       });
+      // Keep audit record INTERVIEWER_ONLY so newly re-bound candidate streams replaying history
+      // never disconnect themselves; active old sockets disconnect via ephemeral channel below.
       await appendTimelineEvent({
         sessionId: id,
         type: "BINDING_RESET",
         actorRole: auth.staff.role,
-        visibility: "ALL",
+        visibility: "INTERVIEWER_ONLY",
         payload: { resetBy: auth.staff.name },
       });
       emitEphemeralSessionEvent(id, {

@@ -35,13 +35,14 @@ export interface EvaluationPipelineInput {
   metrics: DeterministicMetrics;
   unifiedDiff: string;
   finalFilePaths: string[];
+  snapshotFiles?: Array<{ path: string; content: string }>;
   chatTranscript: EvaluatorChatItem[];
   runs: EvaluatorRunItem[];
 }
 
 export interface EvaluationPipelineResult {
   output: AiEvaluationOutput;
-  aiWeightedScore: number;
+  aiWeightedScore: number | null;
   inputTokens: number;
   outputTokens: number;
   estimatedCostUsd: number;
@@ -103,6 +104,20 @@ function buildEvaluatorPrompt(input: EvaluationPipelineInput): {
           )
           .join("\n");
 
+  // Exclude neutral integrity signals (largePasteCount / tabBlurCount) from LLM scoring input
+  // so they remain human-only debrief context and never cause mechanical score deductions.
+  // When hiddenTotal === 0 (no applicable hidden tests), omit hiddenPassRate and flag N/A explicitly.
+  const {
+    largePasteCount: _lp,
+    tabBlurCount: _tb,
+    hiddenPassRate,
+    ...restMetrics
+  } = input.metrics;
+  const scoringMetrics =
+    input.metrics.hiddenTotal > 0
+      ? { ...restMetrics, hiddenTestsApplicable: true, hiddenPassRate }
+      : { ...restMetrics, hiddenTestsApplicable: false };
+
   const user = [
     `## Problem: ${input.problemTitle}`,
     input.problemDescriptionMd.slice(0, 2000),
@@ -111,7 +126,7 @@ function buildEvaluatorPrompt(input: EvaluationPipelineInput): {
     rubricText,
     "",
     "## Deterministic Process & Outcome Metrics",
-    JSON.stringify(input.metrics, null, 2),
+    JSON.stringify(scoringMetrics, null, 2),
     "",
     "## Execution Runs",
     runsText,
@@ -178,7 +193,10 @@ function buildMockEvaluation(input: EvaluationPipelineInput): AiEvaluationOutput
 
     if (keyLower.includes("correct") || keyLower.includes("problem")) {
       score = correctnessScore;
-      rationale = `Achieved ${metrics.visiblePassed}/${metrics.visibleTotal} visible tests and ${metrics.hiddenPassed}/${metrics.hiddenTotal} hidden evaluation tests across ${metrics.filesModified} modified file(s).`;
+      rationale =
+        metrics.hiddenTotal > 0
+          ? `Achieved ${metrics.visiblePassed}/${metrics.visibleTotal} visible tests and ${metrics.hiddenPassed}/${metrics.hiddenTotal} hidden evaluation tests across ${metrics.filesModified} modified file(s).`
+          : `Achieved ${metrics.visiblePassed}/${metrics.visibleTotal} visible tests across ${metrics.filesModified} modified file(s) (no applicable hidden tests for revealed phases).`;
       if (hiddenRun) refs.push(`run:${hiddenRun.id}`);
       if (visibleRun) refs.push(`run:${visibleRun.id}`);
       refs.push(`file:${primaryFile}:L1`);
@@ -210,16 +228,20 @@ function buildMockEvaluation(input: EvaluationPipelineInput): AiEvaluationOutput
   const strengths: string[] = [];
   const risks: string[] = [];
 
-  if (hiddenRate >= 0.99) {
-    strengths.push("Passed all visible and hidden test suites, including edge cases.");
+  if (metrics.hiddenTotal > 0 && hiddenRate >= 0.99) {
+    strengths.push("Passed all visible and applicable hidden test suites, including edge cases.");
   } else if (metrics.visiblePassRate >= 0.99) {
     strengths.push("Passed all visible tests before submission.");
-    risks.push(
-      `Missed hidden edge-case tests (${metrics.hiddenPassed}/${metrics.hiddenTotal} passed).`
-    );
+    if (metrics.hiddenTotal > 0) {
+      risks.push(
+        `Missed hidden edge-case tests (${metrics.hiddenPassed}/${metrics.hiddenTotal} passed).`
+      );
+    }
   } else {
     risks.push(
-      `Incomplete functional correctness (${metrics.visiblePassed}/${metrics.visibleTotal} visible, ${metrics.hiddenPassed}/${metrics.hiddenTotal} hidden).`
+      metrics.hiddenTotal > 0
+        ? `Incomplete functional correctness (${metrics.visiblePassed}/${metrics.visibleTotal} visible, ${metrics.hiddenPassed}/${metrics.hiddenTotal} hidden).`
+        : `Incomplete functional correctness (${metrics.visiblePassed}/${metrics.visibleTotal} visible; no applicable hidden tests).`
     );
   }
 
@@ -251,7 +273,7 @@ function buildMockEvaluation(input: EvaluationPipelineInput): AiEvaluationOutput
       "Explain the exact invariants enforced by the AI-generated code you applied and how you would harden it under production concurrency."
     );
   }
-  if (metrics.hiddenPassRate < 1) {
+  if (metrics.hiddenTotal > 0 && metrics.hiddenPassRate < 1) {
     openQuestionsForDebrief.push(
       `Hidden edge cases achieved ${metrics.hiddenPassed}/${metrics.hiddenTotal}; what boundary conditions would you test next?`
     );
@@ -260,9 +282,14 @@ function buildMockEvaluation(input: EvaluationPipelineInput): AiEvaluationOutput
     `How would you evolve ${input.problemTitle} for horizontal scale and crash recovery in production?`
   );
 
+  const hiddenSummaryText =
+    metrics.hiddenTotal > 0
+      ? `${Math.round(metrics.hiddenPassRate * 100)}% hidden`
+      : "N/A hidden (none applicable)";
+
   return {
     dimensions,
-    summary: `Candidate completed ${input.problemTitle} in ${metrics.timeSpentSec}s with ${Math.round(metrics.visiblePassRate * 100)}% visible and ${Math.round(metrics.hiddenPassRate * 100)}% hidden test pass rates, using ${metrics.aiTurnsUsed} AI prompt(s).`,
+    summary: `Candidate completed ${input.problemTitle} in ${metrics.timeSpentSec}s with ${Math.round(metrics.visiblePassRate * 100)}% visible and ${hiddenSummaryText} test pass rates, using ${metrics.aiTurnsUsed} AI prompt(s).`,
     strengths,
     risks,
     openQuestionsForDebrief,
@@ -295,27 +322,43 @@ const ALLOWED_METRIC_REFS = new Set([
 
 export function verifyEvidenceRefs(
   refs: string[],
-  input: Pick<EvaluationPipelineInput, "runs" | "chatTranscript" | "finalFilePaths">
-): string[] {
+  input: Pick<EvaluationPipelineInput, "runs" | "chatTranscript" | "finalFilePaths" | "snapshotFiles">
+): { verified: string[]; insufficientEvidence: boolean } {
   const validRuns = new Set(input.runs.map((r) => r.id));
   const validChats = new Set(input.chatTranscript.map((c) => c.id));
   const validFiles = new Set(input.finalFilePaths);
+  const fileLineCounts = new Map<string, number>();
+  if (input.snapshotFiles) {
+    for (const f of input.snapshotFiles) {
+      validFiles.add(f.path);
+      fileLineCounts.set(f.path, Math.max(1, f.content.split(/\r?\n/).length));
+    }
+  }
 
   const verified: string[] = [];
   const seen = new Set<string>();
+  let concreteCount = 0;
 
   for (const raw of refs) {
     const ref = raw.trim();
     if (!ref || seen.has(ref)) continue;
 
     let ok = false;
+    let isConcrete = false;
     if (ref.startsWith("run:")) {
       ok = validRuns.has(ref.slice(4));
+      isConcrete = ok;
     } else if (ref.startsWith("chat:")) {
       ok = validChats.has(ref.slice(5));
+      isConcrete = ok;
     } else if (ref.startsWith("file:")) {
       const m = /^file:(.+):L(\d+)$/.exec(ref);
-      ok = Boolean(m && validFiles.has(m[1]) && Number(m[2]) >= 1);
+      if (m && validFiles.has(m[1])) {
+        const lineNo = Number(m[2]);
+        const maxLines = fileLineCounts.get(m[1]);
+        ok = lineNo >= 1 && (maxLines === undefined || lineNo <= maxLines);
+        isConcrete = ok;
+      }
     } else if (ref.startsWith("metric:")) {
       ok = ALLOWED_METRIC_REFS.has(ref.slice(7));
     }
@@ -323,10 +366,16 @@ export function verifyEvidenceRefs(
     if (ok) {
       seen.add(ref);
       verified.push(ref);
+      if (isConcrete) concreteCount += 1;
     }
   }
 
-  return verified.length > 0 ? verified : ["metric:visiblePassRate"];
+  // A bare metric name alone never satisfies grounded evidence; at least one concrete
+  // run, chat, or frozen-snapshot file citation is required.
+  return {
+    verified: concreteCount > 0 ? verified : [],
+    insufficientEvidence: concreteCount === 0,
+  };
 }
 
 function normalizeAndValidateOutput(
@@ -342,9 +391,11 @@ function normalizeAndValidateOutput(
     ...rawOutput,
     dimensions: input.rubric.map((dim) => {
       const item = byKey.get(dim.key)!;
+      const check = verifyEvidenceRefs(item.evidenceRefs, input);
       return {
         ...item,
-        evidenceRefs: verifyEvidenceRefs(item.evidenceRefs, input),
+        evidenceRefs: check.verified,
+        ...(check.insufficientEvidence ? { insufficientEvidence: true } : {}),
       };
     }),
   };

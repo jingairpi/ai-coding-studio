@@ -151,6 +151,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   const { brand } = useBrand();
   const [session, setSession] = useState<CandidateSessionDTO | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [phaseNotice, setPhaseNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [consentChecked, setConsentChecked] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -182,7 +183,10 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   >({});
   const [undoApply, setUndoApply] = useState<{ path: string; previousContent: string } | null>(null);
 
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const fileRevisionRef = useRef<Map<string, number>>(new Map());
+  const dirtyContentsRef = useRef<Map<string, { content: string; rev: number }>>(new Map());
+  const saveChainsRef = useRef<Map<string, Promise<boolean>>>(new Map());
 
   const hydrate = useCallback((dto: CandidateSessionDTO) => {
     setSession(dto);
@@ -272,8 +276,25 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   useEffect(() => {
     if (!session || session.status === "DECIDED") return;
     const es = new EventSource("/api/candidate/stream");
-    const onUpdate = async () => {
+    const onUpdate = async (ev: MessageEvent) => {
       try {
+        try {
+          const evtData = JSON.parse(ev.data) as {
+            type?: string;
+            payload?: { title?: string; skippedFiles?: string[] };
+          };
+          if (
+            evtData.type === "PHASE_REVEALED" &&
+            Array.isArray(evtData.payload?.skippedFiles) &&
+            evtData.payload.skippedFiles.length > 0
+          ) {
+            setPhaseNotice(
+              `Phase revealed (${evtData.payload.title ?? "Follow-up"}): your existing edits were preserved for ${evtData.payload.skippedFiles.join(", ")}.`
+            );
+          }
+        } catch {
+          // ignore non-JSON frame
+        }
         const res = await fetch("/api/candidate/session");
         if (res.ok) {
           const data = await res.json();
@@ -335,34 +356,91 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   const activeFile = filesMap[activePath] ?? null;
   const knownFilePaths = useMemo(() => Object.keys(filesMap).sort(), [filesMap]);
 
-  const persistFile = useCallback(async (path: string, content: string, createSnapshot = false) => {
-    setSaveState("saving");
-    try {
-      const res = await fetch("/api/candidate/files", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path, content, createSnapshot }),
-      });
-      if (res.ok) {
-        setSaveState("saved");
-      }
-    } catch {
-      setSaveState("dirty");
-    }
+  const markDirty = useCallback((path: string, content: string): number => {
+    const rev = (fileRevisionRef.current.get(path) ?? 0) + 1;
+    fileRevisionRef.current.set(path, rev);
+    dirtyContentsRef.current.set(path, { content, rev });
+    return rev;
   }, []);
 
+  const persistFile = useCallback(
+    (path: string, content: string, createSnapshot = false, expectedRev?: number): Promise<boolean> => {
+      const targetRev = expectedRev ?? fileRevisionRef.current.get(path) ?? 0;
+      const prevChain = saveChainsRef.current.get(path) ?? Promise.resolve(true);
+      const nextChain = prevChain.then(async () => {
+        setSaveState("saving");
+        try {
+          const res = await fetch("/api/candidate/files", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ path, content, createSnapshot }),
+          });
+          if (res.ok) {
+            if (dirtyContentsRef.current.get(path)?.rev === targetRev) {
+              dirtyContentsRef.current.delete(path);
+            }
+            setSaveState(dirtyContentsRef.current.size === 0 ? "saved" : "dirty");
+            return true;
+          }
+          if ((fileRevisionRef.current.get(path) ?? 0) === targetRev) {
+            dirtyContentsRef.current.set(path, { content, rev: targetRev });
+          }
+          setSaveState("dirty");
+          return false;
+        } catch {
+          if ((fileRevisionRef.current.get(path) ?? 0) === targetRev) {
+            dirtyContentsRef.current.set(path, { content, rev: targetRev });
+          }
+          setSaveState("dirty");
+          return false;
+        }
+      });
+      const tracked = nextChain.finally(() => {
+        if (saveChainsRef.current.get(path) === tracked) {
+          saveChainsRef.current.delete(path);
+        }
+      });
+      saveChainsRef.current.set(path, tracked);
+      return tracked;
+    },
+    []
+  );
+
+  const flushAllDirtyFiles = useCallback(async (): Promise<boolean> => {
+    for (const timer of saveTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    saveTimersRef.current.clear();
+
+    const entries = Array.from(dirtyContentsRef.current.entries());
+    for (const [path, entry] of entries) {
+      void persistFile(path, entry.content, false, entry.rev);
+    }
+
+    const inFlight = Array.from(saveChainsRef.current.values());
+    if (inFlight.length === 0) return true;
+    const results = await Promise.all(inFlight);
+    return results.every(Boolean);
+  }, [persistFile]);
+
   function handleCodeChange(newContent: string) {
-    if (!activeFile || activeFile.readOnly) return;
+    if (!activeFile || activeFile.readOnly || submitting) return;
     const targetPath = activeFile.path;
     setFilesMap((prev) => ({
       ...prev,
       [targetPath]: { ...prev[targetPath], content: newContent },
     }));
+    const rev = markDirty(targetPath, newContent);
     setSaveState("dirty");
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = setTimeout(() => {
-      void persistFile(targetPath, newContent, false);
-    }, 500);
+    const existingTimer = saveTimersRef.current.get(targetPath);
+    if (existingTimer) clearTimeout(existingTimer);
+    saveTimersRef.current.set(
+      targetPath,
+      setTimeout(() => {
+        saveTimersRef.current.delete(targetPath);
+        void persistFile(targetPath, newContent, false, rev);
+      }, 500)
+    );
   }
 
   async function handleStartInterview() {
@@ -387,10 +465,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
 
   async function handleRunTests(testNameFilter?: string) {
     if (running) return;
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    if (activeFile && !activeFile.readOnly) {
-      await persistFile(activeFile.path, activeFile.content, false);
-    }
+    await flushAllDirtyFiles();
     setRunning(true);
     setRunningFilter(testNameFilter ?? null);
     try {
@@ -481,10 +556,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   async function handleSendChat(e: React.FormEvent) {
     e.preventDefault();
     if (!chatInput.trim() || chatSending) return;
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    if (activeFile && !activeFile.readOnly) {
-      await persistFile(activeFile.path, activeFile.content, false);
-    }
+    await flushAllDirtyFiles();
     setChatSending(true);
     setChatError(null);
     setStreamingText("");
@@ -516,6 +588,17 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         await consumeSseChatStream(res.body);
       }
     } catch {
+      // Attempt automatic same-page stream reconnect via replay endpoint before surfacing error
+      try {
+        const replayRes = await fetch("/api/candidate/chat?replay=1");
+        if (replayRes.status === 200 && replayRes.body) {
+          setStreamingText("");
+          await consumeSseChatStream(replayRes.body);
+          return;
+        }
+      } catch {
+        // fall through to error display
+      }
       setChatError("Connection interrupted while streaming AI response.");
       setStreamingText(null);
     } finally {
@@ -524,6 +607,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   }
 
   async function handleApplyCodeBlock(messageId: string, code: string) {
+    if (submitting) return;
     const target =
       activeFile && !activeFile.readOnly
         ? activeFile
@@ -536,13 +620,19 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       ...prev,
       [target.path]: { ...target, content: code },
     }));
+    const oldTimer = saveTimersRef.current.get(target.path);
+    if (oldTimer) {
+      clearTimeout(oldTimer);
+      saveTimersRef.current.delete(target.path);
+    }
+    const rev = markDirty(target.path, code);
     setDiffBaselines((prev) => ({
       ...prev,
       [target.path]: { baseline: previousContent, messageId },
     }));
     setUndoApply({ path: target.path, previousContent });
 
-    await persistFile(target.path, code, false);
+    await persistFile(target.path, code, false, rev);
     await fetch("/api/candidate/events", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -581,20 +671,26 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   }
 
   async function handleUndoApply() {
-    if (!undoApply) return;
+    if (submitting || !undoApply) return;
     const { path, previousContent } = undoApply;
     const activeDiff = diffBaselines[path];
     setFilesMap((prev) => ({
       ...prev,
       [path]: { ...prev[path], content: previousContent },
     }));
+    const oldTimer = saveTimersRef.current.get(path);
+    if (oldTimer) {
+      clearTimeout(oldTimer);
+      saveTimersRef.current.delete(path);
+    }
+    const rev = markDirty(path, previousContent);
     setUndoApply(null);
     setDiffBaselines((prev) => {
       const next = { ...prev };
       delete next[path];
       return next;
     });
-    await persistFile(path, previousContent, false);
+    await persistFile(path, previousContent, false, rev);
     if (activeDiff) {
       await logHunkReview(path, activeDiff.messageId, "UNDO", 1);
     }
@@ -602,47 +698,77 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
 
   async function handleCreateFile(e: React.FormEvent) {
     e.preventDefault();
-    const cleaned = newFileName.trim();
+    if (submitting) return;
+    const cleaned = newFileName.trim().replace(/\\/g, "/");
     if (!cleaned) return;
-    const res = await fetch("/api/candidate/files", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: cleaned, content: "" }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setError(data.error || "Could not create file");
+    if (filesMap[cleaned]) {
+      setError(`File "${cleaned}" already exists.`);
       return;
     }
-    setFilesMap((prev) => ({
-      ...prev,
-      [data.file.path]: {
-        path: data.file.path,
-        content: "",
-        readOnly: false,
-        updatedAt: data.file.updatedAt,
-      },
-    }));
-    setActivePath(data.file.path);
-    setNewFileName("");
-    setAddingFile(false);
+    const prevChain = saveChainsRef.current.get(cleaned) ?? Promise.resolve(true);
+    const createChain = prevChain.then(async () => {
+      try {
+        const res = await fetch("/api/candidate/files", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: cleaned, content: "", createOnly: true }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setError(data.error || "Could not create file");
+          return false;
+        }
+        setFilesMap((prev) => ({
+          ...prev,
+          [data.file.path]: {
+            path: data.file.path,
+            content: "",
+            readOnly: false,
+            updatedAt: data.file.updatedAt,
+          },
+        }));
+        setActivePath(data.file.path);
+        setNewFileName("");
+        setAddingFile(false);
+        return true;
+      } catch {
+        setError("Could not create file");
+        return false;
+      }
+    });
+    const tracked = createChain.finally(() => {
+      if (saveChainsRef.current.get(cleaned) === tracked) {
+        saveChainsRef.current.delete(cleaned);
+      }
+    });
+    saveChainsRef.current.set(cleaned, tracked);
+    await tracked;
   }
 
   async function handleSubmitInterview() {
     if (submitting) return;
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    if (activeFile && !activeFile.readOnly) {
-      await persistFile(activeFile.path, activeFile.content, false);
-    }
+    setError(null);
+    // Freeze editor immediately while draining all dirty files and in-flight file writes
     setSubmitting(true);
     try {
+      do {
+        const allSaved = await flushAllDirtyFiles();
+        if (!allSaved) {
+          setError("Failed to save pending file changes before submission. Please retry.");
+          return;
+        }
+      } while (dirtyContentsRef.current.size > 0 || saveChainsRef.current.size > 0);
       const res = await fetch("/api/candidate/submit", { method: "POST" });
       const data = await res.json();
       if (res.ok) {
         setSession((prev) =>
           prev ? { ...prev, status: data.status, submittedAt: data.submittedAt } : prev
         );
+      } else {
+        setError(data.error || "Failed to submit interview.");
       }
+    } catch {
+      setError("Network error while submitting interview. Please retry.");
     } finally {
       setSubmitting(false);
     }
@@ -721,8 +847,9 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                 Plan Mode, and inline diff review (Keep / Undo).
               </li>
               <li>
-                Code snapshots, test executions, AI prompts, and diff review choices are recorded as
-                interview artifacts for automated evaluation and interviewer review.
+                Code snapshots, test executions, AI prompts/replies, diff review choices, and basic
+                window/paste activity are recorded for automated evaluation and interviewer review.
+                Your code and prompts are sent to the configured AI model provider ({session.aiBudget.modelDisplayName}).
               </li>
               <li>
                 Your workspace auto-saves continuously; reloading this tab resumes your session.
@@ -739,8 +866,9 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
               className="mt-1 h-4 w-4 rounded border-slate-600 bg-slate-800"
             />
             <span>
-              I understand the interview rules and consent to code snapshots, test outputs, and AI
-              assistant interactions being recorded for evaluation.
+              I understand the interview rules and consent to code snapshots, test outputs, basic
+              window/paste events, and AI assistant interactions (processed by the configured model
+              provider) being recorded for evaluation.
             </span>
           </label>
 
@@ -1049,6 +1177,38 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             ))}
           </div>
 
+          {error && (
+            <div
+              data-testid="workspace-error-banner"
+              className="bg-rose-500/15 border-b border-rose-500/30 px-4 py-1.5 text-xs text-rose-200 flex items-center justify-between gap-2"
+            >
+              <span>{error}</span>
+              <button
+                type="button"
+                onClick={() => setError(null)}
+                className="text-[11px] underline text-rose-100 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {phaseNotice && (
+            <div
+              data-testid="phase-conflict-banner"
+              className="bg-amber-500/15 border-b border-amber-500/30 px-4 py-1.5 text-xs text-amber-200 flex items-center justify-between gap-2"
+            >
+              <span>{phaseNotice}</span>
+              <button
+                type="button"
+                onClick={() => setPhaseNotice(null)}
+                className="text-[11px] underline text-amber-100 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {undoApply && (
             <div className="bg-indigo-500/15 border-b border-indigo-500/30 px-4 py-1.5 text-xs text-indigo-200 flex items-center justify-between">
               <span>Applied AI code suggestion to {undoApply.path}</span>
@@ -1066,9 +1226,10 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           <div className="flex-1 min-h-0">
             {activeFile && (
               <CodeEditor
+                filePath={activeFile.path}
                 value={activeFile.content}
                 language={activeFile.path.endsWith(".md") ? "markdown" : session.problem.language}
-                readOnly={activeFile.readOnly}
+                readOnly={activeFile.readOnly || submitting}
                 diffBaseline={activeDiffEntry?.baseline ?? null}
                 onChange={handleCodeChange}
                 onSelectionChange={setSelectedCode}
@@ -1078,7 +1239,13 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                   }
                 }}
                 onUndoHunk={(nextContent) => {
+                  if (submitting) return;
                   handleCodeChange(nextContent);
+                  const t = saveTimersRef.current.get(activeFile.path);
+                  if (t) {
+                    clearTimeout(t);
+                    saveTimersRef.current.delete(activeFile.path);
+                  }
                   void persistFile(activeFile.path, nextContent, false);
                   if (activeDiffEntry) {
                     void logHunkReview(activeFile.path, activeDiffEntry.messageId, "UNDO", 1);
@@ -1095,7 +1262,13 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                   });
                 }}
                 onUndoAllHunks={(restored, count) => {
+                  if (submitting) return;
                   handleCodeChange(restored);
+                  const t = saveTimersRef.current.get(activeFile.path);
+                  if (t) {
+                    clearTimeout(t);
+                    saveTimersRef.current.delete(activeFile.path);
+                  }
                   void persistFile(activeFile.path, restored, false);
                   if (activeDiffEntry) {
                     void logHunkReview(activeFile.path, activeDiffEntry.messageId, "UNDO", count);
@@ -1160,7 +1333,6 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                   {latestRun.testCases.length > 0 && (
                     <div className="grid grid-cols-1 gap-1">
                       {latestRun.testCases.map((tc, idx) => {
-                        const shortName = tc.name.split(".").pop() || tc.name;
                         return (
                           <div
                             key={idx}
@@ -1185,10 +1357,10 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                               type="button"
                               data-testid={`run-single-test-${idx}`}
                               disabled={running}
-                              onClick={() => void handleRunTests(shortName)}
+                              onClick={() => void handleRunTests(tc.name)}
                               className="shrink-0 inline-flex items-center gap-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2 py-0.5 text-[10px] font-sans text-slate-200 cursor-pointer"
                             >
-                              {running && runningFilter === shortName ? (
+                              {running && runningFilter === tc.name ? (
                                 <Loader2 className="h-2.5 w-2.5 animate-spin" />
                               ) : (
                                 <Play className="h-2.5 w-2.5" />

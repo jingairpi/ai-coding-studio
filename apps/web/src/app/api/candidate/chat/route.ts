@@ -5,6 +5,8 @@ import {
   ProblemSnapshotSchema,
 } from "@ais/shared";
 import {
+  buildCodingPrompt,
+  estimateTokensRough,
   mentionsTestOutput,
   redactDiagnosticSecrets,
   runCodingAssistant,
@@ -20,9 +22,10 @@ import {
 import {
   finishActiveTurn,
   getActiveTurn,
-  hasInFlightTurn,
   pushTurnDelta,
+  releaseInFlightSlot,
   startActiveTurn,
+  tryAcquireInFlightSlot,
 } from "@/lib/turn-store";
 
 export const dynamic = "force-dynamic";
@@ -122,16 +125,20 @@ export async function POST(req: Request) {
   const auth = await requireCandidateSession();
   if ("error" in auth) return auth.error;
 
-  const latest = await checkAndEnforceTimeout(auth.session.id);
-  if (!latest || latest.status !== "ACTIVE") {
-    return Response.json({ error: "Interview session is not active." }, { status: 409 });
-  }
-
-  if (hasInFlightTurn(latest.id)) {
+  // Synchronous mutex BEFORE any async DB calls prevents concurrent turn races
+  const turnLockToken = tryAcquireInFlightSlot(auth.session.id);
+  if (!turnLockToken) {
     return Response.json(
       { error: "An AI response is already streaming for this session. Please wait for it to finish." },
       { status: 409 }
     );
+  }
+
+  let delegatedLockToStream = false;
+  try {
+  const latest = await checkAndEnforceTimeout(auth.session.id);
+  if (!latest || latest.status !== "ACTIVE") {
+    return Response.json({ error: "Interview session is not active." }, { status: 409 });
   }
 
   let body: z.infer<typeof ChatRequestSchema>;
@@ -146,6 +153,16 @@ export async function POST(req: Request) {
 
   const aiPolicy = parseJsonWithSchema(latest.aiPolicySnapshotJson, AiPolicySnapshotSchema);
   const problemSnapshot = parseJsonWithSchema(latest.problemSnapshotJson, ProblemSnapshotSchema);
+
+  const remainingTokens = Math.max(0, aiPolicy.maxTokens - latest.aiTokensUsed);
+  if (remainingTokens < 64) {
+    return Response.json(
+      {
+        error: `AI assistant token budget reached (${aiPolicy.maxTokens} tokens max). You can continue editing and running tests directly.`,
+      },
+      { status: 429 }
+    );
+  }
 
   // Atomic turn reservation before calling upstream LLM
   const reserved = await prisma.interviewSession.updateMany({
@@ -248,7 +265,8 @@ export async function POST(req: Request) {
     lastVisibleTestOutput: lastTestText,
     planMode: body.planMode,
     reviewNote,
-    maxContextTokens: Math.min(16_000, aiPolicy.maxTokens),
+    // Independent context compaction window, decoupled from cumulative session token budget
+    maxContextTokens: 16_000,
     history: historyRecords.map((h) => ({
       role: h.role === "USER" ? ("user" as const) : ("assistant" as const),
       content: h.content,
@@ -362,8 +380,41 @@ export async function POST(req: Request) {
     return "The AI assistant is temporarily unavailable. You can continue coding and running tests, or notify your interviewer.";
   };
 
+  const frozenModelConfig = toRuntimeModelConfig(auth.session.codingModel, aiPolicy.codingModel);
+  const builtPromptForBudget = buildCodingPrompt(promptInput);
+  // Apply a 1.5x conservative upper-bound margin on rough character-based input estimation
+  // so tokenizer variance across providers does not cause single-turn budget overrun.
+  const estimatedInputTokens = Math.ceil(
+    estimateTokensRough(
+      builtPromptForBudget.system +
+        builtPromptForBudget.messages.map((m) => m.content).join("\n")
+    ) * 1.5
+  );
+  const remainingAfterInput = remainingTokens - estimatedInputTokens;
+  if (remainingAfterInput < 64) {
+    await prisma.interviewSession.update({
+      where: { id: latest.id },
+      data: { aiTurnsUsed: { decrement: 1 } },
+    });
+    return Response.json(
+      {
+        error: `Remaining AI token budget (${remainingTokens} tokens) is insufficient for this request (~${estimatedInputTokens} input tokens).`,
+      },
+      { status: 429 }
+    );
+  }
+
+  const runtimeModelConfig = {
+    ...frozenModelConfig,
+    maxOutputTokens: Math.max(
+      64,
+      Math.min(frozenModelConfig.maxOutputTokens, remainingAfterInput)
+    ),
+  };
+
   if (wantsStream) {
     startActiveTurn(latest.id, userMessageRecord.id);
+    delegatedLockToStream = true;
     const encoder = new TextEncoder();
 
     const stream = new ReadableStream<Uint8Array>({
@@ -394,7 +445,7 @@ export async function POST(req: Request) {
 
         try {
           const aiReply = await streamCodingAssistant(
-            toRuntimeModelConfig(auth.session.codingModel),
+            runtimeModelConfig,
             promptInput,
             (delta) => {
               pushTurnDelta(latest.id, delta);
@@ -413,6 +464,7 @@ export async function POST(req: Request) {
           finishActiveTurn(latest.id, { error: safeMsg });
           send("error", { message: safeMsg });
         } finally {
+          releaseInFlightSlot(latest.id, turnLockToken);
           try {
             controller.close();
           } catch {
@@ -432,14 +484,16 @@ export async function POST(req: Request) {
   }
 
   try {
-    const aiReply = await runCodingAssistant(
-      toRuntimeModelConfig(auth.session.codingModel),
-      promptInput
-    );
+    const aiReply = await runCodingAssistant(runtimeModelConfig, promptInput);
     const payload = await persistCompletion(aiReply);
     return Response.json(payload);
   } catch (err) {
     const safeMsg = await handleProviderError(err);
     return Response.json({ error: safeMsg }, { status: 502 });
+  }
+  } finally {
+    if (!delegatedLockToStream) {
+      releaseInFlightSlot(auth.session.id, turnLockToken);
+    }
   }
 }
