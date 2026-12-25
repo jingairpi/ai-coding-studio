@@ -48,17 +48,17 @@ describe("packages/ai — crypto, zero-leakage prompt, and grounded evaluation",
 
   it("runs Mock coding assistant with realistic code block and token accounting", async () => {
     const res = await runCodingAssistant(mockModel, {
-      problemTitle: "Sliding Window Rate Limiter",
-      problemDescriptionMd: "Implement rate limiter",
+      problemTitle: "GPU Node Health & Remediation Controller",
+      problemDescriptionMd: "Fix INC-401 XID 31 policy classification",
       language: "python",
       systemPrompt: "Be helpful.",
-      activeFile: { path: "rate_limiter.py", content: "class RateLimiter:\n    pass\n" },
+      activeFile: { path: "policy.py", content: "FATAL_XID_CODES = {31, 48, 79, 95}\n" },
       history: [],
-      userMessage: "Help me fix the sliding window boundary bug",
+      userMessage: "Why did XID 31 cordon healthy H100 nodes?",
     });
 
     expect(res.content).toContain("```python");
-    expect(res.content).toContain("class RateLimiter:");
+    expect(res.content).toContain("USER_FAULT_XID_CODES = {31}");
     expect(res.inputTokens).toBeGreaterThan(0);
     expect(res.outputTokens).toBeGreaterThan(0);
     expect(res.estimatedCostUsd).toBeGreaterThan(0);

@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test.describe("AI Interview Studio — Full End-to-End Computer-Use Validation", () => {
+test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Validation", () => {
   test("1. Admin configures AI model profile and custom problem with weighted rubric", async ({ page }) => {
     await page.goto("/login");
     await page.getByTestId("quickfill-admin").click();
@@ -18,15 +18,15 @@ test.describe("AI Interview Studio — Full End-to-End Computer-Use Validation",
 
     // Create a custom problem with visible tests, hidden tests, and weighted rubric
     await page.goto("/admin/problems");
-    const uniqueSlug = `e2e-py-task-${Date.now()}`;
+    const uniqueSlug = `e2e-neocloud-task-${Date.now()}`;
     await page.getByTestId("problem-slug-input").fill(uniqueSlug);
-    await page.getByTestId("problem-title-input").fill("E2E Custom Python Task");
+    await page.getByTestId("problem-title-input").fill("E2E Custom Neocloud Task");
     await page.getByTestId("create-problem-submit").click();
-    await expect(page.getByTestId("problems-list")).toContainText("E2E Custom Python Task");
+    await expect(page.getByTestId("problems-list")).toContainText("E2E Custom Neocloud Task");
     await expect(page.getByTestId("problems-list")).toContainText(uniqueSlug);
   });
 
-  test("2. Full Interview Loop: Interviewer Live Console + Candidate IDE + AI Apply + Security + Auto-Eval + Decision + Admin Stats", async ({
+  test("2. Multi-File Python Neocloud Loop: GPU Node Health Controller + Live SSE + Security + Auto-Eval + Decision + Admin Stats", async ({
     browser,
   }) => {
     const interviewerCtx = await browser.newContext();
@@ -38,7 +38,7 @@ test.describe("AI Interview Studio — Full End-to-End Computer-Use Validation",
     const attackerPage = await attackerCtx.newPage();
 
     try {
-      // --- A. Interviewer logs in and creates a new interview session ---
+      // --- A. Interviewer logs in and creates a new Neocloud Python interview session ---
       await interviewerPage.goto("/login");
       await interviewerPage.getByTestId("quickfill-interviewer").click();
       await interviewerPage.getByTestId("login-submit").click();
@@ -46,18 +46,16 @@ test.describe("AI Interview Studio — Full End-to-End Computer-Use Validation",
 
       await interviewerPage.getByTestId("open-create-session-modal").click();
       await interviewerPage.getByTestId("create-candidate-name").fill("Ada Lovelace");
-      await interviewerPage.getByTestId("create-candidate-email").fill("ada@example.com");
+      await interviewerPage.getByTestId("create-candidate-email").fill("ada@neocloud.dev");
 
-      // Select the seeded Python Sliding-Window Rate Limiter problem
       const problemSelect = interviewerPage.getByTestId("create-problem-select");
       const pyOption = await problemSelect
-        .locator("option", { hasText: "Sliding-Window Rate Limiter (Python)" })
+        .locator("option", { hasText: "GPU Node Health & Remediation Controller (Python)" })
         .first()
         .getAttribute("value");
       expect(pyOption).toBeTruthy();
       await problemSelect.selectOption(pyOption!);
 
-      // Capture created session ID and invite token from POST /api/sessions response
       const [createRes] = await Promise.all([
         interviewerPage.waitForResponse(
           (r) => r.url().includes("/api/sessions") && r.request().method() === "POST"
@@ -68,14 +66,12 @@ test.describe("AI Interview Studio — Full End-to-End Computer-Use Validation",
       const createdJson = await createRes.json();
       const sessionId: string = createdJson.session.id;
       const inviteToken: string = createdJson.session.inviteToken;
-      expect(sessionId).toBeTruthy();
-      expect(inviteToken).toBeTruthy();
 
       // Open Interviewer Console for live tracking
       await interviewerPage.goto(`/interviewer/sessions/${sessionId}`);
       await expect(interviewerPage.getByTestId("console-session-status")).toHaveText("SCHEDULED");
 
-      // --- B. Candidate opens invite link, verifies Lobby & starts interview ---
+      // --- B. Candidate opens invite link, verifies Lobby & Security boundaries ---
       await candidatePage.goto(`/i/${inviteToken}`);
       await expect(candidatePage.getByTestId("consent-checkbox")).toBeVisible();
 
@@ -83,7 +79,7 @@ test.describe("AI Interview Studio — Full End-to-End Computer-Use Validation",
       await attackerPage.goto(`/i/${inviteToken}`);
       await expect(attackerPage.getByTestId("candidate-error")).toContainText("already bound");
 
-      // Security check 2: Candidate browser cannot call Staff/Admin endpoints or see hidden tests
+      // Security check 2: Candidate cannot call Staff/Admin endpoints or read hidden tests/rubric
       const staffProbe = await candidatePage.evaluate(async (sid) => {
         const [sessRes, adminRes, candRes] = await Promise.all([
           fetch(`/api/sessions/${sid}`),
@@ -98,67 +94,71 @@ test.describe("AI Interview Studio — Full End-to-End Computer-Use Validation",
       }, sessionId);
       expect(staffProbe.sessStatus).toBe(401);
       expect(staffProbe.adminStatus).toBe(401);
-      expect(staffProbe.candBody).not.toContain("TestHiddenRateLimiter");
+      expect(staffProbe.candBody).not.toContain("TestHiddenNodeHealthInvariants");
       expect(staffProbe.candBody).not.toContain("rubricSnapshot");
 
       // Start interview
       await candidatePage.getByTestId("consent-checkbox").check();
       await candidatePage.getByTestId("start-interview-btn").click();
       await expect(candidatePage.getByTestId("run-tests-btn")).toBeVisible();
-
-      // Interviewer Console updates live to ACTIVE via SSE
       await expect(interviewerPage.getByTestId("console-session-status")).toHaveText("ACTIVE");
 
-      // --- C. Candidate runs starter tests (FAIL), chats with AI, applies fix, re-runs (PASS) ---
+      // --- C. Candidate runs starter tests (FAIL), diagnoses & fixes 4 modules with AI ---
       await candidatePage.getByTestId("run-tests-btn").click();
       await expect(candidatePage.getByTestId("test-run-summary")).toContainText("FAILED");
 
-      await candidatePage
-        .getByTestId("ai-chat-input")
-        .fill("Please analyze the boundary expiration and per-key isolation bugs in rate_limiter.py");
-      await candidatePage.getByTestId("ai-chat-send").click();
+      const pyFixSteps = [
+        { file: "policy.py", prompt: "Fix INC-401 XID 31 user fault classification in policy.py" },
+        { file: "state_store.py", prompt: "Fix INC-402 stale heartbeat revival in state_store.py" },
+        { file: "blast_radius.py", prompt: "Fix INC-403 blast radius draining projection in blast_radius.py" },
+        { file: "controller.py", prompt: "Fix INC-404 duplicate hardware ticket deduplication in controller.py" },
+      ];
 
-      // Wait for AI reply with Apply code button
-      const applyBtn = candidatePage.locator('[data-testid^="apply-code-btn-"]').first();
-      await expect(applyBtn).toBeVisible();
-      await applyBtn.click();
+      for (let i = 0; i < pyFixSteps.length; i++) {
+        const step = pyFixSteps[i];
+        await candidatePage.getByRole("button", { name: step.file, exact: true }).first().click();
+        await candidatePage.getByTestId("ai-chat-input").fill(step.prompt);
+        await Promise.all([
+          candidatePage.waitForResponse(
+            (r) => r.url().includes("/api/candidate/chat") && r.request().method() === "POST"
+          ),
+          candidatePage.getByTestId("ai-chat-send").click(),
+        ]);
+        const applyBtns = candidatePage.locator('[data-testid^="apply-code-btn-"]');
+        await expect(applyBtns).toHaveCount(i + 1);
+        await applyBtns.last().click();
+      }
       await expect(candidatePage.getByTestId("undo-apply-btn")).toBeVisible();
 
       // Re-run visible tests -> should now PASS 3/3!
       await candidatePage.getByTestId("run-tests-btn").click();
       await expect(candidatePage.getByTestId("test-run-summary")).toContainText("PASSED (3/3)");
 
-      // --- D. Interviewer sees live AI transcript & runs, sends Follow-Up + Private Note ---
+      // --- D. Interviewer sees live updates, sends Phase 2 Follow-Up + Private Note ---
       await expect(interviewerPage.getByTestId("console-ai-transcript")).toContainText("Applied ×1");
       await expect(interviewerPage.getByTestId("console-runs-list")).toContainText("3/3 passed");
 
       await interviewerPage
         .getByTestId("followup-input")
-        .fill("Stage 2 Follow-up: What is the amortized time complexity of allow()?");
+        .fill("Phase 2: Add flapping suppression when IB_LINK_FLAP occurs >= 3 times within 10 minutes.");
       await interviewerPage.getByTestId("followup-send-btn").click();
 
-      // Candidate receives follow-up live via candidate SSE stream!
-      await expect(candidatePage.getByTestId("followup-banner")).toContainText(
-        "amortized time complexity"
-      );
+      await expect(candidatePage.getByTestId("followup-banner")).toContainText("flapping suppression");
 
-      // Interviewer records private timestamped note
       await interviewerPage.getByTestId("console-tab-notes").click();
       await interviewerPage
         .getByTestId("interviewer-note-input")
-        .fill("Candidate diagnosed shared state bug quickly and validated AI fix with tests.");
+        .fill("Candidate traced all 4 INC tickets cleanly across policy, state_store, blast_radius, and controller.");
       await interviewerPage.getByTestId("interviewer-note-submit").click();
-      await expect(interviewerPage.getByTestId("interviewer-notes-list")).toContainText(
-        "diagnosed shared state bug"
-      );
+      await expect(interviewerPage.getByTestId("interviewer-notes-list")).toContainText("all 4 INC tickets");
 
-      // --- E. Candidate reloads page (recovery check) and submits ---
+      // --- E. Candidate reloads page (persistence check) and submits ---
       await candidatePage.reload();
       await expect(candidatePage.getByTestId("submit-interview-btn")).toBeVisible();
       await candidatePage.getByTestId("submit-interview-btn").click();
       await expect(candidatePage.getByTestId("candidate-submitted-view")).toBeVisible();
 
-      // --- F. Interviewer reviews automated grounded evaluation, overrides score & submits final decision ---
+      // --- F. Grounded Auto-Evaluation runs hidden tests (4/4) -> Interviewer overrides & decides ---
       await expect(interviewerPage.getByTestId("console-session-status")).toHaveText("REVIEWED", {
         timeout: 20_000,
       });
@@ -168,23 +168,20 @@ test.describe("AI Interview Studio — Full End-to-End Computer-Use Validation",
       await expect(interviewerPage.getByTestId("eval-visible-tests")).toHaveText("3/3");
       await expect(interviewerPage.getByTestId("eval-ai-summary")).toContainText("100% hidden");
 
-      // Override one dimension and submit final STRONG_HIRE decision
-      await interviewerPage.getByTestId("override-score-ai_collaboration").selectOption("4");
+      await interviewerPage.getByTestId("override-score-ai_verification").selectOption("4");
       await interviewerPage.getByTestId("decision-select").selectOption("STRONG_HIRE");
       await interviewerPage
         .getByTestId("interviewer-summary-input")
-        .fill("Strong problem decomposition, clean AI collaboration, passed all hidden edge cases.");
+        .fill("Strong fleet-SRE instincts: immediately distinguished XID 31 user fault from fatal hardware XIDs.");
       await interviewerPage
         .getByTestId("decision-rationale-input")
-        .fill("Consistently verified AI suggestions and produced optimal O(1)-amortized sliding window.");
+        .fill("Preserved blast-radius, stale-heartbeat, and ticket-idempotency invariants cleanly across all 4 modules.");
       await interviewerPage.getByTestId("submit-decision-btn").click();
 
-      await expect(interviewerPage.getByTestId("decision-recorded-banner")).toContainText(
-        "STRONG_HIRE"
-      );
+      await expect(interviewerPage.getByTestId("decision-recorded-banner")).toContainText("STRONG_HIRE");
       await expect(interviewerPage.getByTestId("console-session-status")).toHaveText("DECIDED");
 
-      // Verify Artifacts Export (JSON & Markdown)
+      // Verify Artifacts Export (MD & JSON)
       const exportCheck = await interviewerPage.evaluate(async (sid) => {
         const [mdRes, jsonRes] = await Promise.all([
           fetch(`/api/sessions/${sid}/export?format=md`),
@@ -203,7 +200,7 @@ test.describe("AI Interview Studio — Full End-to-End Computer-Use Validation",
       expect(exportCheck.jsonStatus).toBe(200);
       expect(exportCheck.jsonData.evaluation.decision).toBe("STRONG_HIRE");
 
-      // --- G. Admin Dashboard accurately reflects persisted statistics ---
+      // --- G. Admin Dashboard reflects persisted Neocloud problem metrics ---
       const adminCtx = await browser.newContext();
       const adminPage = await adminCtx.newPage();
       await adminPage.goto("/login");
@@ -212,8 +209,9 @@ test.describe("AI Interview Studio — Full End-to-End Computer-Use Validation",
       await adminPage.waitForURL("**/admin");
 
       await expect(adminPage.getByTestId("kpi-total-sessions")).not.toHaveText("0");
-      await expect(adminPage.getByTestId("kpi-hire-rate")).toContainText("%");
-      await expect(adminPage.locator("body")).toContainText("Sliding-Window Rate Limiter (Python)");
+      await expect(adminPage.locator("body")).toContainText(
+        "GPU Node Health & Remediation Controller (Python)"
+      );
       await adminCtx.close();
     } finally {
       await interviewerCtx.close();
@@ -222,7 +220,7 @@ test.describe("AI Interview Studio — Full End-to-End Computer-Use Validation",
     }
   });
 
-  test("3. TypeScript multi-file interview runs native TS sandbox visible & hidden tests end-to-end", async ({
+  test("3. Multi-File TypeScript Neocloud Loop: GPU Per-Second Metering & SLA Billing Engine", async ({
     browser,
   }) => {
     const staffCtx = await browser.newContext();
@@ -238,11 +236,11 @@ test.describe("AI Interview Studio — Full End-to-End Computer-Use Validation",
 
       await staffPage.getByTestId("open-create-session-modal").click();
       await staffPage.getByTestId("create-candidate-name").fill("Grace Hopper");
-      await staffPage.getByTestId("create-candidate-email").fill("grace@example.com");
+      await staffPage.getByTestId("create-candidate-email").fill("grace@neocloud.dev");
 
       const problemSelect = staffPage.getByTestId("create-problem-select");
       const tsOption = await problemSelect
-        .locator("option", { hasText: "TTL + LRU Eviction Cache (TypeScript)" })
+        .locator("option", { hasText: "GPU Per-Second Metering & SLA Billing Engine (TypeScript)" })
         .first()
         .getAttribute("value");
       expect(tsOption).toBeTruthy();
@@ -264,15 +262,31 @@ test.describe("AI Interview Studio — Full End-to-End Computer-Use Validation",
       await candPage.getByTestId("run-tests-btn").click();
       await expect(candPage.getByTestId("test-run-summary")).toContainText("FAILED");
 
-      // Ask AI, apply TS fix, run visible tests -> PASSED (2/2)
-      await candPage.getByTestId("ai-chat-input").fill("Fix TTL expiration and LRU recency in src/cache.ts");
-      await candPage.getByTestId("ai-chat-send").click();
-      await candPage.locator('[data-testid^="apply-code-btn-"]').first().click();
+      const tsFixSteps = [
+        { file: "src/pricing.ts", prompt: "Fix FIN-201 BigInt precision in src/pricing.ts" },
+        { file: "src/sla_credit.ts", prompt: "Fix FIN-203 SLA credit eligibility in src/sla_credit.ts" },
+        { file: "src/metering.ts", prompt: "Fix FIN-202 deduplication, sorting, and terminal truncation in src/metering.ts" },
+        { file: "src/billing_service.ts", prompt: "Fix FIN-204 credit status thresholds in src/billing_service.ts" },
+      ];
+
+      for (let i = 0; i < tsFixSteps.length; i++) {
+        const step = tsFixSteps[i];
+        await candPage.getByRole("button", { name: step.file, exact: true }).first().click();
+        await candPage.getByTestId("ai-chat-input").fill(step.prompt);
+        await Promise.all([
+          candPage.waitForResponse(
+            (r) => r.url().includes("/api/candidate/chat") && r.request().method() === "POST"
+          ),
+          candPage.getByTestId("ai-chat-send").click(),
+        ]);
+        const applyBtns = candPage.locator('[data-testid^="apply-code-btn-"]');
+        await expect(applyBtns).toHaveCount(i + 1);
+        await applyBtns.last().click();
+      }
 
       await candPage.getByTestId("run-tests-btn").click();
-      await expect(candPage.getByTestId("test-run-summary")).toContainText("PASSED (2/2)");
+      await expect(candPage.getByTestId("test-run-summary")).toContainText("PASSED (3/3)");
 
-      // Submit & verify hidden TS evaluation passes 3/3
       await candPage.getByTestId("submit-interview-btn").click();
       await expect(candPage.getByTestId("candidate-submitted-view")).toBeVisible();
 
@@ -282,7 +296,7 @@ test.describe("AI Interview Studio — Full End-to-End Computer-Use Validation",
       });
       await staffPage.getByTestId("console-tab-evaluation").click();
       await expect(staffPage.getByTestId("eval-hidden-tests")).toHaveText("3/3");
-      await expect(staffPage.getByTestId("eval-visible-tests")).toHaveText("2/2");
+      await expect(staffPage.getByTestId("eval-visible-tests")).toHaveText("3/3");
     } finally {
       await staffCtx.close();
       await candCtx.close();

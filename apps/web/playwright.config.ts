@@ -1,5 +1,8 @@
 import { defineConfig, devices } from "@playwright/test";
 
+const e2ePort = process.env.E2E_PORT || "3101";
+const baseURL = process.env.E2E_BASE_URL || `http://127.0.0.1:${e2ePort}`;
+
 export default defineConfig({
   testDir: "./e2e",
   timeout: 90_000,
@@ -11,7 +14,7 @@ export default defineConfig({
   workers: 1,
   reporter: [["list"], ["html", { open: "never" }]],
   use: {
-    baseURL: process.env.E2E_BASE_URL || "http://127.0.0.1:3100",
+    baseURL,
     trace: "on-first-retry",
     screenshot: "only-on-failure",
   },
@@ -24,9 +27,9 @@ export default defineConfig({
   webServer: process.env.E2E_SKIP_WEBSERVER
     ? undefined
     : {
-        command: "npm run start",
-        url: "http://127.0.0.1:3100/login",
-        reuseExistingServer: !process.env.CI,
+        command: `npm run start -- --port ${e2ePort}`,
+        url: `${baseURL}/login`,
+        reuseExistingServer: false,
         timeout: 60_000,
         env: {
           ...process.env,
