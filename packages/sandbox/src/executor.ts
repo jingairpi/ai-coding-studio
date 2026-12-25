@@ -1,13 +1,14 @@
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { sanitizeTestNameFilter, sanitizeWorkspacePath, type Language } from "@ais/shared";
 import {
-  NODE_RUNNER_SCRIPT,
+  buildNodeRunnerScript,
+  buildPythonRunnerScript,
   parseGoTestJsonOutput,
   parseMarkerOutput,
-  PYTHON_RUNNER_SCRIPT,
 } from "./runners.ts";
 import type {
   ResolvedSandboxMode,
@@ -152,12 +153,45 @@ async function writeSafeFile(rootDir: string, relativePath: string, content: str
   await fs.writeFile(fullPath, content, "utf8");
 }
 
-function resolveMode(language: Language, requested?: SandboxModeOption): ResolvedSandboxMode {
+function isStrictDockerRequired(requested?: SandboxModeOption): boolean {
+  if (requested === "local-fallback") return false;
+  if (requested === "docker") return true;
+  if (process.env.SANDBOX_REQUIRE_DOCKER === "true") return true;
+  if (
+    process.env.NODE_ENV === "production" &&
+    process.env.SANDBOX_ALLOW_LOCAL_FALLBACK !== "true"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function resolveMode(
+  language: Language,
+  requested?: SandboxModeOption
+): { mode: ResolvedSandboxMode; unavailableReason?: string } {
   const option: SandboxModeOption =
     requested ?? ((process.env.SANDBOX_MODE as SandboxModeOption | undefined) || "auto");
-  if (option === "local-fallback") return "LOCAL_FALLBACK";
-  if (option === "docker") return "DOCKER";
-  return isDockerAvailableForImage(DOCKER_IMAGES[language]) ? "DOCKER" : "LOCAL_FALLBACK";
+  if (option === "local-fallback") {
+    if (process.env.SANDBOX_REQUIRE_DOCKER === "true") {
+      return {
+        mode: "DOCKER",
+        unavailableReason:
+          "Isolated Docker sandbox is strictly required (SANDBOX_REQUIRE_DOCKER=true); local fallback is disabled.",
+      };
+    }
+    return { mode: "LOCAL_FALLBACK" };
+  }
+  const image = DOCKER_IMAGES[language];
+  const dockerReady = isDockerAvailableForImage(image);
+  if (dockerReady) return { mode: "DOCKER" };
+  if (isStrictDockerRequired(option)) {
+    return {
+      mode: "DOCKER",
+      unavailableReason: `Isolated Docker sandbox image (${image}) is unavailable and fail-closed isolation is enforced.`,
+    };
+  }
+  return { mode: "LOCAL_FALLBACK" };
 }
 
 export function detectLocalRuntimeCapabilities(): Record<Language, { available: boolean; detail: string }> {
@@ -185,7 +219,25 @@ export async function executeInSandbox(
   const startedAt = Date.now();
   const timeoutMs = request.timeoutMs ?? (Number(process.env.SANDBOX_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS);
   const safeFilter = sanitizeTestNameFilter(request.testNameFilter);
-  const sandboxMode = resolveMode(request.language, request.mode);
+  const resolved = resolveMode(request.language, request.mode);
+  const sandboxMode = resolved.mode;
+
+  if (resolved.unavailableReason) {
+    return {
+      status: "UNAVAILABLE",
+      sandboxMode,
+      passedCount: 0,
+      totalCount: 0,
+      exitCode: 127,
+      durationMs: Date.now() - startedAt,
+      stdout: "",
+      stderr: resolved.unavailableReason,
+      testCases: [],
+    };
+  }
+
+  const runNonce = crypto.randomBytes(8).toString("hex");
+  const resultMarker = `__AIS_RESULT_${runNonce}__:`;
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "ais-sandbox-"));
 
   try {
@@ -201,11 +253,11 @@ export async function executeInSandbox(
       await writeSafeFile(workDir, safePath, testFile.content);
     }
 
-    // Write immutable runner script last (reserved filename blocked from candidate writes).
+    // Write immutable runner script last with per-run nonce marker (reserved filename blocked from candidate writes).
     if (request.language === "python") {
-      await writeSafeFile(workDir, "_ais_runner.py", PYTHON_RUNNER_SCRIPT);
+      await writeSafeFile(workDir, "_ais_runner.py", buildPythonRunnerScript(resultMarker));
     } else if (request.language === "typescript") {
-      await writeSafeFile(workDir, "_ais_runner.mjs", NODE_RUNNER_SCRIPT);
+      await writeSafeFile(workDir, "_ais_runner.mjs", buildNodeRunnerScript(resultMarker));
     }
 
     let command: string;
@@ -220,7 +272,7 @@ export async function executeInSandbox(
           : request.language === "typescript"
             ? ["node", "--experimental-strip-types", "_ais_runner.mjs"]
             : safeFilter
-              ? ["go", "test", "-json", "-run", goRegex, "./..."]
+              ? ["go", "test", "-json", "-run", `^${goRegex}$`, "./..."]
               : ["go", "test", "-json", "./..."];
 
       command = "docker";
@@ -296,7 +348,7 @@ export async function executeInSandbox(
         command = "go";
         const goRegex = safeFilter ? safeFilter.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "";
         args = safeFilter
-          ? ["test", "-json", "-run", goRegex, "./..."]
+          ? ["test", "-json", "-run", `^${goRegex}$`, "./..."]
           : ["test", "-json", "./..."];
       }
     }
@@ -345,7 +397,7 @@ export async function executeInSandbox(
       };
     }
 
-    const parsed = parseMarkerOutput(runResult.stdout);
+    const parsed = parseMarkerOutput(runResult.stdout, resultMarker);
     if (!parsed) {
       return {
         status: "ERROR",

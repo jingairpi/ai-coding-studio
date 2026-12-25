@@ -297,6 +297,7 @@ export function formatPacketAsHtml(packet: SessionExportPacket, brand: BrandConf
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: https: http:;" />
 <title>${escapeHtml(packet.session.candidateName)} — ${escapeHtml(brand.appName)} Review Packet</title>
 <style>
   :root { --primary: ${escapeHtml(brand.primaryColor)}; --accent: ${escapeHtml(brand.accentColor)}; --surface: ${escapeHtml(brand.surfaceColor)}; --ide: ${escapeHtml(brand.ideSurfaceColor)}; }

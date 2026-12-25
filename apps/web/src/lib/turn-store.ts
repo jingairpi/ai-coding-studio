@@ -1,6 +1,8 @@
+import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 
 export interface ActiveTurnState {
+  turnId: string;
   sessionId: string;
   userMessageId: string;
   accumulated: string;
@@ -38,8 +40,14 @@ function getTurnMap(): Map<string, ActiveTurnState> {
   return globalForTurns.__aisActiveTurns;
 }
 
+export function hasInFlightTurn(sessionId: string): boolean {
+  const current = getTurnMap().get(sessionId);
+  return Boolean(current && !current.done);
+}
+
 export function startActiveTurn(sessionId: string, userMessageId: string): ActiveTurnState {
   const state: ActiveTurnState = {
+    turnId: crypto.randomUUID(),
     sessionId,
     userMessageId,
     accumulated: "",

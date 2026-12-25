@@ -2,7 +2,8 @@ import type { TestCaseResult } from "@ais/shared";
 
 export const RESULT_MARKER = "__AIS_RESULT__:";
 
-export const PYTHON_RUNNER_SCRIPT = `
+export function buildPythonRunnerScript(marker: string = RESULT_MARKER): string {
+  return `
 import json
 import os
 import sys
@@ -63,10 +64,15 @@ def main():
     discovered = loader.discover(start_dir=target_dir, pattern="test_*.py")
     test_filter = os.environ.get("AIS_TEST_FILTER", "").strip().lower()
     if test_filter:
+        all_tests = list(_flatten_tests(discovered))
+        exact = [
+            t for t in all_tests
+            if t.id().lower() == test_filter or t.id().lower().endswith("." + test_filter)
+        ]
+        matched = exact if exact else [t for t in all_tests if test_filter in t.id().lower()]
         suite = unittest.TestSuite()
-        for t in _flatten_tests(discovered):
-            if test_filter in t.id().lower():
-                suite.addTest(t)
+        for t in matched:
+            suite.addTest(t)
     else:
         suite = discovered
     result = AisTestResult()
@@ -79,14 +85,18 @@ def main():
         if not c["passed"] and c.get("error"):
             print(c["error"].strip())
     payload = {"passed": passed, "total": total, "cases": result.cases}
-    print("${RESULT_MARKER}" + json.dumps(payload))
+    print("${marker}" + json.dumps(payload))
     sys.exit(0 if total > 0 and passed == total else 1)
 
 if __name__ == "__main__":
     main()
 `.trimStart();
+}
 
-export const NODE_RUNNER_SCRIPT = `
+export const PYTHON_RUNNER_SCRIPT = buildPythonRunnerScript(RESULT_MARKER);
+
+export function buildNodeRunnerScript(marker: string = RESULT_MARKER): string {
+  return `
 import { run } from "node:test";
 import fs from "node:fs";
 import path from "node:path";
@@ -98,7 +108,7 @@ function collectTestFiles(dir) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       out.push(...collectTestFiles(full));
-    } else if (/\.(test|spec)\.(ts|mts|js|mjs)$/.test(entry.name)) {
+    } else if (/\\.(test|spec)\\.(ts|mts|js|mjs)$/.test(entry.name)) {
       out.push(full);
     }
   }
@@ -106,47 +116,59 @@ function collectTestFiles(dir) {
 }
 
 const files = collectTestFiles(path.join(process.cwd(), "tests"));
-const cases = [];
 const rawFilter = (process.env.AIS_TEST_FILTER || "").trim();
 const escapedFilter = rawFilter.replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&");
-const runOpts = escapedFilter
-  ? { files, testNamePatterns: [new RegExp(escapedFilter, "i")] }
-  : { files };
 
-const stream = run(runOpts);
-for await (const event of stream) {
-  if (event.type === "test:pass") {
-    if (event.data.nesting === 0 && event.data.name) {
-      cases.push({
-        name: event.data.name,
-        passed: true,
-        durationMs: Math.round((event.data.details?.duration_ms ?? 0) * 100) / 100,
-      });
-      console.log(\`[PASS] \${event.data.name}\`);
-    }
-  } else if (event.type === "test:fail") {
-    if (event.data.nesting === 0 && event.data.name) {
-      const errMsg = event.data.details?.error?.cause?.message
-        || event.data.details?.error?.message
-        || String(event.data.details?.error ?? "Test failed");
-      cases.push({
-        name: event.data.name,
-        passed: false,
-        durationMs: Math.round((event.data.details?.duration_ms ?? 0) * 100) / 100,
-        error: errMsg,
-      });
-      console.log(\`[FAIL] \${event.data.name}: \${errMsg}\`);
+async function executeRun(pattern) {
+  const localCases = [];
+  const runOpts = pattern ? { files, testNamePatterns: [pattern] } : { files };
+  const stream = run(runOpts);
+  for await (const event of stream) {
+    if (event.type === "test:pass") {
+      if (event.data.nesting === 0 && event.data.name) {
+        localCases.push({
+          name: event.data.name,
+          passed: true,
+          durationMs: Math.round((event.data.details?.duration_ms ?? 0) * 100) / 100,
+        });
+        console.log(\`[PASS] \${event.data.name}\`);
+      }
+    } else if (event.type === "test:fail") {
+      if (event.data.nesting === 0 && event.data.name) {
+        const errMsg = event.data.details?.error?.cause?.message
+          || event.data.details?.error?.message
+          || String(event.data.details?.error ?? "Test failed");
+        localCases.push({
+          name: event.data.name,
+          passed: false,
+          durationMs: Math.round((event.data.details?.duration_ms ?? 0) * 100) / 100,
+          error: errMsg,
+        });
+        console.log(\`[FAIL] \${event.data.name}: \${errMsg}\`);
+      }
     }
   }
+  return localCases;
+}
+
+let cases = await executeRun(escapedFilter ? new RegExp("^" + escapedFilter + "$", "i") : null);
+if (escapedFilter && cases.length === 0) {
+  cases = await executeRun(new RegExp(escapedFilter, "i"));
 }
 
 const passed = cases.filter((c) => c.passed).length;
 const total = cases.length;
-console.log("${RESULT_MARKER}" + JSON.stringify({ passed, total, cases }));
+console.log("${marker}" + JSON.stringify({ passed, total, cases }));
 process.exit(total > 0 && passed === total ? 0 : 1);
 `.trimStart();
+}
 
-export function parseMarkerOutput(stdout: string): {
+export const NODE_RUNNER_SCRIPT = buildNodeRunnerScript(RESULT_MARKER);
+
+export function parseMarkerOutput(
+  stdout: string,
+  marker: string = RESULT_MARKER
+): {
   passed: number;
   total: number;
   cases: TestCaseResult[];
@@ -157,9 +179,9 @@ export function parseMarkerOutput(stdout: string): {
   const keptLines: string[] = [];
 
   for (const line of lines) {
-    if (line.startsWith(RESULT_MARKER)) {
+    if (line.startsWith(marker)) {
       try {
-        const json = JSON.parse(line.slice(RESULT_MARKER.length));
+        const json = JSON.parse(line.slice(marker.length));
         if (typeof json.passed === "number" && typeof json.total === "number" && Array.isArray(json.cases)) {
           parsed = json;
           continue;

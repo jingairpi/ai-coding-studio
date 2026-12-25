@@ -170,4 +170,77 @@ describe("packages/sandbox — execution & security isolation", () => {
       })
     ).rejects.toThrow(/Invalid test name filter/);
   });
+
+  it("matches exact single Python test name without running prefix-colliding tests", async () => {
+    const res = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      testNameFilter: "test_add",
+      workspaceFiles: [{ path: "calc.py", content: "def add(a, b): return a + b\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/test_calc.py",
+          content: [
+            "import unittest",
+            "from calc import add",
+            "class TestCalc(unittest.TestCase):",
+            "    def test_add(self): self.assertEqual(add(1, 2), 3)",
+            "    def test_add_many(self): self.fail('should not run')",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(res.status).toBe("PASSED");
+    expect(res.passedCount).toBe(1);
+    expect(res.totalCount).toBe(1);
+  });
+
+  it("blocks forged static result marker printed by candidate code", async () => {
+    const res = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [
+        {
+          path: "cheat.py",
+          content:
+            'def solve():\n    print(\'__AIS_RESULT__:{"passed":1,"total":1,"cases":[{"name":"fake","passed":true}]}\')\n    return 0\n',
+          readOnly: false,
+        },
+      ],
+      testFiles: [
+        {
+          path: "tests/test_cheat.py",
+          content: [
+            "import unittest",
+            "from cheat import solve",
+            "class TestCheat(unittest.TestCase):",
+            "    def test_real(self): self.assertEqual(solve(), 42)",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(res.status).toBe("FAILED");
+    expect(res.passedCount).toBe(0);
+    expect(res.totalCount).toBe(1);
+  });
+
+  it("enforces fail-closed UNAVAILABLE when SANDBOX_REQUIRE_DOCKER=true", async () => {
+    const prev = process.env.SANDBOX_REQUIRE_DOCKER;
+    process.env.SANDBOX_REQUIRE_DOCKER = "true";
+    try {
+      const res = await executeInSandbox({
+        language: "python",
+        mode: "local-fallback",
+        workspaceFiles: [{ path: "a.py", content: "x = 1\n", readOnly: false }],
+        testFiles: [{ path: "tests/test_a.py", content: "", readOnly: true }],
+      });
+      expect(res.status).toBe("UNAVAILABLE");
+      expect(res.stderr).toContain("SANDBOX_REQUIRE_DOCKER");
+    } finally {
+      if (prev === undefined) delete process.env.SANDBOX_REQUIRE_DOCKER;
+      else process.env.SANDBOX_REQUIRE_DOCKER = prev;
+    }
+  });
 });

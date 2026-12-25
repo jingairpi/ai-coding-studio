@@ -1,4 +1,8 @@
-import { subscribeSessionEvents, type EmittedTimelineEvent } from "@/lib/event-bus";
+import {
+  subscribeEphemeralEvents,
+  subscribeSessionEvents,
+  type EmittedTimelineEvent,
+} from "@/lib/event-bus";
 import { prisma } from "@/lib/prisma";
 import { requireCandidateSession } from "@/lib/session-service";
 
@@ -10,6 +14,7 @@ const ALLOWED_CANDIDATE_EVENTS = new Set([
   "PHASE_REVEALED",
   "INTERVIEW_ENDED",
   "INTERVIEW_RESUMED",
+  "BINDING_RESET",
   "STATUS_CHANGED",
 ]);
 
@@ -30,11 +35,25 @@ export async function GET(req: Request) {
 
   const encoder = new TextEncoder();
   let unsubscribe: (() => void) | null = null;
+  let unsubscribeEphemeral: (() => void) | null = null;
   let pollInterval: ReturnType<typeof setInterval> | null = null;
   let closed = false;
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
+      const closeStream = () => {
+        if (closed) return;
+        closed = true;
+        if (unsubscribe) unsubscribe();
+        if (unsubscribeEphemeral) unsubscribeEphemeral();
+        if (pollInterval) clearInterval(pollInterval);
+        try {
+          controller.close();
+        } catch {
+          // ignore
+        }
+      };
+
       const sendIfAllowed = (evt: EmittedTimelineEvent) => {
         if (closed || evt.seq <= lastSeq) return;
         lastSeq = evt.seq;
@@ -50,7 +69,10 @@ export async function GET(req: Request) {
         try {
           controller.enqueue(encoder.encode(safeFrame));
         } catch {
-          closed = true;
+          closeStream();
+        }
+        if (evt.type === "BINDING_RESET") {
+          closeStream();
         }
       };
 
@@ -80,8 +102,26 @@ export async function GET(req: Request) {
       };
 
       unsubscribe = subscribeSessionEvents(sessionId, sendIfAllowed);
+      unsubscribeEphemeral = subscribeEphemeralEvents(sessionId, (evt) => {
+        if (closed || evt.type !== "BINDING_RESET") return;
+        try {
+          controller.enqueue(
+            encoder.encode(
+              `event: candidate_update\ndata: ${JSON.stringify({
+                type: "BINDING_RESET",
+                payload: evt.payload,
+              })}\n\n`
+            )
+          );
+        } catch {
+          // ignore
+        }
+        closeStream();
+      });
       await catchUp();
-      controller.enqueue(encoder.encode(`: connected\n\n`));
+      if (!closed) {
+        controller.enqueue(encoder.encode(`: connected\n\n`));
+      }
 
       pollInterval = setInterval(() => {
         if (closed) return;
@@ -89,13 +129,14 @@ export async function GET(req: Request) {
         try {
           controller.enqueue(encoder.encode(`: ping\n\n`));
         } catch {
-          closed = true;
+          closeStream();
         }
       }, 2000);
     },
     cancel() {
       closed = true;
       if (unsubscribe) unsubscribe();
+      if (unsubscribeEphemeral) unsubscribeEphemeral();
       if (pollInterval) clearInterval(pollInterval);
     },
   });

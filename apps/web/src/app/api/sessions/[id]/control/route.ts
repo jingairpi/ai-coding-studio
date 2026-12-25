@@ -6,7 +6,7 @@ import {
   ProblemSnapshotSchema,
 } from "@ais/shared";
 import { requireStaff } from "@/lib/auth";
-import { appendTimelineEvent } from "@/lib/event-bus";
+import { appendTimelineEvent, emitEphemeralSessionEvent } from "@/lib/event-bus";
 import { ensureDbReady, prisma } from "@/lib/prisma";
 import { createWorkspaceSnapshot, triggerEvaluationAsync } from "@/lib/session-service";
 
@@ -51,6 +51,12 @@ export async function POST(
     const cmd = ControlSchema.parse(await req.json());
     const session = await prisma.interviewSession.findUnique({ where: { id } });
     if (!session) return Response.json({ error: "Session not found" }, { status: 404 });
+    if (auth.staff.role !== "ADMIN" && session.interviewerId !== auth.staff.userId) {
+      return Response.json(
+        { error: "Only the assigned interviewer or an admin can control this session" },
+        { status: 403 }
+      );
+    }
 
     if (cmd.action === "EXTEND_TIME") {
       const addSec = cmd.minutes * 60;
@@ -116,16 +122,25 @@ export async function POST(
       if (!revealed.includes(phase.id)) {
         const nextRevealed = [...revealed, phase.id];
         for (const f of phase.files) {
-          await prisma.workspaceFile.upsert({
+          const existing = await prisma.workspaceFile.findUnique({
             where: { sessionId_path: { sessionId: id, path: f.path } },
-            update: { content: f.content, readOnly: Boolean(f.readOnly) },
-            create: {
-              sessionId: id,
-              path: f.path,
-              content: f.content,
-              readOnly: Boolean(f.readOnly),
-            },
           });
+          if (!existing) {
+            await prisma.workspaceFile.create({
+              data: {
+                sessionId: id,
+                path: f.path,
+                content: f.content,
+                readOnly: Boolean(f.readOnly),
+              },
+            });
+          } else if (existing.readOnly || f.readOnly) {
+            // Only update read-only spec/reference files; never clobber candidate edits
+            await prisma.workspaceFile.update({
+              where: { sessionId_path: { sessionId: id, path: f.path } },
+              data: { content: f.content, readOnly: Boolean(f.readOnly) },
+            });
+          }
         }
         await prisma.interviewSession.update({
           where: { id },
@@ -181,22 +196,20 @@ export async function POST(
           { status: 409 }
         );
       }
-      if (session.status === "EVALUATING") {
-        return Response.json(
-          { error: "Wait for active evaluation to finish before resuming" },
-          { status: 409 }
-        );
-      }
-      const addMs = (cmd.extraMinutes ?? 10) * 60 * 1000;
       const now = Date.now();
-      const baseExpiry = session.expiresAt ? Math.max(now, session.expiresAt.getTime()) : now;
-      const nextExpiresAt = new Date(baseExpiry + Math.max(addMs, 5 * 60 * 1000));
+      const requestedExtraMs = (cmd.extraMinutes ?? 0) * 60 * 1000;
+      const existingExpiryMs = session.expiresAt ? session.expiresAt.getTime() : 0;
+      const nextExpiresAt =
+        existingExpiryMs <= now
+          ? new Date(now + Math.max(requestedExtraMs, 5 * 60 * 1000))
+          : new Date(existingExpiryMs + requestedExtraMs);
 
       await prisma.interviewSession.update({
         where: { id },
         data: {
           status: "ACTIVE",
           endedByInterviewer: false,
+          evaluationEpoch: { increment: 1 },
           expiresAt: nextExpiresAt,
           submittedAt: null,
         },
@@ -215,6 +228,17 @@ export async function POST(
       await prisma.interviewSession.update({
         where: { id },
         data: { candidateBindingHash: null },
+      });
+      await appendTimelineEvent({
+        sessionId: id,
+        type: "BINDING_RESET",
+        actorRole: auth.staff.role,
+        visibility: "ALL",
+        payload: { resetBy: auth.staff.name },
+      });
+      emitEphemeralSessionEvent(id, {
+        type: "BINDING_RESET",
+        payload: { resetBy: auth.staff.name },
       });
       return Response.json({ ok: true });
     }

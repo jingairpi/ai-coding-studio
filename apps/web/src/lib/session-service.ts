@@ -275,7 +275,7 @@ export function triggerEvaluationAsync(sessionId: string): void {
 export async function runEvaluationPipeline(sessionId: string): Promise<void> {
   await ensureDbReady();
 
-  // Atomically claim transition into EVALUATING
+  // Atomically claim transition into EVALUATING and capture evaluationEpoch
   const claimed = await prisma.interviewSession.updateMany({
     where: {
       id: sessionId,
@@ -284,6 +284,13 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
     data: { status: "EVALUATING" },
   });
   if (claimed.count === 0) return;
+
+  const initialSession = await prisma.interviewSession.findUnique({
+    where: { id: sessionId },
+    select: { evaluationEpoch: true },
+  });
+  if (!initialSession) return;
+  const evaluationEpoch = initialSession.evaluationEpoch;
 
   await appendTimelineEvent({
     sessionId,
@@ -450,9 +457,23 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
       }
     );
 
+    // Epoch guard: if the interviewer resumed the session while evaluation was running,
+    // discard stale results instead of overwriting the active session.
+    const finalized = await prisma.interviewSession.updateMany({
+      where: { id: sessionId, status: "EVALUATING", evaluationEpoch },
+      data: {
+        status: "REVIEWED",
+        completedAt: new Date(),
+      },
+    });
+    if (finalized.count === 0) {
+      return;
+    }
+
     await prisma.evaluationReport.upsert({
       where: { sessionId },
       update: {
+        evaluationEpoch,
         evaluatorModelId: session.evaluatorModelId,
         status: "COMPLETED",
         errorMessage: null,
@@ -469,6 +490,7 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
       },
       create: {
         sessionId,
+        evaluationEpoch,
         evaluatorModelId: session.evaluatorModelId,
         status: "COMPLETED",
         deterministicMetricsJson: JSON.stringify(metrics),
@@ -481,14 +503,6 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
         evaluatorInputTokens: evalRes.inputTokens,
         evaluatorOutputTokens: evalRes.outputTokens,
         evaluatorCostUsd: evalRes.estimatedCostUsd,
-      },
-    });
-
-    await prisma.interviewSession.update({
-      where: { id: sessionId },
-      data: {
-        status: "REVIEWED",
-        completedAt: new Date(),
       },
     });
 
@@ -505,17 +519,20 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    await prisma.interviewSession.update({
-      where: { id: sessionId },
+    const failedUpdate = await prisma.interviewSession.updateMany({
+      where: { id: sessionId, status: "EVALUATING", evaluationEpoch },
       data: { status: "EVALUATION_FAILED" },
     });
+    if (failedUpdate.count === 0) return;
+
     const session = await prisma.interviewSession.findUnique({ where: { id: sessionId } });
     if (session) {
       await prisma.evaluationReport.upsert({
         where: { sessionId },
-        update: { status: "FAILED", errorMessage: message },
+        update: { evaluationEpoch, status: "FAILED", errorMessage: message },
         create: {
           sessionId,
+          evaluationEpoch,
           evaluatorModelId: session.evaluatorModelId,
           status: "FAILED",
           errorMessage: message,

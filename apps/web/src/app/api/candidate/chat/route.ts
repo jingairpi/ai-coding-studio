@@ -6,6 +6,7 @@ import {
 } from "@ais/shared";
 import {
   mentionsTestOutput,
+  redactDiagnosticSecrets,
   runCodingAssistant,
   streamCodingAssistant,
 } from "@ais/ai";
@@ -19,6 +20,7 @@ import {
 import {
   finishActiveTurn,
   getActiveTurn,
+  hasInFlightTurn,
   pushTurnDelta,
   startActiveTurn,
 } from "@/lib/turn-store";
@@ -123,6 +125,13 @@ export async function POST(req: Request) {
   const latest = await checkAndEnforceTimeout(auth.session.id);
   if (!latest || latest.status !== "ACTIVE") {
     return Response.json({ error: "Interview session is not active." }, { status: 409 });
+  }
+
+  if (hasInFlightTurn(latest.id)) {
+    return Response.json(
+      { error: "An AI response is already streaming for this session. Please wait for it to finish." },
+      { status: 409 }
+    );
   }
 
   let body: z.infer<typeof ChatRequestSchema>;
@@ -239,7 +248,7 @@ export async function POST(req: Request) {
     lastVisibleTestOutput: lastTestText,
     planMode: body.planMode,
     reviewNote,
-    maxContextTokens: aiPolicy.maxTokens,
+    maxContextTokens: Math.min(16_000, aiPolicy.maxTokens),
     history: historyRecords.map((h) => ({
       role: h.role === "USER" ? ("user" as const) : ("assistant" as const),
       content: h.content,
@@ -346,7 +355,7 @@ export async function POST(req: Request) {
       payload: {
         modelName: auth.session.codingModel.name,
         provider: auth.session.codingModel.provider,
-        diagnostic: rawDetail.slice(0, 500),
+        diagnostic: redactDiagnosticSecrets(rawDetail),
       },
     });
     // Candidate receives a calm, non-leaking availability notice

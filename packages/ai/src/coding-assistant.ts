@@ -20,6 +20,18 @@ export function mentionsTestOutput(message: string): boolean {
 }
 
 /**
+ * Strips common secret/credential shapes from upstream provider diagnostics
+ * before persisting them to interviewer-visible error events.
+ */
+export function redactDiagnosticSecrets(raw: string): string {
+  return raw
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,})\b/g, "[REDACTED_KEY]")
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]")
+    .replace(/([?&](?:api_?key|key|token|secret)=)[^&\s]+/gi, "$1[REDACTED]")
+    .slice(0, 500);
+}
+
+/**
  * Structurally excludes hidden tests, unrevealed phases, and rubric criteria
  * so Coding AI can never leak evaluation secrets.
  */

@@ -28,7 +28,7 @@ export async function POST(req: Request) {
 
     const updated = await prisma.interviewSession.updateMany({
       where: { id: session.id, status: { in: ["LOBBY", "SCHEDULED"] } },
-      data: { status: "ACTIVE", startedAt, expiresAt },
+      data: { status: "ACTIVE", consentAcceptedAt: startedAt, startedAt, expiresAt },
     });
 
     if (updated.count > 0) {

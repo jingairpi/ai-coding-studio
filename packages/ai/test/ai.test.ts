@@ -5,7 +5,9 @@ import {
   decryptSecret,
   encryptSecret,
   evaluateInterviewWithRubric,
+  redactDiagnosticSecrets,
   runCodingAssistant,
+  verifyEvidenceRefs,
   type RuntimeModelConfig,
 } from "../src/index.ts";
 
@@ -132,5 +134,39 @@ describe("packages/ai — crypto, zero-leakage prompt, and grounded evaluation",
     expect(evalRes.output.dimensions).toHaveLength(3);
     expect(evalRes.output.dimensions[0].evidenceRefs).toContain("run:run_h1");
     expect(evalRes.output.dimensions[1].evidenceRefs).toContain("chat:msg_1");
+  });
+
+  it("strips hallucinated evidence references and redacts secrets from diagnostics", () => {
+    const verified = verifyEvidenceRefs(
+      [
+        "run:run_real",
+        "run:run_fake",
+        "chat:chat_real",
+        "chat:chat_fake",
+        "file:policy.py:L12",
+        "file:secret_hidden.py:L1",
+        "metric:aiTurnsUsed",
+      ],
+      {
+        runs: [{ id: "run_real", kind: "VISIBLE", status: "PASSED", passedCount: 1, totalCount: 1 }],
+        chatTranscript: [{ id: "chat_real", role: "USER", content: "hi", appliedCount: 0 }],
+        finalFilePaths: ["policy.py"],
+      }
+    );
+    expect(verified).toEqual([
+      "run:run_real",
+      "chat:chat_real",
+      "file:policy.py:L12",
+      "metric:aiTurnsUsed",
+    ]);
+
+    const redacted = redactDiagnosticSecrets(
+      "401 Unauthorized for Authorization: Bearer eyJhbGciOiJIUzI1NiJ9 with key sk-proj-secret123456789 at https://api.example.com?api_key=abc999"
+    );
+    expect(redacted).not.toContain("sk-proj-secret123456789");
+    expect(redacted).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+    expect(redacted).not.toContain("abc999");
+    expect(redacted).toContain("[REDACTED_KEY]");
+    expect(redacted).toContain("[REDACTED]");
   });
 });

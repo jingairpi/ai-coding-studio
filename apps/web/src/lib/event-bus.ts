@@ -26,9 +26,15 @@ function getEventBus(): EventEmitter {
   return globalForBus.__aisEventBus;
 }
 
+export interface EphemeralSessionEvent {
+  type: "PRESENCE" | "BINDING_RESET";
+  payload: Record<string, unknown>;
+}
+
 /**
- * Atomically reserves a monotonic per-session `seq`,
- * persists TimelineEvent, and broadcasts via global EventBus.
+ * Atomically reserves a monotonic per-session `seq` and persists TimelineEvent
+ * inside a single DB transaction so concurrent commits can never skip an event
+ * during `seq > lastSeq` polling, then broadcasts via global EventBus.
  */
 export async function appendTimelineEvent(params: {
   sessionId: string;
@@ -41,21 +47,23 @@ export async function appendTimelineEvent(params: {
   const visibility = params.visibility ?? "INTERVIEWER_ONLY";
   const payload = params.payload ?? {};
 
-  const updated = await prisma.interviewSession.update({
-    where: { id: params.sessionId },
-    data: { lastSeq: { increment: 1 } },
-    select: { lastSeq: true },
-  });
+  const record = await prisma.$transaction(async (tx) => {
+    const updated = await tx.interviewSession.update({
+      where: { id: params.sessionId },
+      data: { lastSeq: { increment: 1 } },
+      select: { lastSeq: true },
+    });
 
-  const record = await prisma.timelineEvent.create({
-    data: {
-      sessionId: params.sessionId,
-      seq: updated.lastSeq,
-      type: params.type,
-      actorRole: params.actorRole,
-      visibility,
-      payloadJson: JSON.stringify(payload),
-    },
+    return tx.timelineEvent.create({
+      data: {
+        sessionId: params.sessionId,
+        seq: updated.lastSeq,
+        type: params.type,
+        actorRole: params.actorRole,
+        visibility,
+        payloadJson: JSON.stringify(payload),
+      },
+    });
   });
 
   const event: EmittedTimelineEvent = {
@@ -79,6 +87,25 @@ export function subscribeSessionEvents(
 ): () => void {
   const bus = getEventBus();
   const channel = `session:${sessionId}`;
+  bus.on(channel, listener);
+  return () => {
+    bus.off(channel, listener);
+  };
+}
+
+export function emitEphemeralSessionEvent(
+  sessionId: string,
+  event: EphemeralSessionEvent
+): void {
+  getEventBus().emit(`ephemeral:${sessionId}`, event);
+}
+
+export function subscribeEphemeralEvents(
+  sessionId: string,
+  listener: (event: EphemeralSessionEvent) => void
+): () => void {
+  const bus = getEventBus();
+  const channel = `ephemeral:${sessionId}`;
   bus.on(channel, listener);
   return () => {
     bus.off(channel, listener);

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { appendTimelineEvent } from "@/lib/event-bus";
+import { emitEphemeralSessionEvent } from "@/lib/event-bus";
 import { prisma } from "@/lib/prisma";
 import { requireCandidateSession } from "@/lib/session-service";
 
@@ -24,12 +24,10 @@ export async function POST(req: Request) {
       },
     });
 
+    // Ephemeral presence update: instant Follow Candidate sync without bloating TimelineEvent
     if (nextFile && nextFile !== prevFile) {
-      await appendTimelineEvent({
-        sessionId: auth.session.id,
-        type: "CANDIDATE_PRESENCE",
-        actorRole: "CANDIDATE",
-        visibility: "INTERVIEWER_ONLY",
+      emitEphemeralSessionEvent(auth.session.id, {
+        type: "PRESENCE",
         payload: { activeFilePath: nextFile },
       });
     }

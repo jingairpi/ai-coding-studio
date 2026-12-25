@@ -22,6 +22,8 @@ describe("packages/shared — state machine", () => {
     expect(canTransitionSessionStatus("LOBBY", "ACTIVE")).toBe(true);
     expect(canTransitionSessionStatus("ACTIVE", "SUBMITTED")).toBe(true);
     expect(canTransitionSessionStatus("ACTIVE", "TIMED_OUT")).toBe(true);
+    expect(canTransitionSessionStatus("EVALUATING", "ACTIVE")).toBe(true);
+    expect(canTransitionSessionStatus("EVALUATION_FAILED", "DECIDED")).toBe(true);
     expect(canTransitionSessionStatus("REVIEWED", "DECIDED")).toBe(true);
 
     expect(canTransitionSessionStatus("SCHEDULED", "DECIDED")).toBe(false);

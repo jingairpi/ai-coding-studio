@@ -227,8 +227,10 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
       void fetchSession();
     };
     es.addEventListener("timeline", onTimeline);
+    es.addEventListener("presence", onTimeline);
     return () => {
       es.removeEventListener("timeline", onTimeline);
+      es.removeEventListener("presence", onTimeline);
       es.close();
     };
   }, [sessionId, fetchSession]);

@@ -1,5 +1,9 @@
 import { requireStaff } from "@/lib/auth";
-import { subscribeSessionEvents, type EmittedTimelineEvent } from "@/lib/event-bus";
+import {
+  subscribeEphemeralEvents,
+  subscribeSessionEvents,
+  type EmittedTimelineEvent,
+} from "@/lib/event-bus";
 import { ensureDbReady, prisma } from "@/lib/prisma";
 
 export const dynamic = "force-dynamic";
@@ -21,6 +25,7 @@ export async function GET(
 
   const encoder = new TextEncoder();
   let unsubscribe: (() => void) | null = null;
+  let unsubscribeEphemeral: (() => void) | null = null;
   let pollInterval: ReturnType<typeof setInterval> | null = null;
   let closed = false;
 
@@ -64,6 +69,16 @@ export async function GET(
 
       // Subscribe before initial DB catch-up so zero events slip through
       unsubscribe = subscribeSessionEvents(id, sendEvent);
+      unsubscribeEphemeral = subscribeEphemeralEvents(id, (evt) => {
+        if (closed || evt.type !== "PRESENCE") return;
+        try {
+          controller.enqueue(
+            encoder.encode(`event: presence\ndata: ${JSON.stringify(evt.payload)}\n\n`)
+          );
+        } catch {
+          closed = true;
+        }
+      });
       await catchUpFromDb();
       controller.enqueue(encoder.encode(`: connected\n\n`));
 
@@ -81,6 +96,7 @@ export async function GET(
     cancel() {
       closed = true;
       if (unsubscribe) unsubscribe();
+      if (unsubscribeEphemeral) unsubscribeEphemeral();
       if (pollInterval) clearInterval(pollInterval);
     },
   });

@@ -95,7 +95,9 @@ model InterviewSession {
   candidateName          String
   candidateEmail         String
   candidateBindingHash   String?
+  consentAcceptedAt      DateTime?
   status                 String    @default("SCHEDULED")
+  evaluationEpoch        Int       @default(0)
   problemId              String
   interviewerId          String
   codingModelId          String
@@ -247,6 +249,7 @@ model InterviewerNote {
 model EvaluationReport {
   id                       String    @id @default(cuid())
   sessionId                String    @unique
+  evaluationEpoch          Int       @default(0)
   evaluatorModelId         String
   status                   String    // COMPLETED | FAILED
   errorMessage             String?
