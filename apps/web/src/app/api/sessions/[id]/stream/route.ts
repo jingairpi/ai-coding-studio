@@ -67,7 +67,7 @@ export async function GET(
       await catchUpFromDb();
       controller.enqueue(encoder.encode(`: connected\n\n`));
 
-      // Stage 3 DV-03: 1.5s DB catch-up fallback + heartbeat
+      // 1.5s DB catch-up fallback + heartbeat
       pollInterval = setInterval(() => {
         if (closed) return;
         void catchUpFromDb();

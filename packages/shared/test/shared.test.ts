@@ -118,7 +118,7 @@ describe("packages/shared — rubric weighted scoring", () => {
   });
 });
 
-describe("packages/shared — security path sanitization (DV-01)", () => {
+describe("packages/shared — security path sanitization", () => {
   it("blocks path traversal, absolute paths, and reserved runner names", () => {
     expect(sanitizeWorkspacePath("src/app.py")).toBe("src/app.py");
     expect(() => sanitizeWorkspacePath("../etc/passwd")).toThrow();

@@ -36,6 +36,56 @@ function safeEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+export function validateProxyRequest(params: {
+  method?: string;
+  url?: string;
+  headers: Record<string, string | string[] | undefined>;
+  ephemeralKey: string;
+}): { ok: true; health?: boolean } | { ok: false; status: 401 | 404; error: string } {
+  const pathname = (params.url ?? "/").split("?")[0];
+  if (params.method === "HEAD" && pathname === "/health") {
+    return { ok: true, health: true };
+  }
+  const givenKey =
+    String(params.headers["x-api-key"] ?? "") ||
+    String(params.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
+
+  if (!givenKey || !safeEqual(givenKey, params.ephemeralKey)) {
+    return { ok: false, status: 401, error: "unauthorized" };
+  }
+  if (!ALLOWED_API_PATH_RE.test(pathname)) {
+    return { ok: false, status: 404, error: "path not allowed" };
+  }
+  return { ok: true };
+}
+
+export function buildUpstreamForwardHeaders(
+  incomingHeaders: Record<string, string | string[] | undefined>,
+  target: UpstreamRouterTarget,
+  targetHost: string
+): Record<string, string | string[]> {
+  const forwardHeaders: Record<string, string | string[]> = {};
+  for (const [k, v] of Object.entries(incomingHeaders)) {
+    const lower = k.toLowerCase();
+    if (
+      v === undefined ||
+      HOP_HEADERS.has(lower) ||
+      lower === "authorization" ||
+      lower === "x-api-key"
+    ) {
+      continue;
+    }
+    forwardHeaders[k] = v;
+  }
+  forwardHeaders.host = targetHost;
+  if (target.authHeader === "x-api-key") {
+    forwardHeaders["x-api-key"] = target.apiKey;
+  } else {
+    forwardHeaders.authorization = `Bearer ${target.apiKey}`;
+  }
+  return forwardHeaders;
+}
+
 /**
  * Starts an ephemeral loopback proxy on 127.0.0.1 that injects the real upstream
  * API key on the host side while exposing only a random per-session key to sandboxed
@@ -54,44 +104,24 @@ export function startLoopbackModelProxy(
   const transport = parsedTarget.protocol === "https:" ? httpsRequest : httpRequest;
 
   const server: Server = createServer((req: IncomingMessage, res) => {
-    const pathname = (req.url ?? "/").split("?")[0];
-    if (req.method === "HEAD" && pathname === "/health") {
+    const verdict = validateProxyRequest({
+      method: req.method,
+      url: req.url,
+      headers: req.headers,
+      ephemeralKey,
+    });
+    if (!verdict.ok) {
+      res.writeHead(verdict.status, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: verdict.error }));
+      return;
+    }
+    if (verdict.health) {
       res.writeHead(200);
       res.end();
       return;
     }
 
-    const givenKey =
-      String(req.headers["x-api-key"] ?? "") ||
-      String(req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
-
-    if (!givenKey || !safeEqual(givenKey, ephemeralKey)) {
-      res.writeHead(401, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "unauthorized" }));
-      return;
-    }
-
-    if (!ALLOWED_API_PATH_RE.test(pathname)) {
-      res.writeHead(404, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "path not allowed" }));
-      return;
-    }
-
-    const forwardHeaders: Record<string, string | string[]> = {};
-    for (const [k, v] of Object.entries(req.headers)) {
-      const lower = k.toLowerCase();
-      if (v === undefined || HOP_HEADERS.has(lower) || lower === "authorization" || lower === "x-api-key") {
-        continue;
-      }
-      forwardHeaders[k] = v;
-    }
-
-    forwardHeaders.host = parsedTarget.host;
-    if (target.authHeader === "x-api-key") {
-      forwardHeaders["x-api-key"] = target.apiKey;
-    } else {
-      forwardHeaders.authorization = `Bearer ${target.apiKey}`;
-    }
+    const forwardHeaders = buildUpstreamForwardHeaders(req.headers, target, parsedTarget.host);
 
     const upstreamReq = transport(
       {

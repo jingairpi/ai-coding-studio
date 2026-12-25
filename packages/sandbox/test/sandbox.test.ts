@@ -111,7 +111,7 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(res.status).toBe("TIMEOUT");
   });
 
-  it("rejects reserved runner filenames from candidate files (DV-01)", async () => {
+  it("rejects reserved runner filenames from candidate files", async () => {
     await expect(
       executeInSandbox({
         language: "python",

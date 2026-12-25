@@ -152,13 +152,21 @@ async function main() {
       await page.getByTestId("login-submit").click();
       await page.waitForURL("**/admin");
 
+      await page.goto(`${BASE_URL}/admin/branding`, { waitUntil: "networkidle" });
+      await attachDemoOverlay(page, "ADMIN", "#7c3aed", "1/7 • Configurable Branding — Custom Logo & Color Theme Presets");
+      await pause(1200);
+      await page.getByTestId("brand-preset-neocloud-emerald").click();
+      await pause(900);
+      await page.getByTestId("brand-preset-indigo-studio").click();
+      await pause(500);
+
       await page.goto(`${BASE_URL}/admin/models`, { waitUntil: "networkidle" });
       await attachDemoOverlay(page, "ADMIN", "#7c3aed", "1/7 • Configurable AI Models (Local Ollama, OpenAI, Anthropic, Gemini)");
-      await pause(2300);
+      await pause(1600);
 
       await page.goto(`${BASE_URL}/admin/problems`, { waitUntil: "networkidle" });
-      await attachDemoOverlay(page, "ADMIN", "#7c3aed", "2/7 • Neocloud Multi-File Problems & Weighted Rubric (Python / TS / Go)");
-      await pause(2500);
+      await attachDemoOverlay(page, "ADMIN", "#7c3aed", "2/7 • Multi-File Problems, Hidden Phases & Weighted Rubric");
+      await pause(1800);
 
       adminStorage = await ctx.storageState();
       clips.push(await closeAndGetVideoPath(ctx, page));
@@ -266,23 +274,24 @@ async function main() {
         const step = pyFixSteps[i];
         await attachDemoOverlay(page, "CANDIDATE", "#059669", step.banner);
         await page.getByRole("button", { name: step.file, exact: true }).first().click();
-        await pause(250);
+        await pause(200);
         if (i === 0) {
-          await humanType(page.getByTestId("ai-chat-input"), step.prompt, 12);
+          await humanType(page.getByTestId("ai-chat-input"), step.prompt, 10);
         } else {
           await page.getByTestId("ai-chat-input").fill(step.prompt);
-          await pause(250);
+          await pause(200);
         }
-        await Promise.all([
-          page.waitForResponse(
-            (r) => r.url().includes("/api/candidate/chat") && r.request().method() === "POST"
-          ),
-          page.getByTestId("ai-chat-send").click(),
-        ]);
+        await page.getByTestId("ai-chat-send").click();
         const applyBtns = page.locator('[data-testid^="apply-code-btn-"]');
         await applyBtns.nth(i).waitFor({ state: "visible" });
-        await pause(450);
+        await pause(350);
         await applyBtns.last().click();
+        if (i === 0) {
+          await page.getByTestId("ai-hunk-review-bar").waitFor({ state: "visible" });
+          await attachDemoOverlay(page, "CANDIDATE", "#059669", "4/7 • Inline Hunk Diff Review (Keep / Undo) Preserving Ctrl+Z");
+          await pause(1100);
+          await page.getByTestId("hunk-keep-all").click();
+        }
         await pause(step.pauseAfter);
       }
 
@@ -301,25 +310,20 @@ async function main() {
     {
       const { ctx, page } = await createRecordedContext(browser, "04a-interviewer-live", interviewerStorage);
       await page.goto(`${BASE_URL}/interviewer/sessions/${sessionId}`, { waitUntil: "networkidle" });
-      await attachDemoOverlay(page, "INTERVIEWER", "#0284c7", "5/7 • Live Console: Real-time Code, AI Transcript (4 Applies) & Test Runs");
-      await pause(2000);
+      await attachDemoOverlay(page, "INTERVIEWER", "#0284c7", "5/7 • Live Console: Presence, Follow Switch & One-Click Phase 2 Reveal");
+      await pause(1500);
 
-      await humanType(
-        page.getByTestId("followup-input"),
-        "Phase 2: Add flapping suppression when IB_LINK_FLAP occurs >= 3 times within 10 minutes.",
-        10
-      );
-      await page.getByTestId("followup-send-btn").click();
-      await pause(800);
+      await page.getByTestId("reveal-phase-phase-2-flapping").click();
+      await pause(1000);
 
       await page.getByTestId("console-tab-notes").click();
       await attachDemoOverlay(page, "INTERVIEWER", "#0284c7", "5/7 • Private Timestamped Notes & Full Session Audit Timeline");
       await page
         .getByTestId("interviewer-note-input")
-        .fill("Candidate systematically traced all 4 INC tickets across 4 modules and verified with tests.");
-      await pause(300);
+        .fill("Candidate traced all 4 INC tickets cleanly, reviewed inline AI diffs, and verified tests.");
+      await pause(250);
       await page.getByTestId("interviewer-note-submit").click();
-      await pause(1500);
+      await pause(1200);
 
       clips.push(await closeAndGetVideoPath(ctx, page));
     }
@@ -330,12 +334,13 @@ async function main() {
     {
       const { ctx, page } = await createRecordedContext(browser, "04b-candidate-submit", candidateStorage);
       await page.goto(`${BASE_URL}/i/${inviteToken}`, { waitUntil: "networkidle" });
-      await page.getByTestId("followup-banner").waitFor({ state: "visible" });
-      await attachDemoOverlay(page, "CANDIDATE", "#059669", "5/7 • Live Phase 2 Follow-Up Delivered -> Submit Final Solution");
+      await page.getByTestId("revealed-phase-banner").waitFor({ state: "visible" });
+      await page.getByTestId("open-revealed-phase-btn").click();
+      await attachDemoOverlay(page, "CANDIDATE", "#059669", "5/7 • Live Revealed Phase 2 Brief Opened -> Submit Final Solution");
       await pause(1600);
       await page.getByTestId("submit-interview-btn").click();
       await page.getByTestId("candidate-submitted-view").waitFor({ state: "visible" });
-      await pause(1500);
+      await pause(1400);
 
       clips.push(await closeAndGetVideoPath(ctx, page));
     }

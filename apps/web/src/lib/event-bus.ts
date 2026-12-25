@@ -27,8 +27,8 @@ function getEventBus(): EventEmitter {
 }
 
 /**
- * Atomically reserves a monotonic per-session `seq` (Stage 3 DV-02),
- * persists TimelineEvent, and broadcasts via global EventBus (Stage 3 DV-03).
+ * Atomically reserves a monotonic per-session `seq`,
+ * persists TimelineEvent, and broadcasts via global EventBus.
  */
 export async function appendTimelineEvent(params: {
   sessionId: string;

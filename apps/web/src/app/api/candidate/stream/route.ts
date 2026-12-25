@@ -14,7 +14,7 @@ const ALLOWED_CANDIDATE_EVENTS = new Set([
 ]);
 
 /**
- * Candidate-safe SSE stream (Stage 3 DV-05):
+ * Candidate-safe SSE stream:
  * Strictly filters to visibility === "ALL" and allowlisted event types.
  */
 export async function GET(req: Request) {

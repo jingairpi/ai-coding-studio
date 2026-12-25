@@ -1,0 +1,38 @@
+[
+  {
+    "key": "correctness",
+    "name": "Transaction Semantics & Edge Cases",
+    "description": "Correctly handles nested commits, rollbacks, and delete tombstones.",
+    "weight": 45,
+    "anchors": {
+      "1": "Fails basic nested rollback or delete shadowing.",
+      "2": "Handles flat transactions but fails nested or tombstone cases.",
+      "3": "Passes visible and most hidden nested transaction cases.",
+      "4": "Passes all visible and hidden invariants cleanly."
+    }
+  },
+  {
+    "key": "ai_collaboration",
+    "name": "AI Collaboration & Verification",
+    "description": "Directs AI thoughtfully, reviews diffs critically, and tests incrementally.",
+    "weight": 35,
+    "anchors": {
+      "1": "Blindly accepts broken AI code without verification.",
+      "2": "Uses generic prompts with minimal verification.",
+      "3": "Reviews AI diffs and validates fixes with tests.",
+      "4": "Uses structured planning, audits edge cases, and verifies invariants thoroughly."
+    }
+  },
+  {
+    "key": "code_quality",
+    "name": "Code Clarity & Design",
+    "description": "Clean sentinel/tombstone abstraction and readable structure.",
+    "weight": 20,
+    "anchors": {
+      "1": "Fragile or tangled state handling.",
+      "2": "Functional but uses ad-hoc sentinel values like None.",
+      "3": "Clean, readable transaction stack implementation.",
+      "4": "Idiomatic, concise, production-ready design."
+    }
+  }
+]

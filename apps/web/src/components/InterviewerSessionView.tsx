@@ -26,6 +26,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { CodeEditor } from "./CodeEditor";
+import { CommandPalette, type PaletteAction } from "./CommandPalette";
 
 interface RubricDim {
   key: string;
@@ -335,6 +336,55 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
 
   const hiddenPhases = session.problemSnapshot.hiddenPhases ?? [];
 
+  const consolePaletteActions: PaletteAction[] = [
+    {
+      id: "tab-live",
+      group: "View",
+      label: "Open Live Workspace & Replay",
+      onSelect: () => setActiveTab("live"),
+    },
+    {
+      id: "tab-notes",
+      group: "View",
+      label: "Open Private Notes & Audit Timeline",
+      onSelect: () => setActiveTab("notes"),
+    },
+    {
+      id: "tab-eval",
+      group: "View",
+      label: "Open Evaluation & Final Decision",
+      onSelect: () => setActiveTab("evaluation"),
+    },
+    {
+      id: "toggle-follow",
+      group: "Live",
+      label: followCandidate ? "Turn Follow Candidate OFF" : "Turn Follow Candidate ON",
+      onSelect: () => setFollowCandidate((f) => !f),
+    },
+    {
+      id: "copy-link",
+      group: "Session",
+      label: "Copy Candidate Invite Link",
+      onSelect: () => {
+        void navigator.clipboard?.writeText(inviteUrl);
+        setCopiedLink(true);
+        setTimeout(() => setCopiedLink(false), 2000);
+      },
+    },
+    ...hiddenPhases
+      .filter((ph) => !session.revealedPhaseIds.includes(ph.id))
+      .map((ph) => ({
+        id: `reveal-${ph.id}`,
+        group: "Phase",
+        label: `Reveal ${ph.title}`,
+        onSelect: () =>
+          void handleControl(
+            { action: "REVEAL_PHASE", phaseId: ph.id },
+            `Revealed ${ph.title} to candidate workspace.`
+          ),
+      })),
+  ];
+
   return (
     <div className="space-y-4">
       {/* Header Bar */}
@@ -382,6 +432,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
+            <CommandPalette actions={consolePaletteActions} />
             <button
               type="button"
               data-testid="follow-candidate-toggle"
@@ -410,6 +461,13 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
               Copy Link
             </button>
 
+            <a
+              href={`/api/sessions/${session.id}/export?format=html`}
+              data-testid="export-html-link"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 px-2.5 py-1.5 font-medium text-slate-700"
+            >
+              <Download className="h-3.5 w-3.5" /> HTML
+            </a>
             <a
               href={`/api/sessions/${session.id}/export?format=md`}
               data-testid="export-md-link"
@@ -1016,6 +1074,21 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                       </ul>
                     </div>
                   </div>
+                  {session.evaluation.openQuestions && session.evaluation.openQuestions.length > 0 && (
+                    <div
+                      data-testid="eval-debrief-questions"
+                      className="rounded-lg bg-indigo-50/60 border border-indigo-200 p-2.5"
+                    >
+                      <div className="font-semibold text-indigo-900 mb-1">
+                        Recommended Debrief Questions
+                      </div>
+                      <ul className="list-disc list-inside space-y-0.5 text-indigo-950">
+                        {session.evaluation.openQuestions.map((q, i) => (
+                          <li key={i}>{q}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
               </div>
 

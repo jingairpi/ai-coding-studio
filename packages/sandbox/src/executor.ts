@@ -189,7 +189,7 @@ export async function executeInSandbox(
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "ais-sandbox-"));
 
   try {
-    // Stage 3 DV-01: Write candidate workspace files FIRST, validating every path.
+    // Write candidate workspace files FIRST, validating every path.
     for (const file of request.workspaceFiles) {
       const safePath = sanitizeWorkspacePath(file.path);
       await writeSafeFile(workDir, safePath, file.content);
@@ -275,7 +275,7 @@ export async function executeInSandbox(
           };
         }
         command = "node";
-        // Stage 3 DV-06: Node 22 needs --experimental-strip-types; Node 24+/26 strips types natively.
+        // Node 22 needs --experimental-strip-types; Node 24+ strips types natively.
         const major = getNodeMajorVersion();
         args = major === 22 ? ["--experimental-strip-types", "_ais_runner.mjs"] : ["_ais_runner.mjs"];
       } else {

@@ -16,7 +16,7 @@ if (!globalForPrisma.__aisPrisma) {
 }
 
 /**
- * Enables SQLite WAL mode and busy_timeout for concurrent writes (Stage 3 DV-02).
+ * Enables SQLite WAL mode and busy_timeout for concurrent writes.
  * Safely no-ops when DATABASE_URL points to PostgreSQL.
  */
 export async function ensureDbReady(): Promise<void> {

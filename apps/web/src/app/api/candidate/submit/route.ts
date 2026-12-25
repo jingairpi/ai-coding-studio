@@ -32,7 +32,7 @@ export async function POST() {
         visibility: "ALL",
         payload: { from: "ACTIVE", to: "SUBMITTED" },
       });
-      // Stage 3 DV-07: non-blocking evaluation trigger
+      // Non-blocking evaluation trigger
       triggerEvaluationAsync(latest.id);
     }
   }

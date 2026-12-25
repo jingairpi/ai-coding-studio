@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { BrandMark, useBrand } from "./BrandProvider";
 import { CodeEditor } from "./CodeEditor";
+import { CommandPalette, type PaletteAction } from "./CommandPalette";
 
 interface CandidateFile {
   path: string;
@@ -788,6 +789,42 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   // ACTIVE IDE WORKSPACE
   const sortedFiles = Object.values(filesMap).sort((a, b) => a.path.localeCompare(b.path));
 
+  const paletteActions: PaletteAction[] = [
+    {
+      id: "run-tests",
+      group: "Tests",
+      label: "Run Visible Test Suite",
+      onSelect: () => void handleRunTests(),
+    },
+    {
+      id: "toggle-plan",
+      group: "AI",
+      label: planMode ? "Disable Plan Mode" : "Enable Plan Mode",
+      onSelect: () => setPlanMode((p) => !p),
+    },
+    {
+      id: "focus-chat",
+      group: "AI",
+      label: "Focus AI Assistant Input",
+      onSelect: () => {
+        const el = document.querySelector('[data-testid="ai-chat-input"]') as HTMLInputElement | null;
+        el?.focus();
+      },
+    },
+    {
+      id: "toggle-problem-files",
+      group: "View",
+      label: leftTab === "problem" ? "Switch Sidebar to File Explorer" : "Switch Sidebar to Problem Brief",
+      onSelect: () => setLeftTab((t) => (t === "problem" ? "files" : "problem")),
+    },
+    ...sortedFiles.map((f) => ({
+      id: `open-file-${f.path}`,
+      group: "File",
+      label: `Open ${f.path}`,
+      onSelect: () => setActivePath(f.path),
+    })),
+  ];
+
   return (
     <div
       className="h-screen flex flex-col text-slate-100 overflow-hidden"
@@ -807,6 +844,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         </div>
 
         <div className="flex items-center gap-2.5">
+          <CommandPalette actions={paletteActions} dark />
           <div
             data-testid="candidate-timer"
             className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-mono text-xs tabular-nums ${

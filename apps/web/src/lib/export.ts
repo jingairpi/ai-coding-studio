@@ -5,9 +5,19 @@ import {
   ProblemSnapshotSchema,
   RubricSchema,
   parseJsonWithSchema,
+  type BrandConfig,
 } from "@ais/shared";
 import { z } from "zod";
 import { prisma } from "./prisma.ts";
+
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
 export async function buildSessionExportPacket(sessionId: string) {
   const session = await prisma.interviewSession.findUnique({
@@ -49,6 +59,7 @@ export async function buildSessionExportPacket(sessionId: string) {
         aiSummary: session.evaluation.aiSummary,
         aiStrengths: JSON.parse(session.evaluation.aiStrengthsJson || "[]") as string[],
         aiRisks: JSON.parse(session.evaluation.aiRisksJson || "[]") as string[],
+        openQuestionsForDebrief: JSON.parse(session.evaluation.openQuestionsJson || "[]") as string[],
         interviewerSummary: session.evaluation.interviewerSummary,
         metrics:
           session.evaluation.status === "COMPLETED"
@@ -110,8 +121,11 @@ export async function buildSessionExportPacket(sessionId: string) {
     aiTranscript: session.aiMessages.map((m) => ({
       id: m.id,
       role: m.role,
+      planMode: m.planMode,
       content: m.content,
       appliedCount: m.appliedCount,
+      hunksKept: m.hunksKept,
+      hunksUndone: m.hunksUndone,
       tokens: m.inputTokens + m.outputTokens,
       createdAt: m.createdAt.toISOString(),
     })),
@@ -124,15 +138,15 @@ export async function buildSessionExportPacket(sessionId: string) {
   };
 }
 
-export function formatPacketAsMarkdown(
-  packet: NonNullable<Awaited<ReturnType<typeof buildSessionExportPacket>>>
-): string {
+export type SessionExportPacket = NonNullable<Awaited<ReturnType<typeof buildSessionExportPacket>>>;
+
+export function formatPacketAsMarkdown(packet: SessionExportPacket): string {
   const lines: string[] = [
     `# Interview Artifacts Packet — ${packet.session.candidateName}`,
     "",
     `- **Session ID**: \`${packet.session.id}\``,
     `- **Candidate**: ${packet.session.candidateName} (${packet.session.candidateEmail})`,
-    `- **Problem**: ${packet.problem.title} (${packet.problem.language}, v${packet.problem.version})`,
+    `- **Problem**: ${packet.problem.title} (${packet.problem.language})`,
     `- **Interviewer**: ${packet.session.interviewer.name}`,
     `- **Status**: \`${packet.session.status}\``,
     `- **Coding AI Model**: ${packet.session.codingModel.name} (\`${packet.session.codingModel.modelId}\`)`,
@@ -155,6 +169,13 @@ export function formatPacketAsMarkdown(
     }
     if (packet.evaluation.decisionRationale) {
       lines.push(`**Decision Rationale**: ${packet.evaluation.decisionRationale}`, "");
+    }
+    if (packet.evaluation.openQuestionsForDebrief.length > 0) {
+      lines.push("### Recommended Debrief Questions", "");
+      for (const q of packet.evaluation.openQuestionsForDebrief) {
+        lines.push(`- ${q}`);
+      }
+      lines.push("");
     }
     lines.push("### Rubric Breakdown", "");
     for (const dim of packet.evaluation.aiDimensions) {
@@ -188,7 +209,9 @@ export function formatPacketAsMarkdown(
 
   lines.push("## AI Collaboration Transcript", "");
   for (const msg of packet.aiTranscript) {
-    lines.push(`### ${msg.role} (\`${msg.id}\`, applied=${msg.appliedCount})`);
+    lines.push(
+      `### ${msg.role} (\`${msg.id}\`, applied=${msg.appliedCount}, kept=${msg.hunksKept}, undone=${msg.hunksUndone})`
+    );
     lines.push(msg.content, "");
   }
 
@@ -199,4 +222,161 @@ export function formatPacketAsMarkdown(
   }
 
   return lines.join("\n");
+}
+
+/**
+ * Generates a self-contained single-file interactive HTML review packet
+ * styled with the organization's BrandConfig so hiring committees can review offline.
+ */
+export function formatPacketAsHtml(packet: SessionExportPacket, brand: BrandConfig): string {
+  const logoHtml = brand.logoUrl
+    ? `<img src="${escapeHtml(brand.logoUrl)}" alt="${escapeHtml(brand.appName)}" style="height:32px;width:32px;object-fit:contain;border-radius:8px;background:#fff;padding:2px;border:1px solid #e2e8f0;" />`
+    : `<div style="height:32px;width:32px;border-radius:8px;background:${escapeHtml(brand.primaryColor)};color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:14px;">AI</div>`;
+
+  const rubricRows = (packet.evaluation?.aiDimensions ?? [])
+    .map((dim) => {
+      const ov = packet.evaluation?.interviewerOverrides.find(
+        (o) => o.dimensionKey === dim.dimensionKey
+      );
+      const refs = dim.evidenceRefs
+        .map((r) => `<code class="chip">${escapeHtml(r)}</code>`)
+        .join(" ");
+      return `<div class="card">
+        <div class="row-between">
+          <strong>${escapeHtml(dim.dimensionKey)}</strong>
+          <span>AI: <b>${dim.score}/4</b>${ov ? ` &rarr; Final: <b>${ov.score}/4</b>` : ""}</span>
+        </div>
+        <p>${escapeHtml(dim.rationale)}</p>
+        <div>${refs}</div>
+      </div>`;
+    })
+    .join("");
+
+  const debriefHtml =
+    packet.evaluation && packet.evaluation.openQuestionsForDebrief.length > 0
+      ? `<div class="card"><h3>Recommended Debrief Questions</h3><ul>${packet.evaluation.openQuestionsForDebrief
+          .map((q) => `<li>${escapeHtml(q)}</li>`)
+          .join("")}</ul></div>`
+      : "";
+
+  const chatHtml = packet.aiTranscript
+    .map(
+      (m) => `<div class="card ${m.role === "USER" ? "user-msg" : ""}">
+        <div class="meta"><b>${escapeHtml(m.role)}</b>${m.planMode ? " [Plan Mode]" : ""} • applied=${m.appliedCount} • kept=${m.hunksKept} • undone=${m.hunksUndone} • ${m.tokens} tok</div>
+        <pre class="prose">${escapeHtml(m.content)}</pre>
+      </div>`
+    )
+    .join("");
+
+  const filesHtml = packet.finalFiles
+    .map(
+      (f) => `<div class="card">
+        <div class="meta"><strong>${escapeHtml(f.path)}</strong></div>
+        <pre class="code">${escapeHtml(f.content)}</pre>
+      </div>`
+    )
+    .join("");
+
+  const runsHtml = packet.runs
+    .map(
+      (r) => `<tr><td><code>${escapeHtml(r.id)}</code></td><td>${escapeHtml(r.kind)}</td><td><b>${escapeHtml(r.status)}</b></td><td>${r.passedCount}/${r.totalCount}</td><td>${r.durationMs}ms</td></tr>`
+    )
+    .join("");
+
+  const notesHtml =
+    packet.interviewerNotes.length > 0
+      ? packet.interviewerNotes
+          .map(
+            (n) => `<div class="card"><div class="meta"><b>${escapeHtml(n.author)}</b> (+${n.elapsedSec}s)${n.rubricDimensionKey ? ` #${escapeHtml(n.rubricDimensionKey)}` : ""}</div><p>${escapeHtml(n.content)}</p></div>`
+          )
+          .join("")
+      : `<div class="card">No interviewer notes recorded.</div>`;
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>${escapeHtml(packet.session.candidateName)} — ${escapeHtml(brand.appName)} Review Packet</title>
+<style>
+  :root { --primary: ${escapeHtml(brand.primaryColor)}; --accent: ${escapeHtml(brand.accentColor)}; --surface: ${escapeHtml(brand.surfaceColor)}; --ide: ${escapeHtml(brand.ideSurfaceColor)}; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, Inter, sans-serif; background: var(--surface); color: #0f172a; line-height: 1.5; }
+  header { background: #fff; border-bottom: 1px solid #e2e8f0; padding: 14px 24px; display: flex; align-items: center; justify-content: space-between; position: sticky; top: 0; z-index: 10; }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--primary); color: #fff; }
+  main { max-width: 1100px; margin: 24px auto; padding: 0 20px 60px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .kpi { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 14px; }
+  .kpi-label { font-size: 11px; color: #64748b; text-transform: uppercase; }
+  .kpi-val { font-size: 20px; font-weight: 700; margin-top: 4px; }
+  .tabs { display: flex; gap: 8px; border-bottom: 1px solid #e2e8f0; margin-bottom: 16px; }
+  .tab { border: none; background: transparent; padding: 10px 14px; font-size: 13px; font-weight: 600; color: #64748b; cursor: pointer; border-bottom: 2px solid transparent; }
+  .tab.active { color: var(--primary); border-bottom-color: var(--primary); }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 16px; margin-bottom: 12px; }
+  .user-msg { border-left: 4px solid var(--primary); }
+  .row-between { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  .meta { font-size: 11px; color: #64748b; margin-bottom: 8px; }
+  .chip { background: #f1f5f9; border: 1px solid #e2e8f0; padding: 2px 6px; border-radius: 6px; font-size: 11px; }
+  pre.prose { white-space: pre-wrap; font-family: inherit; font-size: 13px; margin: 0; }
+  pre.code { background: var(--ide); color: #f8fafc; padding: 14px; border-radius: 8px; overflow-x: auto; font-size: 12px; line-height: 1.5; margin: 0; }
+  table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; font-size: 13px; }
+  th, td { padding: 10px 12px; border-bottom: 1px solid #f1f5f9; text-align: left; }
+  th { background: #f8fafc; font-size: 11px; text-transform: uppercase; color: #64748b; }
+</style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      ${logoHtml}
+      <div>
+        <div style="font-weight:700;font-size:14px;">${escapeHtml(brand.appName)}</div>
+        <div style="font-size:11px;color:#64748b;">Offline Interview Review Packet • ${escapeHtml(packet.problem.title)}</div>
+      </div>
+    </div>
+    <span class="badge">${escapeHtml(packet.evaluation?.decision ?? packet.session.status)}</span>
+  </header>
+  <main>
+    <h1 style="margin:0 0 4px;">${escapeHtml(packet.session.candidateName)}</h1>
+    <div style="font-size:13px;color:#64748b;margin-bottom:18px;">
+      ${escapeHtml(packet.session.candidateEmail)} • Interviewer: ${escapeHtml(packet.session.interviewer.name)} • Model: ${escapeHtml(packet.session.codingModel.name)} • Exported ${escapeHtml(packet.exportedAt)}
+    </div>
+
+    <div class="kpis">
+      <div class="kpi"><div class="kpi-label">Final Score</div><div class="kpi-val">${packet.evaluation ? (packet.evaluation.finalWeightedScore ?? packet.evaluation.aiWeightedScore).toFixed(1) : "—"} / 100</div></div>
+      <div class="kpi"><div class="kpi-label">AI Score</div><div class="kpi-val">${packet.evaluation ? packet.evaluation.aiWeightedScore.toFixed(1) : "—"} / 100</div></div>
+      <div class="kpi"><div class="kpi-label">Hidden Tests</div><div class="kpi-val">${packet.evaluation?.metrics ? `${packet.evaluation.metrics.hiddenPassed}/${packet.evaluation.metrics.hiddenTotal}` : "—"}</div></div>
+      <div class="kpi"><div class="kpi-label">AI Turns / Tokens</div><div class="kpi-val">${packet.session.aiTurnsUsed} / ${packet.session.aiTokensUsed.toLocaleString()}</div></div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab active" onclick="showTab('eval', this)">Evaluation &amp; Debrief</button>
+      <button class="tab" onclick="showTab('files', this)">Final Code (${packet.finalFiles.length})</button>
+      <button class="tab" onclick="showTab('chat', this)">AI Transcript (${packet.aiTranscript.length})</button>
+      <button class="tab" onclick="showTab('runs', this)">Test Runs (${packet.runs.length})</button>
+      <button class="tab" onclick="showTab('notes', this)">Notes (${packet.interviewerNotes.length})</button>
+    </div>
+
+    <section id="tab-eval" class="panel active">
+      ${packet.evaluation ? `<div class="card"><h3>AI Summary</h3><p>${escapeHtml(packet.evaluation.aiSummary)}</p>${packet.evaluation.interviewerSummary ? `<h3>Interviewer Summary</h3><p>${escapeHtml(packet.evaluation.interviewerSummary)}</p>` : ""}${packet.evaluation.decisionRationale ? `<h3>Decision Rationale</h3><p>${escapeHtml(packet.evaluation.decisionRationale)}</p>` : ""}</div>` : ""}
+      ${debriefHtml}
+      ${rubricRows}
+    </section>
+    <section id="tab-files" class="panel">${filesHtml}</section>
+    <section id="tab-chat" class="panel">${chatHtml || '<div class="card">No AI messages recorded.</div>'}</section>
+    <section id="tab-runs" class="panel"><table><thead><tr><th>Run ID</th><th>Kind</th><th>Status</th><th>Passed</th><th>Duration</th></tr></thead><tbody>${runsHtml}</tbody></table></section>
+    <section id="tab-notes" class="panel">${notesHtml}</section>
+  </main>
+  <script>
+    function showTab(name, btn) {
+      document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      document.getElementById('tab-' + name).classList.add('active');
+      btn.classList.add('active');
+    }
+  </script>
+</body>
+</html>`;
 }

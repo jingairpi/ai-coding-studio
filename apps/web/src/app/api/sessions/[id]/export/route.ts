@@ -1,5 +1,10 @@
 import { requireStaff } from "@/lib/auth";
-import { buildSessionExportPacket, formatPacketAsMarkdown } from "@/lib/export";
+import { getBrandConfig } from "@/lib/branding";
+import {
+  buildSessionExportPacket,
+  formatPacketAsHtml,
+  formatPacketAsMarkdown,
+} from "@/lib/export";
 import { ensureDbReady } from "@/lib/prisma";
 
 export async function GET(
@@ -16,6 +21,17 @@ export async function GET(
 
   const url = new URL(req.url);
   const format = url.searchParams.get("format") || "json";
+
+  if (format === "html") {
+    const brand = await getBrandConfig();
+    const html = formatPacketAsHtml(packet, brand);
+    return new Response(html, {
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Disposition": `attachment; filename="interview-${id}-viewer.html"`,
+      },
+    });
+  }
 
   if (format === "md") {
     const md = formatPacketAsMarkdown(packet);

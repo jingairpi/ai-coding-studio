@@ -127,8 +127,11 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
       await candidatePage.getByTestId("run-single-test-0").click();
       await expect(candidatePage.getByTestId("test-run-summary")).toContainText("(0/1)");
 
-      // Plan Mode streaming check
-      await candidatePage.getByTestId("plan-mode-toggle").click();
+      // Command Palette check in Candidate Workspace
+      await candidatePage.getByTestId("command-palette-trigger").click();
+      await expect(candidatePage.getByTestId("command-palette-modal")).toBeVisible();
+      await candidatePage.getByTestId("palette-item-toggle-plan").click();
+      await expect(candidatePage.getByTestId("plan-mode-toggle")).toContainText("ON");
       await candidatePage.getByTestId("ai-chat-input").fill("Outline a plan for INC-401..404");
       await candidatePage.getByTestId("ai-chat-send").click();
       await expect(candidatePage.getByTestId("ai-chat-feed")).toContainText("Implementation Plan");
@@ -199,6 +202,7 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
       await expect(interviewerPage.getByTestId("eval-hidden-tests")).toHaveText("4/4");
       await expect(interviewerPage.getByTestId("eval-visible-tests")).toHaveText("3/3");
       await expect(interviewerPage.getByTestId("eval-ai-summary")).toContainText("100% hidden");
+      await expect(interviewerPage.getByTestId("eval-debrief-questions")).toBeVisible();
 
       await interviewerPage.getByTestId("override-score-ai_verification").selectOption("4");
       await interviewerPage.getByTestId("decision-select").selectOption("STRONG_HIRE");
@@ -213,19 +217,25 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
       await expect(interviewerPage.getByTestId("decision-recorded-banner")).toContainText("STRONG_HIRE");
       await expect(interviewerPage.getByTestId("console-session-status")).toHaveText("DECIDED");
 
-      // Verify Artifacts Export (MD & JSON)
+      // Verify Artifacts Export (HTML viewer, MD & JSON)
       const exportCheck = await interviewerPage.evaluate(async (sid) => {
-        const [mdRes, jsonRes] = await Promise.all([
+        const [htmlRes, mdRes, jsonRes] = await Promise.all([
+          fetch(`/api/sessions/${sid}/export?format=html`),
           fetch(`/api/sessions/${sid}/export?format=md`),
           fetch(`/api/sessions/${sid}/export?format=json`),
         ]);
         return {
+          htmlStatus: htmlRes.status,
+          htmlText: await htmlRes.text(),
           mdStatus: mdRes.status,
           mdText: await mdRes.text(),
           jsonStatus: jsonRes.status,
           jsonData: await jsonRes.json(),
         };
       }, sessionId);
+      expect(exportCheck.htmlStatus).toBe(200);
+      expect(exportCheck.htmlText).toContain("Offline Interview Review Packet");
+      expect(exportCheck.htmlText).toContain("Recommended Debrief Questions");
       expect(exportCheck.mdStatus).toBe(200);
       expect(exportCheck.mdText).toContain("Ada Lovelace");
       expect(exportCheck.mdText).toContain("STRONG_HIRE");

@@ -275,7 +275,7 @@ export function triggerEvaluationAsync(sessionId: string): void {
 export async function runEvaluationPipeline(sessionId: string): Promise<void> {
   await ensureDbReady();
 
-  // Atomically claim transition into EVALUATING (Stage 3 DV-07)
+  // Atomically claim transition into EVALUATING
   const claimed = await prisma.interviewSession.updateMany({
     where: {
       id: sessionId,
