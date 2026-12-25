@@ -1,7 +1,7 @@
 # Verification Report — AI Interview Studio
 
 - **Status**: **PASS (Local SQLite + Local-Fallback & Mock K8s API Automated Suite)** — 40/40 Vitest unit tests, 4/4 Playwright Computer-Use E2E suites, 0 TypeScript errors, clean Next.js production build
-- **Related Documents**: [01-prd.md](./01-prd.md)、[02-design.md](./02-design.md)、[03-design-verification.md](./03-design-verification.md)、[04-implementation-plan.md](./04-implementation-plan.md)
+- **Related Documents**: [01-prd.md](./01-prd.md), [02-design.md](./02-design.md), [03-design-verification.md](./03-design-verification.md), [04-implementation-plan.md](./04-implementation-plan.md)
 - **Scope Disclosure**: Automated tests below ran on local SQLite (`dev.db`) with `local-fallback` sandbox execution and a local HTTP mock Kubernetes API server (`k8s-executor.test.ts`). Live cluster Kubernetes Pod scheduling, live Docker daemon execution, Go live binary execution, PostgreSQL migrations, and 20-concurrent load baseline are tracked as pre-production gates in [03-design-verification.md](./03-design-verification.md) and [04-implementation-plan.md](./04-implementation-plan.md).
 
 ---

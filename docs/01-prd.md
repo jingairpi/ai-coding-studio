@@ -1,203 +1,203 @@
-# AI Interview Studio — 产品需求文档（PRD）
+# AI Interview Studio — Product Requirements Document (PRD)
 
 ---
 
-## 1. 产品概述
+## 1. Product Overview
 
-### 1.1 问题陈述
-传统编程面试平台假设候选人在完全没有 AI 的环境中独立编写代码。现代软件工程师的日常工作已经转变为：在多文件工程代码库中与 AI 协作理解架构、制定方案、修改代码、逐段审查改动并定位测试失败。完全禁用 AI 只能测出记忆力；放任 AI 而不记录协作过程则会摧毁招聘信噪比。
+### 1.1 Problem Statement
+Traditional coding interview platforms assume candidates write code alone without AI assistance. Modern software engineering has shifted to collaborating with AI across multi-file codebases to understand architecture, formulate implementation plans, modify code, review changes hunk by hunk, and diagnose test failures. Banning AI measures memorization rather than real engineering ability; allowing AI without recording the collaboration process destroys hiring signal-to-noise ratio.
 
-### 1.2 第一性原理产品公理
-本产品围绕最大化**工程能力评估信噪比**建立五条核心原则：
-1. **真实工程场景**：面向 Python、TypeScript/JavaScript、Go 多文件代码库，提供真实测试运行、单用例调试、流式 AI 助手、计划模式与代码逐段审查能力。
-2. **渐进式题目披露**：支持多阶段面试题，由面试官在合适时机逐步揭示后续需求与材料；未揭示内容对候选人和编码 AI 完全不可见。
-3. **过程与结果并重**：完整记录关键代码演变、AI 提问与采纳/拒绝决策、测试执行与面试事件，形成可回放、可离线审阅的招聘档案。
-4. **可控公平与严格隔离**：候选人代码在受限隔离环境中运行；隐藏评估测试、未揭示阶段、评分标准与模型凭据对候选人和编码 AI 严格不可见；每场面试的 AI 使用额度与规则可配置。
-5. **人机协同与组织定制**：自动评估将客观工程事实与可核验证据的评分标准评判结合，并生成追问建议；最终录用决定始终由面试官在审阅与必要人工调整后锁定；平台名称、标志与配色支持组织级定制。
+### 1.2 First-Principles Product Axioms
+This product is built around five core axioms to maximize **engineering evaluation signal-to-noise ratio**:
+1. **Realistic Engineering Environment**: Supports multi-file projects in Python, TypeScript/JavaScript, and Go with real test execution, single-case debugging, a streaming AI assistant, Plan Mode, and hunk-level code diff review.
+2. **Progressive Problem Disclosure**: Supports multi-phase interview problems where interviewers reveal follow-up requirements and files on demand; unrevealed material remains strictly hidden from both the candidate and the coding AI.
+3. **Process and Outcome Together**: Persists key code snapshots, AI prompts and accept/reject decisions, test executions, and interview events to form a replayable, offline-reviewable hiring record.
+4. **Controlled Fairness and Strict Isolation**: Candidate code runs inside a restricted isolated environment; hidden evaluation tests, unrevealed phases, scoring rubrics, and model credentials are strictly invisible to candidates and the coding AI; per-session AI usage budgets and policies are configurable.
+5. **Human-AI Collaboration and Organization Customization**: Automated evaluation combines deterministic engineering facts with evidence-grounded rubric scoring and tailored debrief questions; final hiring decisions are always reviewed, optionally calibrated, and locked by an interviewer; application name, logo, and color theme are customizable per organization.
 
-### 1.3 成功指标
-- **评估证据有效率**：已发布自动评估报告中，所有评分维度具备可核验证据或显式标注“证据不足”并转交人工补评，伪造引用率 = 0%。
-- **敏感信息零泄露**：跨角色越权暴露隐藏测试、未揭示阶段、评分标准、私人笔记或模型凭据的次数为 0。
-- **面试中断可控性**：因刷新或短暂断线导致已确认保存代码丢失的次数为 0。
-- **人工复核效率**：面试官在面试结束后能够在统一工作台完成回放、复核评分并锁定最终决策。
-
----
-
-## 2. 产品范围与边界
-
-### 2.1 范围内
-- **部署与组织形态**：面向单个组织部署，同时支持本地轻量运行与云端多副本高可用部署，服务多个工作人员并发主持多场一对一 AI 编程面试。
-- **编程语言**：支持 Python、TypeScript/JavaScript、Go 多文件项目。
-- **AI 协作**：内置侧边栏对话助手（支持当前可见代码上下文、计划模式、一键应用与逐段保留/撤销审查），支持配置主流外部大模型、兼容本地/私有模型服务及无需模型费用的可重复演示模式。
-- **全流程闭环**：组织成员与角色管理、题库与评分标准管理、面试创建与受限链接邀请、候场知情同意、实时面试官控制台、自动混合评估、人工覆盖与决策锁定、多格式档案导出与组织分析看板。
-
-### 2.2 明确非目标
-为避免过度设计，以下能力不在当前产品范围内：
-- 多组织 SaaS 租户隔离、组织计费或自助注册体系。
-- 独立日历预约、自动排期、改期提醒或候选人自助刷题练习环境。
-- 多面试官独立盲评、招聘委员会多人联签审批流或影子旁听角色。
-- 复杂白标（自定义域名、邮件模板白标）与跨法域法律保留系统。
+### 1.3 Success Metrics
+- **Evidence Validity Rate**: Every published automated rubric dimension either cites verified, real evidence from the session's frozen submission or is explicitly marked "Insufficient evidence" and handed off for manual interviewer scoring; fabricated citation rate = 0%.
+- **Zero Sensitive Leakage**: Zero cross-role disclosures of hidden tests, unrevealed phases, rubrics, private notes, or model credentials.
+- **Resilient Session Continuity**: Zero loss of server-confirmed code saves across page reloads or brief disconnects.
+- **Reviewer Efficiency**: Interviewers can replay the session, audit evidence-linked scores, calibrate overrides, and lock final decisions from a single console immediately after submission.
 
 ---
 
-## 3. 用户角色与数据可见性矩阵
+## 2. Product Scope & Boundaries
 
-### 3.1 角色职责
-| 角色 | 核心职责 |
+### 2.1 In Scope
+- **Deployment and Organization Model**: Single-organization deployment supporting both lightweight local operation and multi-replica cloud high-availability deployment, serving multiple staff members conducting concurrent one-on-one live AI coding interviews.
+- **Programming Languages**: Multi-file projects in Python, TypeScript/JavaScript, and Go.
+- **AI Collaboration**: Built-in sidebar assistant (with visible workspace file context, Plan Mode, one-click apply, and hunk-level Keep/Undo review), configurable across major cloud LLM providers, private/local model endpoints, and a deterministic zero-cost demonstration mode.
+- **End-to-End Workflow**: Organization team and role management, problem bank and weighted rubric management, session creation and bound invite links, lobby informed consent, real-time interviewer console, automated hybrid evaluation, manual overrides and decision locking, multi-format artifact export, and organization analytics.
+
+### 2.2 Explicit Non-Goals
+To avoid over-engineering, the following capabilities are explicitly out of scope:
+- Multi-tenant SaaS organization isolation, billing, or self-serve public signup.
+- Standalone calendar scheduling, automated rescheduling reminders, or candidate self-practice sandboxes.
+- Multi-interviewer blind panel grading, hiring-committee multi-signoff workflows, or shadow observer roles.
+- Complex white-labeling (custom domain routing, email template white-labeling) or multi-jurisdiction legal hold systems.
+
+---
+
+## 3. User Roles & Data Visibility Matrix
+
+### 3.1 Role Responsibilities
+| Role | Core Responsibilities |
 | :--- | :--- |
-| **管理员** | 管理组织内的管理员与面试官账号、配置编码与评估模型、定制组织品牌（名称、标语、标志与配色）、维护多文件题库与评分标准、查看组织级分析与校准指标、管理数据保留与清理。 |
-| **面试官** | 创建并主持面试、分发与重置候选人邀请、实时观察候选人进度与切换跟随视图、逐步揭示后续阶段、发送追问、延长时间、提前结束或恢复面试、记录私人时间戳笔记、复核评估报告、调整维度评分并锁定最终决策、导出招聘档案。 |
-| **候选人** | 通过受限邀请链接进入候场并确认知情同意、在多文件工作区编码与调试、使用 AI 助手与计划模式、逐段保留或撤销 AI 修改、运行全部或单个公开测试、提交作答。 |
+| **Administrator** | Manage organization administrator and interviewer accounts, configure coding and evaluator models, customize organization branding (name, tagline, logo, colors), maintain multi-file problems and weighted rubrics, view organization analytics and calibration metrics, and manage policy-driven data retention and deletion. |
+| **Interviewer** | Create and conduct interviews, share or reset candidate invites, monitor real-time presence and toggle Follow Candidate view, progressively reveal hidden phases, send follow-up prompts, extend time, end or resume interviews, record private timestamped notes, review evaluation reports, jump directly to cited evidence, adjust dimension scores, lock final hiring decisions, and export review packets. |
+| **Candidate** | Join via a restricted invite link, review and accept lobby informed consent, read formatted problem briefs and edit multi-file workspaces, collaborate with the AI assistant and Plan Mode, review AI edits hunk by hunk (Keep/Undo), run full or single visible tests, and submit final solutions after confirmation. |
 
-### 3.2 数据可见性矩阵
-| 数据类别 | 候选人 | 编码 AI | 负责面试官 | 管理员 | 备注 |
+### 3.2 Data Visibility Matrix
+| Data Category | Candidate | Coding AI | Assigned Interviewer | Administrator | Notes |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| 已公开题目、初始文件与已揭示阶段 | 可见 | 按上下文规则可见 | 可见 | 可见 | 不可修改文件仅可读 |
-| 未揭示隐藏阶段内容 | 不可见 | 不可见 | 可见 | 可见 | 揭示前严格屏蔽 |
-| 公开测试与运行输出 | 可见 | 按需可见 | 可见 | 可见 | 仅限当前面试 |
-| 隐藏评估测试与隐藏运行结果 | 不可见 | 不可见 | 可见 | 可见 | 严禁暴露给候选人 |
-| 评分标准与自动评估报告 | 不可见 | 不可见 | 可见 | 可见 | 严禁暴露给候选人 |
-| 面试官私人笔记 | 不可见 | 不可见 | 仅本人可见 | 仅审计/管理需要 | 导出时可按内部档案包含 |
-| 上游模型故障详细诊断 | 不可见 | 不可见 | 脱敏后可见 | 脱敏后可见 | 绝不包含凭据与密钥 |
-| 模型完整凭据（密钥） | 不可见 | 不可见 | 不可见 | 保存后不可再查看明文 | 界面仅显示脱敏提示 |
+| Published problem, starter files, and revealed phases | Visible | Visible per context rules | Visible | Visible | Read-only files cannot be edited |
+| Unrevealed hidden phase content | Hidden | Hidden | Visible | Visible | Strictly masked until revealed |
+| Visible tests and execution output | Visible | Visible on demand | Visible | Visible | Scoped to current session |
+| Hidden evaluation tests and results | Hidden | Hidden | Visible | Visible | Never exposed to candidates |
+| Rubric and automated evaluation report | Hidden | Hidden | Visible | Visible | Never exposed to candidates |
+| Private interviewer notes | Hidden | Hidden | Author only | Audit/admin access | Included in internal staff exports |
+| Upstream model error diagnostics | Hidden | Hidden | Redacted only | Redacted only | Never contains raw secrets or keys |
+| Full model credentials (API keys) | Hidden | Hidden | Hidden | Never readable after save | UI shows masked hint only |
 
-> **多用户与多会话隔离规则**：管理员可管理组织成员账号（新增面试官/管理员、调整角色或重置凭据，系统防止删除自身账号或移除最后一名管理员）并访问组织内所有面试；多名面试官与多名候选人可同时开展多场独立面试，每场面试的工作区、测试执行、对话额度、实时同步与评估互不干扰；面试官仅可访问、主持、导出并决策本人负责的面试（非本人负责的面试拒绝越权访问）。
-
----
-
-## 4. 核心用户旅程
-
-1. **面试前准备**：管理员配置模型与组织品牌，通过界面或版本化文件同步维护多文件题目、隐藏阶段、测试集及评分标准。
-2. **创建与邀请**：面试官选择题目、编码模型、评估模型与时长创建面试，系统冻结当时题目与评分标准版本，生成受限邀请链接发送给候选人。
-3. **候场与开始**：候选人打开链接并完成浏览器绑定，阅读数据采集与 AI 使用告知并明确同意后开始面试，进入统一计时。
-4. **作答与实时主持**：
-   - 候选人阅读题目、编辑多文件、使用 AI 助手（可切换计划模式）、一键应用并逐段保留/撤销改动、运行全部或单个公开测试。
-   - 面试官在控制台实时查看在线状态、一键跟随候选人当前打开的文件、按节奏揭示后续阶段、发送文字追问、按需延时并记录私人笔记。
-5. **提交、评估与决策**：候选人主动提交、计时到期或面试官提前结束面试，工作区立即冻结并异步触发混合评估；面试官审阅确定性指标、带证据评分、追问建议与过程回放，必要时调整评分并填写理由，最后锁定录用决策并导出档案。
-6. **异常与恢复**：候选人刷新或短暂断线后重连自动恢复进度与已确认保存的代码；若面试官在锁定决策前误结束或需继续考核，可恢复面试继续作答。
+> **Multi-User and Multi-Session Isolation Rules**: Administrators can manage organization member accounts (add interviewers/admins, change roles, or reset credentials; the platform prevents deleting one's own account or removing/demoting the last remaining administrator) and view all sessions across the organization. Multiple interviewers and candidates can run independent interview sessions concurrently with strict isolation of workspaces, test execution, AI budgets, real-time sync, and evaluations. Interviewers may access, control, export, and decide only their own assigned sessions (unauthorized access to other interviewers' sessions is rejected).
 
 ---
 
-## 5. 功能需求与跨功能业务规则
+## 4. Core User Journeys
 
-### 5.1 面试生命周期与计时控制
+1. **Pre-Interview Setup**: Administrators configure team accounts, AI models, and organization branding, and maintain multi-file problems, hidden phases, test suites, and weighted rubrics via the UI or repository-synced exercise files.
+2. **Creation and Invitation**: An interviewer selects a problem, coding model, evaluator model, and duration to create a session. The platform freezes the current problem, tests, rubric, and AI policy snapshots and generates a restricted invite link.
+3. **Lobby and Start**: The candidate opens the invite link, binds their browser session, reviews the data collection and AI usage notice, explicitly consents, and starts the unified interview timer.
+4. **Live Coding and Facilitation**:
+   - The candidate reads the formatted problem brief, edits multiple files in resizable panels, collaborates with the AI assistant (including Plan Mode), applies code with hunk-level Keep/Undo review, and runs full or individual visible tests.
+   - The interviewer monitors live online presence, toggles Follow Candidate view, reveals hidden follow-up phases on demand, sends follow-up prompts, extends time as needed, and captures private timestamped notes.
+5. **Submission, Evaluation, and Decision**: When the candidate confirms submission, the timer expires, or the interviewer ends the interview, the workspace immediately freezes and asynchronous hybrid evaluation runs. The interviewer reviews deterministic metrics, evidence-linked rubric scores (clicking citations to jump directly to frozen code lines, test runs, or chat turns), debrief questions, and replay snapshots, applies optional score overrides with rationale, locks the final hiring decision, and exports the hiring packet.
+6. **Recovery and Resilience**: Page reloads or brief disconnects preserve server-confirmed code and active progress. Before the final decision is locked, an interviewer can resume a mistakenly ended or timed-out session.
+
+---
+
+## 5. Functional Requirements & Cross-Cutting Business Rules
+
+### 5.1 Interview Lifecycle & Timing Control
 ```text
-已预约 ──(候选人打开有效邀请)──> 候场
-候场   ──(候选人同意告知并开始)──> 进行中
-进行中 ──(候选人主动提交)──> 已提交 ──> 评估中
-进行中 ──(倒计时归零)──> 已超时 ──> 评估中
-进行中 ──(面试官提前结束)──> 已提交 ──> 评估中
-已提交 | 已超时 | 评估中 | 评估失败 | 已评审 ──(面试官在最终决策锁定前恢复)──> 进行中
-评估中 ──(评估成功)──> 已评审 ──(面试官锁定决定)──> 已决策
-评估中 ──(评估失败)──> 评估失败 ──(面试官重试)──> 评估中
-已评审 ──(面试官重新触发评估)──> 评估中
-评估失败 ──(面试官人工补齐评分并锁定决定)──> 已决策
+Scheduled ──(candidate opens valid invite)──> Lobby
+Lobby     ──(candidate accepts consent and starts)──> Active
+Active    ──(candidate confirms submission)──> Submitted ──> Evaluating
+Active    ──(timer reaches zero)──> Timed Out ──> Evaluating
+Active    ──(interviewer ends early)──> Submitted ──> Evaluating
+Submitted | Timed Out | Evaluating | Evaluation Failed | Reviewed ──(interviewer resumes before decision lock)──> Active
+Evaluating ──(evaluation succeeds)──> Reviewed ──(interviewer locks decision)──> Decided
+Evaluating ──(evaluation fails)──> Evaluation Failed ──(interviewer retries)──> Evaluating
+Reviewed   ──(interviewer re-runs evaluation)──> Evaluating
+Evaluation Failed ──(interviewer completes manual scoring and locks decision)──> Decided
 ```
 
-- **统一计时与冻结**：计时以平台权威时间为准。进入“已提交”或“已超时”后，候选人编辑、代码运行与 AI 提问立即冻结；重复提交或同时触发提交/结束/到期时，只产生一次有效提交。
-- **最后编辑边界**：以平台已确认保存的工作区版本作为最终提交内容；若界面存在尚未确认保存的本地改动，系统明确提醒候选人。
-- **恢复规则**：在“已决策”锁定前，面试官可恢复处于已提交、已超时、评估中、评估失败或已评审状态的面试：
-  - 恢复后立即作废在途或过期的自动评估，旧评估结果不得覆盖新一轮提交（可留存历史记录供溯源）。
-  - 若恢复时剩余时间已归零，系统自动补足至至少 5 分钟有效剩余时间（或按面试官指定的更长延长时间）；若尚有剩余时间，按面试官指定的延时累加。
-- **邀请与绑定重置**：首次加入后邀请与候选人当前浏览器绑定；若需更换设备，面试官可重置绑定，重置后旧设备的访问凭据与实时连接立即失效。
-- **决策锁定**：锁定“已决策”后，常规恢复、评分修改与重新提交均被禁止。
+- **Authoritative Timing and Freeze**: Authoritative server time governs expiration. Entering Submitted or Timed Out immediately freezes candidate edits, test runs, and AI prompts; duplicate clicks or concurrent submit/end/timeout triggers produce exactly one valid submission.
+- **Final Edit Boundary**: The final submission reflects the server-confirmed workspace version. Before submitting, the workspace flushes all pending local edits and blocks submission with a clear retry prompt if any save fails.
+- **Resume Rules**: Before entering Decided, an interviewer may resume sessions in Submitted, Timed Out, Evaluating, Evaluation Failed, or Reviewed states:
+  - Resuming immediately invalidates any in-flight or prior automated evaluation so stale results can never overwrite the next attempt (prior audit history may be retained).
+  - If remaining time has reached zero, resuming guarantees at least 5 minutes of remaining time (or a longer extension requested by the interviewer); if time remains, any requested extension is added on top.
+- **Invite Binding and Reset**: First access binds the invite to the candidate's browser. If the candidate needs to switch devices, the interviewer can reset the binding, immediately invalidating the previous device's credentials and live connection.
+- **Decision Lock**: Once Decided is locked, routine resume, score overrides, and resubmission are blocked.
 
-### 5.2 可配置 AI 助手与双轨额度治理
-- **模型配置与独立选择**：管理员可维护多个模型配置（支持主流云端大模型、兼容私有/本地模型服务及无需真实模型费用的可重复演示模式）；每场面试可分别指定编码模型与评估模型。面试开始后，本场使用的模型与规则随面试冻结，不受后续后台修改影响。
-- **流式交互与断线续接**：AI 回复逐步呈现；候选人在回复生成过程中刷新页面或发生短暂断线重连后，应继续接收同一回复，不丢失内容、不重复生成、不重复扣减额度。同一场面试同一时刻仅允许一个进行中的 AI 请求。
-- **双轨额度分离**：严格区分两类上限，避免语义混淆：
-  1. **单次对话上下文容量**：当长对话接近模型单轮上下文窗口上限时，系统自动压缩早期对话同时保留近期关键上下文与约束，使对话得以延续。
-  2. **面试累计使用额度**：按每场面试配置最大交互轮数与累计用量上限；并发请求不得绕过互斥或突破轮数上限；调用前基于保守估算钳位单轮输出，累计用量达上限后立即阻断后续提问（单轮实际账单受模型分词器差异影响，以供应商结算为准）。上游模型调用失败时返还当次轮数；额度耗尽后明确提示候选人，且不影响继续手工编码、运行测试与提交。
-- **上下文边界**：编码 AI 仅可获取已公开题目、管理员预设的无剧透背景说明、当前可见文件清单、当前活动文件、候选人选中代码及最新公开测试结果，绝不可见隐藏测试、未揭示阶段与评分标准。
-- **角色分流错误体验**：上游模型出现密钥失效、额度耗尽或服务不可用时，候选人仅看到冷静通用的暂不可用提示；面试官端展示脱敏后的可定位故障信息与处理指引。
+### 5.2 Configurable AI Assistant & Dual-Track Budget Governance
+- **Model Configuration and Independent Selection**: Administrators maintain multiple model profiles (major cloud LLMs, private/local compatible endpoints, and a deterministic zero-cost demonstration mode). Each session independently selects its coding model and evaluator model. Once created, a session freezes its model configuration and policy so subsequent admin edits do not alter in-progress interviews.
+- **Streaming Delivery and Reconnect Continuity**: AI replies stream incrementally. If a candidate reloads or briefly disconnects mid-reply, the workspace resumes receiving the same in-flight response without losing content, regenerating, or double-charging turns. Only one in-flight AI turn is allowed per session at any time.
+- **Separation of Context Window vs. Session Budget**:
+  1. **Single-Turn Context Capacity**: When long conversations approach the single-turn context window threshold, earlier turns are automatically summarized while preserving recent messages and constraints so collaboration continues smoothly.
+  2. **Cumulative Session Budget**: Each session enforces configured caps on total AI turns and cumulative usage. Concurrent requests cannot bypass mutual exclusion or exceed the turn cap. Before each model call, output capacity is conservatively clamped against remaining budget, and further prompts are blocked once exhausted (exact provider billing may vary slightly due to tokenizer differences). Upstream model failures refund the turn count; exhausting AI budget clearly notifies the candidate while allowing manual coding, testing, and submission to continue uninterrupted.
+- **Strict Context Boundaries**: The coding AI receives only the published problem description, admin-authored spoiler-free context, visible workspace file list, active file, selected snippet, and latest visible test output. Hidden tests, unrevealed phases, and rubrics are never exposed.
+- **Role-Differentiated Error Experience**: When an upstream model fails (invalid key, quota exhausted, outage), candidates see only a calm generic unavailability notice; interviewers see redacted actionable diagnostics.
 
-### 5.3 多语言题库、隐藏阶段与评分公平性
-- **题目组成**：支持 Python、TypeScript/JavaScript、Go；每道题包含多文件初始代码（支持标记不可修改文件）、无剧透背景说明、公开测试、隐藏评估测试、可选的多个后续隐藏阶段（含阶段名称与附带文件）及加权评分标准（各维度权重之和必须为 100%，每个维度具备 1–4 档清晰评分锚点）。
-- **内容冻结与同步**：创建面试时完整冻结题目、测试、隐藏阶段、评分标准与 AI 政策；支持通过管理界面或版本化代码仓库目录同步维护题库。
-- **渐进揭示与冲突保护**：
-  - 面试官可按需揭示指定后续阶段，重复揭示保持幂等且不重复写入历史。
-  - 揭示新阶段文件时，如与候选人已编辑文件同名，**不得静默覆盖候选人修改**（仅新增不存在的文件或更新只读说明文件，并向双方给出清晰提示）。
-- **渐进披露评分公平性**：若某场面试未揭示全部后续阶段，未揭示阶段对应的隐藏测试与专属评分维度须标记为“不适用”，总分仅按已适用维度重新归一化计算，避免因面试官节奏差异导致不公平扣分，并在报告中明确标注本次实际揭示的阶段范围。
+### 5.3 Multi-Language Problem Bank, Hidden Phases & Scoring Fairness
+- **Problem Composition**: Supports Python, TypeScript/JavaScript, and Go. Each problem includes multi-file starter code (with optional read-only protection), spoiler-free assistant guidance, visible tests, hidden evaluation tests, optional progressive hidden phases (with title and attached files), and a weighted rubric (weights must sum to 100%, with at least one base non-phase dimension and clear 1-4 anchors per dimension).
+- **Snapshot Freezing and Sync**: Creating a session freezes the full problem, tests, hidden phases, rubric, and AI policy. Problems can be maintained via the admin interface or synced from version-controlled exercise folders.
+- **Progressive Reveal and Conflict Protection**:
+  - Interviewers reveal specific hidden phases on demand while the interview is active; repeated reveals are idempotent.
+  - Revealing phase files **never silently overwrites candidate-edited files** (only creates missing files or updates originally read-only briefing files, surfacing clear notices to both parties if any candidate-edited path was preserved).
+- **Phase-Scoped Scoring Fairness**: When an interview concludes without revealing all optional phases, hidden tests and rubric dimensions tied to unrevealed phases are marked "Not Applicable" and excluded from the denominator; applicable dimension weights automatically renormalize to 100% so pacing differences never unfairly penalize candidates, and the report explicitly lists which phases were revealed.
 
-### 5.4 候选人工作区、计划模式与逐段修改审查
-- **多文件编辑体验**：支持可拖拽调节宽高的多栏工作区（题面与文件树、代码编辑器、底部测试面板与 AI 助手侧边栏均可按需伸缩或折叠）、结构化排版题面阅读、多标签编辑、自动保存（发起 AI 提问、运行测试或最终提交前自动排空全部待保存改动）、代码链接跳转与快捷命令面板。应用 AI 修改后，候选人仍可通过编辑器原生撤销回到修改前状态。
-- **防误触提交确认**：候选人点击提交后先展示确认弹窗（汇总剩余时间、最近一次公开测试状态与保存状态），明确确认后再冻结工作区并提交，防止意外误触交卷。
-- **计划模式**：候选人可开启计划模式，要求 AI 先输出结构化工程实施计划并留存于对话记录供审阅，确认方案后再切换为代码修改。
-- **逐段差异审查**：一键应用 AI 建议代码后，编辑器内联标出新增与删除片段，候选人可逐段或批量选择“保留”或“撤销”。撤销操作被记录并自动引导 AI 在后续回复中尊重已拒绝的方向，无需候选人重复解释。
-- **单用例精准调试**：候选人既可运行全部公开测试，也可点击任意单个公开测试用例独立运行；单用例执行必须准确命中目标用例，零匹配时明确提示未找到，严禁判为通过。
+### 5.4 Candidate Workspace, Plan Mode & Hunk-Level Diff Review
+- **Multi-File Editing Experience**: Provides resizable split panes (problem/file explorer, code editor, bottom test runner drawer, and AI assistant sidebar with panel collapse toggles), structured rich formatting for problem briefs, multi-tab editing, automatic saving (flushing all pending edits before AI prompts, test runs, and submission), clickable file links, and a keyboard command palette. Applying AI code preserves native editor Undo.
+- **Accidental-Submission Confirmation**: Clicking Submit displays a confirmation dialog summarizing remaining time, save status, and latest visible test results before freezing and submitting the workspace.
+- **Plan Mode**: Candidates can toggle Plan Mode to request a structured engineering plan (recorded in the transcript) before applying code changes.
+- **Hunk-Level Diff Review**: Applying an AI code suggestion highlights added and removed hunks inline with per-hunk and bulk Keep/Undo controls. Undoing hunks is recorded and subtly informs subsequent AI replies so the assistant respects rejected directions without repetitive prompting.
+- **Exact Single-Case Test Execution**: Candidates can run either the entire visible suite or any individual visible test case. Single-case execution must match the exact target case; zero matches must report an explicit error and never be treated as passing.
 
-### 5.5 受限代码执行与安全准入
-- **强制隔离准入**：真实候选人面试及隐藏测试评估必须在无外部网络、受 CPU/内存/进程/时长限制的隔离环境中运行，且候选人无法覆盖只读文件、隐藏测试或测试运行器文件（同沙箱内极端对抗性运行期篡改由面试官复核提交代码作为补偿控制）。
-- **故障不静默降级**：生产部署环境下若隔离执行环境不可用，系统必须明确拒绝执行并告知用户，**不得静默降级为无隔离本机运行**，且平台基础设施故障绝不得计为候选人的测试失败。本地降级模式仅允许在非生产本地开发与演示环境中启用。
-- **清晰结果分类**：明确区分通过、测试失败、编译/语法错误、运行超时（含资源超限终止）与平台不可用；过长输出截断并显式告知。
+### 5.5 Restricted Code Execution & Fail-Closed Security
+- **Mandatory Isolation Gate**: Live candidate interviews and hidden evaluations must execute in an isolated environment with no external network access and strict CPU, memory, process, and time limits. Candidates cannot overwrite read-only files, hidden tests, or test runner scripts (extreme in-sandbox runtime tampering is mitigated by interviewer review of the submitted code and diffs).
+- **Fail-Closed Without Silent Downgrade**: In production deployments, if the isolated execution environment is unavailable, execution must be explicitly refused with a clear notice — **never silently downgraded to unisolated host execution** — and infrastructure outages must never count as candidate test failures. Local unisolated fallback is permitted only in non-production local development and demos.
+- **Clear Outcome Classification**: Explicitly distinguishes Passed, Failed, Error (compile/syntax/zero-match), Timed Out (including memory/resource limit termination), and Unavailable (platform infrastructure outage). Oversized output is truncated with an explicit indicator.
 
-### 5.6 过程记录、回放与离线审阅报告
-- **完整过程持久化**：按时间顺序持久化关键代码版本快照（初始、定期、测试前、应用 AI 后、提交时）、AI 对话与逐段审查记录、公开与隐藏测试结果、客观行为事件与面试官私人笔记。
-- **多格式导出与完全离线可用**：支持导出 JSON、Markdown 与单文件交互式 HTML 招聘档案。HTML 报告必须体现组织当前配置的品牌名称、配色与标志，并在**完全断网环境**下完整呈现所有核心内容与交互（上传标志随报告自包含离线呈现；远程标志地址在断网时优雅降级为组织缩写徽标，不依赖任何外部网络脚本）。
+### 5.6 Persistence, Replay & Offline Review Packets
+- **Complete Process Persistence**: Chronologically persists code snapshots (initial, periodic, pre-run, post-AI-apply, and submission freeze), AI transcript and hunk-review decisions, visible and hidden test runs, neutral behavioral events, and private interviewer notes.
+- **Multi-Format Export and Offline Usability**: Exports hiring packets in structured data, Markdown, and self-contained interactive single-page web reports reflecting current organization branding (name, colors, logo). Exported web reports must remain fully functional in a **completely offline environment** (uploaded logos embed directly; external logo URLs gracefully fall back to the organization monogram offline with no external script dependencies).
 
-### 5.7 混合自动评估、证据核验与人工决策
-- **确定性与模型评价分离**：
-  - 客观指标由确定性逻辑计算：公开/隐藏测试通过情况、代码修改统计、用时、AI 轮数/用量/估算成本、计划模式使用、逐段保留/撤销统计及中性行为信号（如大段粘贴、切屏次数）。
-  - 评估模型严格依据冻结的评分标准逐维度打 1–4 分，提供理由、可定位证据引用（对应测试运行、对话记录或冻结快照代码位置）及针对性后续追问建议。
-- **评分换算与证据门禁**：
-  - 加权总分（0–100 分）由平台确定性计算：每个适用维度分值按 $\text{维度百分制} = \frac{\text{得分} - 1}{3} \times 100$（1 档为 0 分、4 档为 100 分）乘以归一化权重求和，结果保留一位小数。
-  - 每项已发布维度评分必须关联真实存在且归属本场面试冻结提交的证据；若无有效证据，该维度必须标记“证据不足”且不自动计分，须由面试官人工补评后方可锁定最终决定，严禁展示伪造引用。
-- **行为信号使用限制**：AI 修改保留/撤销次数、大段粘贴、切屏次数仅作为面试官追问与背景参考的**中性观察证据**，不得脱离上下文机械加减分或自动判作弊。
-- **人工覆盖与最终责任**：自动评估仅为辅助参考；面试官可覆盖任意维度评分（建议填写覆盖理由）、实时重算最终加权总分与人机分差、录入总结与决策理由并锁定最终结论（强烈录用 / 录用 / 倾向录用 / 倾向不录用 / 不录用）。若自动评估持续失败，面试官除重试外可直接手工打分完成评审。
+### 5.7 Hybrid Automated Evaluation, Evidence Verification & Human Decision
+- **Separation of Deterministic Facts and Model Judgment**:
+  - Deterministic logic computes objective metrics: visible/hidden test pass counts, code diff stats, elapsed duration, AI turns/usage/estimated cost, Plan Mode usage, hunk Keep/Undo counts, and neutral behavioral telemetry (large pastes, window switches).
+  - The evaluator model scores each applicable rubric dimension from 1 to 4 against the frozen rubric, providing rationale, concrete evidence citations (test runs, chat turns, or frozen submission file lines), and tailored debrief questions.
+- **Score Calculation and Evidence Gate**:
+  - Weighted total score (0-100) is calculated deterministically: each applicable dimension converts via $\text{Dimension Percent} = \frac{\text{Score} - 1}{3} \times 100$ (1 maps to 0, 4 maps to 100), multiplied by its renormalized weight and rounded to one decimal place.
+  - Every published dimension score must reference real, verified artifacts belonging to the session's frozen submission; dimensions lacking concrete artifact evidence are marked "Insufficient evidence" and excluded from automated totaling, requiring manual interviewer scoring before locking a decision. Fabricated citations must never be displayed.
+- **Neutral Telemetry Guardrail**: Hunk Keep/Undo counts, large pastes, and window switches serve strictly as **neutral observational context** for interviewer follow-up and must never automatically penalize scores or label cheating.
+- **Human Override and Final Accountability**: Automated evaluation is advisory only. Interviewers may override any dimension score (with optional rationale), observe real-time final score and human-AI delta recalculation, write summary and decision rationale, and lock the final hiring outcome (Strong Hire / Hire / Lean Hire / Lean No Hire / No Hire). If automated evaluation fails, interviewers may retry or complete manual scoring directly.
 
-### 5.8 面试官实时控制台
-- 提供可按状态筛选的面试总览列表与创建面试入口。
-- 单场实时控制台提供：候选人在线/离线状态指示、一键开启/关闭“跟随候选人”视图（开启时自动同步候选人当前浏览文件，关闭时独立翻阅代码）、代码快照时间轴回放、实时 AI 对话与测试记录、快捷控制（复制链接、揭示隐藏阶段、延时、发送追问、结束/恢复面试、重置绑定、重试评估、导出报告）、带时间戳的私人笔记，以及首屏直达的评估与决策工作台；评估报告中的每条证据引用（代码行号、测试运行、对话轮次）支持一键点击定位回溯，减少复核切换成本。
+### 5.8 Real-Time Interviewer Console
+- Provides a filterable overview of assigned interviews (or all organization interviews for administrators) and a session creation workflow.
+- The single-session console provides: candidate online/offline indicator, Follow Candidate toggle (syncing active file when enabled, independent browsing when disabled), snapshot timeline replay, live AI transcript and test history, quick controls (copy invite link, reveal hidden phase, extend time, send follow-up, end/resume interview, reset binding, retry evaluation, export packets), private timestamped notes, and an above-the-fold evaluation and decision workbench where clicking any evidence citation jumps straight to the corresponding frozen code line, test run, or conversation turn.
 
-### 5.9 组织分析与可配置品牌
-- **分析看板与统一口径**：
-  - **完成率**：已进入已提交、已超时、评估中、评估失败、已评审或已决策状态的面试数 ÷ 已开始（进入过“进行中”）的面试总数。
-  - **录用率**：最终决定为“强烈录用/录用/倾向录用”的面试数 ÷ 已进入“已决策”的面试总数。
-  - **隐藏测试通过率**：按题目聚合最终有效提交（排除平台不可用故障）的适用隐藏测试用例通过比例。
-  - **AI 消耗与成本**：分别展示并汇总编码阶段与评估阶段的估算用量及美元成本。
-  - **面试官校准与人机一致性**：展示各面试官平均最终分、录用分布以及人工最终分与 AI 原始分的平均偏差（纯人工完成、无完整自动评分的面试不计入人机偏差均值）。
-- **组织品牌定制**：管理员可实时配置组织名称、标语、标志（图片地址或合规本地上传）及四项主题色（主色、强调色、页面背景色、编辑器背景色），提供精选配色预设、自定义调色、实时预览与一键恢复默认；保存后生效于登录页、面试官/管理员工作台、候选人候场与工作区及导出的离线 HTML 报告。
-
----
-
-## 6. 隐私、知情同意与负责任评估
-
-1. **候场知情同意**：候选人开始面试前必须清晰获知：平台将记录代码变更、AI 交互、测试运行及基础窗口行为用于招聘评估，且代码/提问可能发送至组织配置的 AI 模型服务；候选人明确同意后方可开始面试，并记录同意时间。
-2. **数据保留与删除**：管理员可依据组织政策清理过期面试记录或响应候选人删除请求；删除单场面试时级联移除代码、对话、运行记录、快照、笔记与评估报告。
-3. **凭据与隐私边界**：模型密钥保存后不可明文回显；导出报告须由获授权工作人员触发并明确受众范围（内部招聘评审档案不应直接转发给候选人）。
-4. **人工最终决策权**：任何录用或不录用结论均须由授权面试官人工确认，平台不自动做出招聘淘汰决策。
+### 5.9 Organization Analytics & Configurable Branding
+- **Consistent Analytics Definitions**:
+  - **Completion Rate**: Sessions reaching Submitted, Timed Out, Evaluating, Evaluation Failed, Reviewed, or Decided divided by all sessions that ever started (entered Active).
+  - **Hire Rate**: Sessions decided as Strong Hire, Hire, or Lean Hire divided by all Decided sessions.
+  - **Hidden Test Pass Rate**: Aggregated per problem across valid final submissions (excluding infrastructure outages) as total passed applicable hidden cases divided by total applicable hidden cases.
+  - **AI Usage and Cost**: Tracks coding and evaluation usage/cost both separately and combined.
+  - **Interviewer Calibration and Human-AI Alignment**: Displays per-interviewer average final score, decision breakdown, and average human-AI delta (excluding manually completed or incomplete-evidence sessions without an automated total).
+- **Organization Branding**: Administrators configure organization name, tagline, logo (image URL or validated local upload), and four theme colors (primary, accent, app background, workspace background) with curated presets, custom pickers, live preview, and one-click reset; changes apply across login, staff console, candidate lobby and workspace, and exported offline reports.
 
 ---
 
-## 7. 非功能质量目标
+## 6. Privacy, Informed Consent & Responsible Assessment
 
-以下为单组织部署形态下的务实质量基线：
+1. **Lobby Informed Consent**: Before starting, candidates are clearly informed that code snapshots, AI interactions, test executions, and basic window/paste activity are recorded for hiring evaluation and that code and prompts are sent to the organization's configured AI model provider. Explicit consent is required and timestamped before the interview begins.
+2. **Data Retention and Deletion**: Administrators may delete expired sessions or honor deletion requests; deleting a session cascades across code files, snapshots, chat messages, test runs, notes, and evaluation reports.
+3. **Credential and Export Boundaries**: Model credentials are never displayed in plaintext after saving; exports are restricted to authorized staff and clearly labeled as internal hiring review packets.
+4. **Human Final Authority**: Every hiring or rejection decision requires explicit confirmation by an authorized interviewer; the platform never executes automated rejections.
 
-| 质量属性 | 目标基线 | 说明 |
+---
+
+## 7. Non-Functional Quality Targets
+
+Pragmatic quality baseline for single-organization local and cloud deployments:
+
+| Quality Attribute | Target Baseline | Notes |
 | :--- | :--- | :--- |
-| **并发容量** | 支持同时进行 20 场面试（每场 1 名候选人 + 1–2 名工作人员） | 覆盖编辑保存、实时同步、AI 流式对话与测试运行 |
-| **自动保存** | 停止编辑后 P95 ≤ 2 秒完成服务端确认 | 刷新或短暂断线后已确认保存代码零丢失 |
-| **实时同步** | 面试官与候选人状态/控制同步 P95 ≤ 2 秒 | 断线恢复后 P95 ≤ 5 秒补齐遗漏事件 |
-| **单用例反馈** | 标准题目公开测试运行 P95 ≤ 10 秒 | 含正常排队，超时自动终止 |
-| **提交与评估** | 提交确认 P95 ≤ 2 秒；标准题目自动评估 P95 ≤ 120 秒 | 提交不阻塞于异步评估；评估超时可重试或人工完成 |
-| **权限隔离** | 禁止披露的数据跨角色泄露次数 = 0 | 覆盖页面、实时推送、AI 上下文、错误提示与导出 |
-| **离线可用性** | 导出的 HTML 报告在完全断网环境下核心视图可用率 100% | 包含品牌展示、代码、对话、运行记录与评估 |
-| **兼容性与可用性** | 支持主流桌面现代浏览器（Chrome / Edge / Safari / Firefox 最新两个版本）；支持全键盘关键操作与非纯颜色状态提示 | 保障编辑体验与基础无障碍 |
+| **Concurrent Capacity** | At least 20 concurrent active sessions (1 candidate + 1-2 staff per session) | Covers autosave, live sync, streaming AI, and test runs |
+| **Autosave Latency** | P95 <= 2 seconds to server confirmation after editing stops | Zero loss of confirmed saves across reload or brief disconnect |
+| **Live Sync Latency** | P95 <= 2 seconds for interviewer/candidate state and controls | Reconnect catch-up completes within P95 <= 5 seconds |
+| **Single-Test Feedback** | P95 <= 10 seconds for standard visible test execution | Includes queueing; runaway executions terminate automatically |
+| **Submission & Evaluation** | Submission confirmed P95 <= 2 seconds; automated evaluation P95 <= 120 seconds | Submission never blocks on evaluation; failures support retry or manual scoring |
+| **Access Isolation** | Zero cross-role disclosures of restricted data | Covers UI, live streams, AI context, error notices, and exports |
+| **Offline Usability** | 100% core view availability for exported web reports without internet | Includes branding, code, chat, runs, and rubric evaluation |
+| **Compatibility & Usability** | Latest two versions of major desktop browsers (Chrome, Edge, Safari, Firefox); keyboard-accessible key flows and non-color-only status cues | Preserves clean desktop coding ergonomics |
 
 ---
 
-## 8. 分场景验收标准
+## 8. Scenario Acceptance Criteria
 
-| 场景编号 | 场景 | 前置条件与操作（Given / When） | 可观察验收结果（Then） |
+| ID | Scenario | Given / When | Observable Acceptance Result (Then) |
 | :--- | :--- | :--- | :--- |
-| **AC-01** | 严格隔离未揭示阶段 | 面试包含未揭示阶段；候选人在揭示前查看文件、向 AI 提问并运行测试 | 候选人界面与 AI 回复均不包含任何未揭示阶段信息；面试官点击揭示后，候选人工作区实时出现新文件且不覆盖候选人已有编辑 |
-| **AC-02** | 重复提交与结束竞争 | 候选人连续点击提交，或与面试官点击提前结束同时发生 | 仅产生一次有效提交与一次评估任务，候选人工作区立即冻结，双方状态完全一致 |
-| **AC-03** | 恢复面试与旧评估隔离 | 面试进入评估中或已评审状态（未决策）；面试官执行恢复面试 | 面试恢复为进行中（若原已超时则保证至少 5 分钟剩余时间）；旧/在途评估结果绝不覆盖新一轮作答的最终结论 |
-| **AC-04** | 重置绑定即时踢下线 | 候选人已在浏览器 A 加入；面试官重置绑定，候选人在浏览器 B 重新加入 | 浏览器 A 的实时连接立即失效且无法再保存代码、运行测试或提问；浏览器 B 正常接管并恢复已保存进度 |
-| **AC-05** | AI 流式断线续接与双轨额度 | AI 回复流式输出中途候选人刷新页面；或并发发送多条提问 | 刷新后继续接收同一回复不丢失不重复扣费；并发提问互斥且不突破轮数上限，累计用量达上限后阻断后续提问；上游故障时退还次数且不向候选人暴露诊断细节 |
-| **AC-06** | 单用例精准执行 | 题目包含名称相近的多个公开测试；候选人点击运行其中一个用例 | 仅运行所选目标用例并准确展示其结果；零匹配时显示未找到而非通过 |
-| **AC-07** | 正式隔离环境不可用 | 正式面试模式开启强制隔离且隔离环境不可用，候选人点击运行测试 | 明确提示执行环境暂不可用，不静默降级至宿主本机执行，也不将故障计为候选人测试失败 |
-| **AC-08** | 证据核验、人工补评与决策锁定 | 评估完成生成带证据评分（或评估失败需人工兜底）；面试官调整/补齐适用维度评分并锁定最终决定 | 报告仅展示经核验存在的证据，无证据维度标“证据不足”不自动计分；覆盖后总分与人机分差（纯人工时为空）自动重算；锁定后常规恢复与改分操作被拒绝 |
-| **AC-09** | 离线品牌报告 | 管理员配置自定义标志与配色后，面试官导出单文件 HTML 报告并在断网环境打开 | 页面以组织品牌样式正常渲染（上传标志完整可见，远程标志断网时降级为组织缩写徽标），标签页切换与全部代码、对话、评分及追问内容均可完整离线浏览 |
-| **AC-10** | 渐进阶段公平归一化 | 题目包含基础维度（70%）与未揭示阶段专属维度（30%）及专属隐藏测试；面试结束时未揭示该阶段 | 未揭示阶段的隐藏测试不计入测试分母，专属维度标记“不适用”，基础维度权重自动重归一化为 100% 计分，不因未揭示导致不公平扣分 |
-| **AC-11** | 多用户并发多会话与高可用隔离 | 管理员创建多名面试官账号；两名面试官各自并发主持不同候选人的独立面试，并在多副本云端环境中持续编辑、运行测试与交卷 | 两场面试的工作区、测试执行、对话互斥与评估流程完全隔离；非负责面试官无法越权读取、控制或导出他人面试；系统在单副本本地与多副本云端环境下均不出现跨会话串扰或误终止正在进行的评估 |
+| **AC-01** | Strict Hidden Phase Isolation & Non-Overwriting Reveal | Session includes an unrevealed phase; candidate browses files, asks AI, and runs tests before reveal | Neither UI nor AI replies contain unrevealed phase info; after interviewer clicks Reveal, new phase files appear live without overwriting candidate-edited files |
+| **AC-02** | Duplicate Submit & End Race | Candidate confirms submission repeatedly, or submits simultaneously with interviewer ending early | Exactly one valid submission and evaluation trigger occur; workspace immediately freezes; both views stay consistent |
+| **AC-03** | Resume Isolation Against Stale Evaluation | Session is Evaluating or Reviewed (not Decided); interviewer resumes interview | Session returns to Active (with >= 5 minutes remaining if previously expired); stale/in-flight evaluations can never overwrite the next submission |
+| **AC-04** | Immediate Revocation on Binding Reset | Candidate joined on Browser A; interviewer resets binding and candidate joins on Browser B | Browser A's live stream terminates immediately and all further edits/runs/chats are rejected; Browser B resumes cleanly with saved progress |
+| **AC-05** | Streaming Reconnect & Dual-Track Budget | Candidate reloads mid-stream; or concurrent prompts are sent simultaneously | Reload resumes the same reply without data loss or double charging; concurrent prompts are serialized/rejected without exceeding turn limits; exhausted budget blocks further prompts; upstream errors refund turns without leaking diagnostics to candidates |
+| **AC-06** | Exact Single-Test Execution | Problem has multiple similarly named visible tests; candidate runs one specific test | Only the selected test executes and reports accurately; zero matches return an explicit error rather than pass |
+| **AC-07** | Isolated Runtime Outage (Fail-Closed) | Production strict isolation is active and isolated runtime is unavailable; candidate runs tests | Platform explicitly reports execution unavailable, never silently falls back to host execution, and never counts outage as candidate test failure |
+| **AC-08** | Evidence Gate, Manual Fallback & Decision Lock | Evaluation produces cited scores (or fails requiring manual fallback); interviewer verifies/adjusts applicable dimensions and locks decision | Only verified citations appear; uncited dimensions mark "Insufficient evidence" and require manual score; overrides recalculate total and human-AI delta (blank when manual-only); once locked, resume/override/control actions are rejected |
+| **AC-09** | Offline Branded Review Packet | Admin configures custom logo and colors; interviewer exports single-file web report and opens offline | Report renders with organization branding (uploaded logo embedded; remote URL falls back to monogram offline) with all tabs, code, transcript, runs, and scores fully browsable offline |
+| **AC-10** | Phase-Scoped Fairness Renormalization | Problem has 70% base rubric + 30% phase-specific dimension and hidden tests; session ends without revealing that phase | Unrevealed hidden tests are excluded from denominator, unrevealed dimension marks "Not Applicable", and base dimension weights renormalize to 100% |
+| **AC-11** | Multi-User Concurrent Multi-Session & Cloud HA Isolation | Admin creates multiple interviewer accounts; two interviewers concurrently run separate sessions for distinct candidates across single-node local or multi-replica cloud environments | Workspaces, test runs, AI turn locks, live streams, and evaluations remain completely isolated; cross-interviewer read/control/export access is denied; multi-replica operation never drops cross-replica events or prematurely kills live evaluations |
