@@ -1,0 +1,209 @@
+import type { TestCaseResult } from "@ais/shared";
+
+export const RESULT_MARKER = "__AIS_RESULT__:";
+
+export const PYTHON_RUNNER_SCRIPT = `
+import json
+import os
+import sys
+import time
+import unittest
+
+class AisTestResult(unittest.TestResult):
+    def __init__(self):
+        super().__init__()
+        self.cases = []
+        self._starts = {}
+
+    def startTest(self, test):
+        super().startTest(test)
+        self._starts[test.id()] = time.perf_counter()
+
+    def _duration_ms(self, test):
+        start = self._starts.get(test.id(), time.perf_counter())
+        return round((time.perf_counter() - start) * 1000, 2)
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.cases.append({
+            "name": test.id(),
+            "passed": True,
+            "durationMs": self._duration_ms(test),
+        })
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self.cases.append({
+            "name": test.id(),
+            "passed": False,
+            "durationMs": self._duration_ms(test),
+            "error": self._exc_info_to_string(err, test),
+        })
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        self.cases.append({
+            "name": test.id(),
+            "passed": False,
+            "durationMs": self._duration_ms(test),
+            "error": self._exc_info_to_string(err, test),
+        })
+
+def main():
+    sys.path.insert(0, os.getcwd())
+    loader = unittest.TestLoader()
+    target_dir = "tests" if os.path.isdir("tests") else "."
+    suite = loader.discover(start_dir=target_dir, pattern="test_*.py")
+    result = AisTestResult()
+    suite.run(result)
+    passed = sum(1 for c in result.cases if c["passed"])
+    total = len(result.cases)
+    for c in result.cases:
+        status = "PASS" if c["passed"] else "FAIL"
+        print(f"[{status}] {c['name']} ({c['durationMs']}ms)")
+        if not c["passed"] and c.get("error"):
+            print(c["error"].strip())
+    payload = {"passed": passed, "total": total, "cases": result.cases}
+    print("${RESULT_MARKER}" + json.dumps(payload))
+    sys.exit(0 if total > 0 and passed == total else 1)
+
+if __name__ == "__main__":
+    main()
+`.trimStart();
+
+export const NODE_RUNNER_SCRIPT = `
+import { run } from "node:test";
+import fs from "node:fs";
+import path from "node:path";
+
+function collectTestFiles(dir) {
+  const out = [];
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectTestFiles(full));
+    } else if (/\.(test|spec)\.(ts|mts|js|mjs)$/.test(entry.name)) {
+      out.push(full);
+    }
+  }
+  return out.sort();
+}
+
+const files = collectTestFiles(path.join(process.cwd(), "tests"));
+const cases = [];
+
+const stream = run({ files });
+for await (const event of stream) {
+  if (event.type === "test:pass") {
+    if (event.data.nesting === 0 && event.data.name) {
+      cases.push({
+        name: event.data.name,
+        passed: true,
+        durationMs: Math.round((event.data.details?.duration_ms ?? 0) * 100) / 100,
+      });
+      console.log(\`[PASS] \${event.data.name}\`);
+    }
+  } else if (event.type === "test:fail") {
+    if (event.data.nesting === 0 && event.data.name) {
+      const errMsg = event.data.details?.error?.cause?.message
+        || event.data.details?.error?.message
+        || String(event.data.details?.error ?? "Test failed");
+      cases.push({
+        name: event.data.name,
+        passed: false,
+        durationMs: Math.round((event.data.details?.duration_ms ?? 0) * 100) / 100,
+        error: errMsg,
+      });
+      console.log(\`[FAIL] \${event.data.name}: \${errMsg}\`);
+    }
+  }
+}
+
+const passed = cases.filter((c) => c.passed).length;
+const total = cases.length;
+console.log("${RESULT_MARKER}" + JSON.stringify({ passed, total, cases }));
+process.exit(total > 0 && passed === total ? 0 : 1);
+`.trimStart();
+
+export function parseMarkerOutput(stdout: string): {
+  passed: number;
+  total: number;
+  cases: TestCaseResult[];
+  cleanedStdout: string;
+} | null {
+  const lines = stdout.split(/\r?\n/);
+  let parsed: { passed: number; total: number; cases: TestCaseResult[] } | null = null;
+  const keptLines: string[] = [];
+
+  for (const line of lines) {
+    if (line.startsWith(RESULT_MARKER)) {
+      try {
+        const json = JSON.parse(line.slice(RESULT_MARKER.length));
+        if (typeof json.passed === "number" && typeof json.total === "number" && Array.isArray(json.cases)) {
+          parsed = json;
+          continue;
+        }
+      } catch {
+        // Ignore malformed marker line
+      }
+    }
+    keptLines.push(line);
+  }
+
+  if (!parsed) return null;
+  return {
+    ...parsed,
+    cleanedStdout: keptLines.join("\n").trim(),
+  };
+}
+
+export function parseGoTestJsonOutput(stdout: string): {
+  passed: number;
+  total: number;
+  cases: TestCaseResult[];
+  cleanedStdout: string;
+} {
+  const outputByTest = new Map<string, string[]>();
+  const cases: TestCaseResult[] = [];
+  const prettyLines: string[] = [];
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("{")) continue;
+    try {
+      const evt = JSON.parse(line) as {
+        Action?: string;
+        Test?: string;
+        Output?: string;
+        Elapsed?: number;
+      };
+      if (evt.Test && evt.Action === "output" && evt.Output) {
+        const arr = outputByTest.get(evt.Test) ?? [];
+        arr.push(evt.Output.trimEnd());
+        outputByTest.set(evt.Test, arr);
+      } else if (evt.Test && (evt.Action === "pass" || evt.Action === "fail")) {
+        const passed = evt.Action === "pass";
+        const logs = outputByTest.get(evt.Test)?.join("\n");
+        cases.push({
+          name: evt.Test,
+          passed,
+          durationMs: typeof evt.Elapsed === "number" ? Math.round(evt.Elapsed * 1000) : undefined,
+          error: passed ? undefined : logs || "Test failed",
+        });
+        prettyLines.push(`[${passed ? "PASS" : "FAIL"}] ${evt.Test}`);
+        if (!passed && logs) prettyLines.push(logs);
+      }
+    } catch {
+      // Ignore non-JSON lines
+    }
+  }
+
+  const passed = cases.filter((c) => c.passed).length;
+  return {
+    passed,
+    total: cases.length,
+    cases,
+    cleanedStdout: prettyLines.join("\n") || stdout.trim(),
+  };
+}

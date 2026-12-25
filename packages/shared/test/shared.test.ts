@@ -1,0 +1,149 @@
+import { describe, expect, it } from "vitest";
+import {
+  assertCandidateCanWritePath,
+  assertValidSessionTransition,
+  canTransitionSessionStatus,
+  computeFinalScoreWithOverrides,
+  computeWeightedScore,
+  computeWorkspaceDiff,
+  isSessionExpired,
+  RubricSchema,
+  sanitizeWorkspacePath,
+} from "../src/index.ts";
+
+describe("packages/shared — state machine", () => {
+  it("allows valid transitions and rejects invalid transitions", () => {
+    expect(canTransitionSessionStatus("SCHEDULED", "LOBBY")).toBe(true);
+    expect(canTransitionSessionStatus("LOBBY", "ACTIVE")).toBe(true);
+    expect(canTransitionSessionStatus("ACTIVE", "SUBMITTED")).toBe(true);
+    expect(canTransitionSessionStatus("ACTIVE", "TIMED_OUT")).toBe(true);
+    expect(canTransitionSessionStatus("REVIEWED", "DECIDED")).toBe(true);
+
+    expect(canTransitionSessionStatus("SCHEDULED", "DECIDED")).toBe(false);
+    expect(canTransitionSessionStatus("DECIDED", "ACTIVE")).toBe(false);
+    expect(() => assertValidSessionTransition("LOBBY", "SUBMITTED")).toThrow();
+  });
+
+  it("detects expiration accurately only in ACTIVE state", () => {
+    const past = new Date(Date.now() - 5000);
+    const future = new Date(Date.now() + 60000);
+    expect(isSessionExpired("ACTIVE", past)).toBe(true);
+    expect(isSessionExpired("ACTIVE", future)).toBe(false);
+    expect(isSessionExpired("SUBMITTED", past)).toBe(false);
+  });
+});
+
+describe("packages/shared — rubric weighted scoring", () => {
+  const rubric = RubricSchema.parse([
+    {
+      key: "correctness",
+      name: "Correctness",
+      description: "Passes edge cases",
+      weight: 50,
+      anchors: { "1": "Broken", "2": "Partial", "3": "Solid", "4": "Complete" },
+    },
+    {
+      key: "ai_collab",
+      name: "AI Collaboration",
+      description: "Effective prompting & verification",
+      weight: 30,
+      anchors: { "1": "Blind copy", "2": "Basic", "3": "Iterative", "4": "Masterful" },
+    },
+    {
+      key: "code_quality",
+      name: "Code Quality",
+      description: "Clean and maintainable",
+      weight: 20,
+      anchors: { "1": "Messy", "2": "Fair", "3": "Clean", "4": "Exemplary" },
+    },
+  ]);
+
+  it("rejects rubrics whose weights do not sum to 100", () => {
+    expect(() =>
+      RubricSchema.parse([
+        {
+          key: "only",
+          name: "Only",
+          description: "Desc",
+          weight: 80,
+          anchors: { "1": "a", "2": "b", "3": "c", "4": "d" },
+        },
+      ])
+    ).toThrow();
+  });
+
+  it("computes 0..100 weighted scores and human-AI deltas deterministically", () => {
+    expect(
+      computeWeightedScore(
+        rubric,
+        new Map([
+          ["correctness", 4],
+          ["ai_collab", 4],
+          ["code_quality", 4],
+        ])
+      )
+    ).toBe(100);
+
+    expect(
+      computeWeightedScore(
+        rubric,
+        new Map([
+          ["correctness", 1],
+          ["ai_collab", 1],
+          ["code_quality", 1],
+        ])
+      )
+    ).toBe(0);
+
+    const res = computeFinalScoreWithOverrides(
+      rubric,
+      [
+        { dimensionKey: "correctness", score: 3, rationale: "ok", evidenceRefs: ["run:1"] },
+        { dimensionKey: "ai_collab", score: 2, rationale: "ok", evidenceRefs: ["chat:1"] },
+        { dimensionKey: "code_quality", score: 3, rationale: "ok", evidenceRefs: ["file:a.py:L1"] },
+      ],
+      [{ dimensionKey: "ai_collab", score: 4, note: "Great verification" }]
+    );
+
+    // AI: 50*(2/3) + 30*(1/3) + 20*(2/3) = 33.333 + 10 + 13.333 = 56.7
+    expect(res.aiWeightedScore).toBe(56.7);
+    // Final: 50*(2/3) + 30*(3/3) + 20*(2/3) = 33.333 + 30 + 13.333 = 76.7
+    expect(res.finalWeightedScore).toBe(76.7);
+    expect(res.humanAiDelta).toBe(20);
+  });
+});
+
+describe("packages/shared — security path sanitization (DV-01)", () => {
+  it("blocks path traversal, absolute paths, and reserved runner names", () => {
+    expect(sanitizeWorkspacePath("src/app.py")).toBe("src/app.py");
+    expect(() => sanitizeWorkspacePath("../etc/passwd")).toThrow();
+    expect(() => sanitizeWorkspacePath("/etc/passwd")).toThrow();
+    expect(() => sanitizeWorkspacePath("a/../../b")).toThrow();
+    expect(() => sanitizeWorkspacePath("_ais_runner.py")).toThrow();
+    expect(() => sanitizeWorkspacePath("tests/_ais_runner.mjs")).toThrow();
+  });
+
+  it("blocks writing to read-only files and hidden test paths", () => {
+    const starter = [
+      { path: "README.md", content: "hi", readOnly: true },
+      { path: "solution.py", content: "", readOnly: false },
+    ];
+    const hidden = [{ path: "tests/test_hidden.py", content: "assert True", readOnly: true }];
+
+    expect(assertCandidateCanWritePath("solution.py", starter, hidden)).toBe("solution.py");
+    expect(() => assertCandidateCanWritePath("README.md", starter, hidden)).toThrow();
+    expect(() => assertCandidateCanWritePath("tests/test_hidden.py", starter, hidden)).toThrow();
+  });
+});
+
+describe("packages/shared — workspace diff", () => {
+  it("calculates files changed and line deltas", () => {
+    const { summary, unifiedDiff } = computeWorkspaceDiff(
+      [{ path: "app.py", content: "a = 1\nb = 2", readOnly: false }],
+      [{ path: "app.py", content: "a = 1\nb = 3\nc = 4", readOnly: false }]
+    );
+    expect(summary).toEqual({ filesChanged: 1, linesAdded: 2, linesRemoved: 1 });
+    expect(unifiedDiff).toContain("--- a/app.py");
+    expect(unifiedDiff).toContain("+3: c = 4");
+  });
+});

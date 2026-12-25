@@ -1,0 +1,199 @@
+import crypto from "node:crypto";
+import { CreateSessionSchema, type CodeFile } from "@ais/shared";
+import { decryptSecret, encryptSecret, sha256Hex } from "@ais/ai";
+import { requireStaff } from "@/lib/auth";
+import { appendTimelineEvent } from "@/lib/event-bus";
+import { ensureDbReady, prisma } from "@/lib/prisma";
+import { checkAndEnforceTimeout, createWorkspaceSnapshot } from "@/lib/session-service";
+
+export async function GET(req: Request) {
+  await ensureDbReady();
+  const auth = await requireStaff(["ADMIN", "INTERVIEWER"]);
+  if ("error" in auth) return auth.error;
+
+  const url = new URL(req.url);
+  const status = url.searchParams.get("status") || undefined;
+  const search = url.searchParams.get("q")?.trim().toLowerCase() || undefined;
+
+  const sessions = await prisma.interviewSession.findMany({
+    where: {
+      ...(status ? { status } : {}),
+    },
+    include: {
+      problem: { select: { id: true, title: true, language: true, difficulty: true } },
+      interviewer: { select: { id: true, name: true, email: true } },
+      codingModel: { select: { id: true, name: true, provider: true, modelId: true } },
+      evaluation: {
+        select: {
+          status: true,
+          aiWeightedScore: true,
+          finalWeightedScore: true,
+          humanAiDelta: true,
+          decision: true,
+        },
+      },
+      _count: {
+        select: { runs: true, aiMessages: true, notes: true },
+      },
+    },
+    orderBy: { createdAt: "desc" },
+  });
+
+  // Lazily enforce timeouts on any expired ACTIVE sessions
+  for (const s of sessions) {
+    if (s.status === "ACTIVE" && s.expiresAt && s.expiresAt.getTime() <= Date.now()) {
+      await checkAndEnforceTimeout(s.id);
+    }
+  }
+
+  const filtered = search
+    ? sessions.filter(
+        (s) =>
+          s.candidateName.toLowerCase().includes(search) ||
+          s.candidateEmail.toLowerCase().includes(search) ||
+          s.problem.title.toLowerCase().includes(search)
+      )
+    : sessions;
+
+  return Response.json({
+    sessions: filtered.map((s) => ({
+      id: s.id,
+      candidateName: s.candidateName,
+      candidateEmail: s.candidateEmail,
+      status: s.status,
+      problem: s.problem,
+      interviewer: s.interviewer,
+      codingModel: s.codingModel,
+      durationSec: s.durationSec,
+      extraTimeSec: s.extraTimeSec,
+      aiTurnsUsed: s.aiTurnsUsed,
+      aiTokensUsed: s.aiTokensUsed,
+      estimatedCodingCostUsd: s.estimatedCodingCostUsd,
+      evaluation: s.evaluation,
+      counts: s._count,
+      inviteToken:
+        s.status === "SCHEDULED" || s.status === "LOBBY" || s.status === "ACTIVE"
+          ? decryptSecret(s.inviteTokenEncrypted)
+          : null,
+      startedAt: s.startedAt?.toISOString() ?? null,
+      expiresAt: s.expiresAt?.toISOString() ?? null,
+      submittedAt: s.submittedAt?.toISOString() ?? null,
+      createdAt: s.createdAt.toISOString(),
+    })),
+  });
+}
+
+export async function POST(req: Request) {
+  await ensureDbReady();
+  const auth = await requireStaff(["ADMIN", "INTERVIEWER"]);
+  if ("error" in auth) return auth.error;
+
+  try {
+    const data = CreateSessionSchema.parse(await req.json());
+
+    const problem = await prisma.problem.findUnique({ where: { id: data.problemId } });
+    if (!problem) {
+      return Response.json({ error: "Problem not found" }, { status: 404 });
+    }
+
+    const fallbackModel = await prisma.modelProfile.findFirst({
+      where: { enabled: true },
+      orderBy: { createdAt: "asc" },
+    });
+    if (!fallbackModel) {
+      return Response.json({ error: "No enabled model profile configured" }, { status: 400 });
+    }
+
+    const codingModelId = data.codingModelId || problem.defaultCodingModelId || fallbackModel.id;
+    const evaluatorModelId = data.evaluatorModelId || codingModelId;
+
+    const starterFiles = JSON.parse(problem.starterFilesJson) as CodeFile[];
+    const visibleTests = JSON.parse(problem.visibleTestsJson) as CodeFile[];
+    const hiddenTests = JSON.parse(problem.hiddenTestsJson) as CodeFile[];
+
+    const rawInviteToken = crypto.randomBytes(24).toString("base64url");
+    const inviteTokenHash = sha256Hex(rawInviteToken);
+    const inviteTokenEncrypted = encryptSecret(rawInviteToken);
+
+    const problemSnapshot = {
+      title: problem.title,
+      slug: problem.slug,
+      descriptionMd: problem.descriptionMd,
+      language: problem.language,
+      difficulty: problem.difficulty,
+      version: problem.version,
+      starterFiles,
+      visibleTests,
+      hiddenTests,
+    };
+
+    const aiPolicySnapshot = {
+      systemPrompt: data.systemPrompt || problem.defaultSystemPrompt,
+      maxTurns: data.maxAiTurns ?? problem.defaultMaxAiTurns,
+      maxTokens: data.maxAiTokens ?? problem.defaultMaxAiTokens,
+      allowFileContext: true,
+    };
+
+    const durationSec = (data.durationMin ?? problem.defaultDurationMin) * 60;
+
+    const created = await prisma.interviewSession.create({
+      data: {
+        inviteTokenHash,
+        inviteTokenEncrypted,
+        candidateName: data.candidateName.trim(),
+        candidateEmail: data.candidateEmail.trim().toLowerCase(),
+        status: "SCHEDULED",
+        problemId: problem.id,
+        interviewerId: auth.staff.userId,
+        codingModelId,
+        evaluatorModelId,
+        problemVersion: problem.version,
+        problemSnapshotJson: JSON.stringify(problemSnapshot),
+        rubricSnapshotJson: problem.rubricJson,
+        aiPolicySnapshotJson: JSON.stringify(aiPolicySnapshot),
+        durationSec,
+        files: {
+          create: starterFiles.map((f) => ({
+            path: f.path,
+            content: f.content,
+            readOnly: Boolean(f.readOnly),
+          })),
+        },
+      },
+      include: {
+        problem: { select: { id: true, title: true, language: true } },
+        codingModel: { select: { id: true, name: true, modelId: true } },
+      },
+    });
+
+    await appendTimelineEvent({
+      sessionId: created.id,
+      type: "STATUS_CHANGED",
+      actorRole: auth.staff.role,
+      visibility: "INTERVIEWER_ONLY",
+      payload: { to: "SCHEDULED", problemTitle: problem.title, problemVersion: problem.version },
+    });
+    await createWorkspaceSnapshot(created.id, "INIT");
+
+    return Response.json(
+      {
+        session: {
+          id: created.id,
+          candidateName: created.candidateName,
+          candidateEmail: created.candidateEmail,
+          status: created.status,
+          problem: created.problem,
+          codingModel: created.codingModel,
+          inviteToken: rawInviteToken,
+          invitePath: `/i/${rawInviteToken}`,
+        },
+      },
+      { status: 201 }
+    );
+  } catch (err) {
+    return Response.json(
+      { error: err instanceof Error ? err.message : "Failed to create session" },
+      { status: 400 }
+    );
+  }
+}

@@ -1,0 +1,133 @@
+import { describe, expect, it } from "vitest";
+import { RubricSchema } from "@ais/shared";
+import {
+  buildCodingPrompt,
+  decryptSecret,
+  encryptSecret,
+  evaluateInterviewWithRubric,
+  runCodingAssistant,
+  type RuntimeModelConfig,
+} from "../src/index.ts";
+
+const mockModel: RuntimeModelConfig = {
+  id: "mock-1",
+  name: "Mock Studio",
+  provider: "MOCK",
+  modelId: "mock-coder-v1",
+  temperature: 0.2,
+  maxOutputTokens: 2048,
+  inputCostPer1k: 0.001,
+  outputCostPer1k: 0.002,
+};
+
+describe("packages/ai — crypto, zero-leakage prompt, and grounded evaluation", () => {
+  it("encrypts and decrypts secrets using AES-256-GCM", () => {
+    const plain = "sk-live-super-secret-api-key-987654";
+    const cipher = encryptSecret(plain);
+    expect(cipher).not.toContain(plain);
+    expect(decryptSecret(cipher)).toBe(plain);
+  });
+
+  it("constructs coding prompt with active file context and zero hidden-test leakage", () => {
+    const built = buildCodingPrompt({
+      problemTitle: "Sliding Window Rate Limiter",
+      problemDescriptionMd: "Implement allow() and remaining().",
+      language: "python",
+      systemPrompt: "Be helpful.",
+      activeFile: { path: "rate_limiter.py", content: "class RateLimiter: pass" },
+      lastVisibleTestOutput: "[FAIL] test_boundary",
+      history: [],
+      userMessage: "Why does boundary fail?",
+    });
+
+    const fullText = built.system + "\n" + built.messages.map((m) => m.content).join("\n");
+    expect(fullText).toContain("rate_limiter.py");
+    expect(fullText).toContain("[FAIL] test_boundary");
+    expect(fullText).not.toContain("hiddenTests");
+  });
+
+  it("runs Mock coding assistant with realistic code block and token accounting", async () => {
+    const res = await runCodingAssistant(mockModel, {
+      problemTitle: "Sliding Window Rate Limiter",
+      problemDescriptionMd: "Implement rate limiter",
+      language: "python",
+      systemPrompt: "Be helpful.",
+      activeFile: { path: "rate_limiter.py", content: "class RateLimiter:\n    pass\n" },
+      history: [],
+      userMessage: "Help me fix the sliding window boundary bug",
+    });
+
+    expect(res.content).toContain("```python");
+    expect(res.content).toContain("class RateLimiter:");
+    expect(res.inputTokens).toBeGreaterThan(0);
+    expect(res.outputTokens).toBeGreaterThan(0);
+    expect(res.estimatedCostUsd).toBeGreaterThan(0);
+  });
+
+  it("evaluates interview artifacts against rubric with grounded evidence citations", async () => {
+    const rubric = RubricSchema.parse([
+      {
+        key: "correctness",
+        name: "Correctness",
+        description: "Passes tests",
+        weight: 50,
+        anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+      },
+      {
+        key: "ai_collaboration",
+        name: "AI Collaboration",
+        description: "Prompting & review",
+        weight: 30,
+        anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+      },
+      {
+        key: "code_quality",
+        name: "Code Quality",
+        description: "Clean code",
+        weight: 20,
+        anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+      },
+    ]);
+
+    const evalRes = await evaluateInterviewWithRubric(mockModel, {
+      problemTitle: "Sliding Window Rate Limiter",
+      problemDescriptionMd: "Implement rate limiter",
+      rubric,
+      metrics: {
+        visiblePassed: 4,
+        visibleTotal: 4,
+        visiblePassRate: 1,
+        hiddenPassed: 5,
+        hiddenTotal: 5,
+        hiddenPassRate: 1,
+        sandboxUnavailable: false,
+        totalRuns: 3,
+        timeSpentSec: 900,
+        filesModified: 1,
+        linesAdded: 35,
+        linesRemoved: 10,
+        aiTurnsUsed: 2,
+        aiTokensUsed: 1200,
+        estimatedCodingCostUsd: 0.003,
+        aiApplyCount: 1,
+        postApplyEditCount: 2,
+        largePasteCount: 0,
+        tabBlurCount: 0,
+      },
+      unifiedDiff: "--- a/rate_limiter.py\n+++ b/rate_limiter.py\n+1: fixed",
+      finalFilePaths: ["rate_limiter.py"],
+      chatTranscript: [
+        { id: "msg_1", role: "USER", content: "Check boundary bug", appliedCount: 0 },
+      ],
+      runs: [
+        { id: "run_v1", kind: "VISIBLE", status: "PASSED", passedCount: 4, totalCount: 4 },
+        { id: "run_h1", kind: "HIDDEN_EVAL", status: "PASSED", passedCount: 5, totalCount: 5 },
+      ],
+    });
+
+    expect(evalRes.aiWeightedScore).toBe(100);
+    expect(evalRes.output.dimensions).toHaveLength(3);
+    expect(evalRes.output.dimensions[0].evidenceRefs).toContain("run:run_h1");
+    expect(evalRes.output.dimensions[1].evidenceRefs).toContain("chat:msg_1");
+  });
+});

@@ -1,0 +1,326 @@
+import { generateText } from "ai";
+import {
+  AiEvaluationOutputSchema,
+  computeAiWeightedScore,
+  type AiEvaluationOutput,
+  type DeterministicMetrics,
+  type Rubric,
+} from "@ais/shared";
+import {
+  createLanguageModel,
+  estimateCostUsd,
+  estimateTokensRough,
+  type RuntimeModelConfig,
+} from "./providers.ts";
+
+export interface EvaluatorChatItem {
+  id: string;
+  role: "USER" | "ASSISTANT";
+  content: string;
+  appliedCount: number;
+}
+
+export interface EvaluatorRunItem {
+  id: string;
+  kind: "VISIBLE" | "HIDDEN_EVAL";
+  status: string;
+  passedCount: number;
+  totalCount: number;
+}
+
+export interface EvaluationPipelineInput {
+  problemTitle: string;
+  problemDescriptionMd: string;
+  rubric: Rubric;
+  metrics: DeterministicMetrics;
+  unifiedDiff: string;
+  finalFilePaths: string[];
+  chatTranscript: EvaluatorChatItem[];
+  runs: EvaluatorRunItem[];
+}
+
+export interface EvaluationPipelineResult {
+  output: AiEvaluationOutput;
+  aiWeightedScore: number;
+  inputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number;
+}
+
+function buildEvaluatorPrompt(input: EvaluationPipelineInput): {
+  system: string;
+  user: string;
+} {
+  const system = [
+    "You are a calibrated Staff Engineering Evaluator grading an AI-assisted coding interview.",
+    "You MUST grade strictly against the provided Rubric (scores 1 to 4 per dimension) and cite concrete evidence IDs.",
+    "Allowed evidence citation formats: `file:<path>:L<line>`, `run:<runId>`, `chat:<messageId>`, or `metric:<metricName>`.",
+    "Return ONLY valid JSON matching this exact schema (no markdown fences):",
+    JSON.stringify({
+      dimensions: [
+        {
+          dimensionKey: "string (exact key from rubric)",
+          score: 3,
+          rationale: "concise evidence-backed justification",
+          evidenceRefs: ["run:<id>", "chat:<id>"],
+        },
+      ],
+      summary: "2-3 sentence executive synthesis",
+      strengths: ["concrete strength"],
+      risks: ["concrete risk or gap"],
+    }),
+  ].join("\n");
+
+  const rubricText = input.rubric
+    .map(
+      (d) =>
+        `- key: "${d.key}" | name: "${d.name}" | weight: ${d.weight}%\n  description: ${d.description}\n  anchors: 1=${d.anchors["1"]} | 2=${d.anchors["2"]} | 3=${d.anchors["3"]} | 4=${d.anchors["4"]}`
+    )
+    .join("\n");
+
+  const runsText =
+    input.runs.length === 0
+      ? "No test runs recorded."
+      : input.runs
+          .map(
+            (r) =>
+              `- [run:${r.id}] kind=${r.kind} status=${r.status} passed=${r.passedCount}/${r.totalCount}`
+          )
+          .join("\n");
+
+  const chatText =
+    input.chatTranscript.length === 0
+      ? "Candidate did not use the AI assistant."
+      : input.chatTranscript
+          .slice(-20)
+          .map(
+            (m) =>
+              `- [chat:${m.id}] ${m.role} (applied=${m.appliedCount}): ${m.content.slice(0, 500)}`
+          )
+          .join("\n");
+
+  const user = [
+    `## Problem: ${input.problemTitle}`,
+    input.problemDescriptionMd.slice(0, 2000),
+    "",
+    "## Rubric",
+    rubricText,
+    "",
+    "## Deterministic Process & Outcome Metrics",
+    JSON.stringify(input.metrics, null, 2),
+    "",
+    "## Execution Runs",
+    runsText,
+    "",
+    "## AI Collaboration Transcript",
+    chatText,
+    "",
+    "## Final Code Diff (Starter -> Final)",
+    input.unifiedDiff.slice(0, 6000) || "(No code edits from starter template)",
+  ].join("\n");
+
+  return { system, user };
+}
+
+function buildMockEvaluation(input: EvaluationPipelineInput): AiEvaluationOutput {
+  const { metrics, rubric, runs, chatTranscript, finalFilePaths } = input;
+  const hiddenRun = runs.find((r) => r.kind === "HIDDEN_EVAL");
+  const visibleRun = [...runs].reverse().find((r) => r.kind === "VISIBLE");
+  const firstUserChat = chatTranscript.find((c) => c.role === "USER");
+  const primaryFile = finalFilePaths[0] ?? "solution";
+
+  const hiddenRate = metrics.hiddenTotal > 0 ? metrics.hiddenPassRate : metrics.visiblePassRate;
+  const correctnessScore =
+    hiddenRate >= 0.99 ? 4 : hiddenRate >= 0.7 ? 3 : hiddenRate >= 0.35 ? 2 : 1;
+
+  const aiCollabScore =
+    metrics.aiTurnsUsed === 0
+      ? correctnessScore >= 3
+        ? 3
+        : 2
+      : metrics.aiApplyCount > 0 && metrics.postApplyEditCount > 0 && hiddenRate >= 0.7
+        ? 4
+        : metrics.aiTurnsUsed >= 1 && hiddenRate >= 0.7
+          ? 3
+          : 2;
+
+  const codeQualityScore =
+    metrics.linesAdded > 0 && hiddenRate >= 0.99
+      ? 4
+      : metrics.linesAdded > 0 && hiddenRate >= 0.6
+        ? 3
+        : metrics.linesAdded > 0
+          ? 2
+          : 1;
+
+  const debuggingScore =
+    metrics.totalRuns >= 2 && hiddenRate >= 0.99
+      ? 4
+      : metrics.totalRuns >= 1 && hiddenRate >= 0.6
+        ? 3
+        : metrics.totalRuns >= 1
+          ? 2
+          : 1;
+
+  const dimensions = rubric.map((dim) => {
+    const keyLower = dim.key.toLowerCase();
+    let score = codeQualityScore;
+    let rationale = "";
+    const refs: string[] = [];
+
+    if (keyLower.includes("correct") || keyLower.includes("problem")) {
+      score = correctnessScore;
+      rationale = `Achieved ${metrics.visiblePassed}/${metrics.visibleTotal} visible tests and ${metrics.hiddenPassed}/${metrics.hiddenTotal} hidden evaluation tests across ${metrics.filesModified} modified file(s).`;
+      if (hiddenRun) refs.push(`run:${hiddenRun.id}`);
+      if (visibleRun) refs.push(`run:${visibleRun.id}`);
+      refs.push(`file:${primaryFile}:L1`);
+    } else if (keyLower.includes("ai") || keyLower.includes("prompt") || keyLower.includes("collab")) {
+      score = aiCollabScore;
+      rationale = `Used ${metrics.aiTurnsUsed} AI prompt(s) (${metrics.aiTokensUsed} tokens), applied ${metrics.aiApplyCount} AI suggestion(s), and performed ${metrics.postApplyEditCount} post-apply verification edit(s).`;
+      if (firstUserChat) refs.push(`chat:${firstUserChat.id}`);
+      refs.push("metric:aiTurnsUsed");
+    } else if (keyLower.includes("debug") || keyLower.includes("test") || keyLower.includes("verify")) {
+      score = debuggingScore;
+      rationale = `Executed ${metrics.totalRuns} sandbox test run(s) during the session to iteratively verify changes.`;
+      if (visibleRun) refs.push(`run:${visibleRun.id}`);
+      refs.push("metric:totalRuns");
+    } else {
+      score = codeQualityScore;
+      rationale = `Changed ${metrics.filesModified} file(s) (+${metrics.linesAdded}/-${metrics.linesRemoved} lines) with clean alignment to starter architecture.`;
+      refs.push(`file:${primaryFile}:L1`);
+      refs.push("metric:linesAdded");
+    }
+
+    return {
+      dimensionKey: dim.key,
+      score,
+      rationale,
+      evidenceRefs: refs.length > 0 ? refs : ["metric:visiblePassRate"],
+    };
+  });
+
+  const strengths: string[] = [];
+  const risks: string[] = [];
+
+  if (hiddenRate >= 0.99) {
+    strengths.push("Passed all visible and hidden test suites, including edge cases.");
+  } else if (metrics.visiblePassRate >= 0.99) {
+    strengths.push("Passed all visible tests before submission.");
+    risks.push(
+      `Missed hidden edge-case tests (${metrics.hiddenPassed}/${metrics.hiddenTotal} passed).`
+    );
+  } else {
+    risks.push(
+      `Incomplete functional correctness (${metrics.visiblePassed}/${metrics.visibleTotal} visible, ${metrics.hiddenPassed}/${metrics.hiddenTotal} hidden).`
+    );
+  }
+
+  if (metrics.aiTurnsUsed > 0) {
+    strengths.push(
+      `Leveraged AI assistant across ${metrics.aiTurnsUsed} turn(s) within token budget (${metrics.aiTokensUsed} tokens).`
+    );
+  }
+  if (metrics.aiApplyCount > 0 && metrics.postApplyEditCount === 0) {
+    risks.push("Applied AI-generated code without subsequent manual edits; verify deep comprehension in debrief.");
+  }
+  if (metrics.largePasteCount > 0) {
+    risks.push(`Observed ${metrics.largePasteCount} large external paste event(s) in session timeline.`);
+  }
+  if (strengths.length === 0) {
+    strengths.push("Engaged with workspace and completed submission lifecycle.");
+  }
+  if (risks.length === 0) {
+    risks.push("No major behavioral or functional risks flagged by automated checks.");
+  }
+
+  return {
+    dimensions,
+    summary: `Candidate completed ${input.problemTitle} in ${metrics.timeSpentSec}s with ${Math.round(metrics.visiblePassRate * 100)}% visible and ${Math.round(metrics.hiddenPassRate * 100)}% hidden test pass rates, using ${metrics.aiTurnsUsed} AI prompt(s).`,
+    strengths,
+    risks,
+  };
+}
+
+function extractJsonObject(raw: string): unknown {
+  const trimmed = raw.trim();
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  return JSON.parse(candidate);
+}
+
+function normalizeAndValidateOutput(rawOutput: AiEvaluationOutput, rubric: Rubric): AiEvaluationOutput {
+  const byKey = new Map(rawOutput.dimensions.map((d) => [d.dimensionKey, d]));
+  const missing = rubric.filter((dim) => !byKey.has(dim.key));
+  if (missing.length > 0) {
+    throw new Error(`Evaluator omitted rubric dimensions: ${missing.map((m) => m.key).join(", ")}`);
+  }
+  return {
+    ...rawOutput,
+    dimensions: rubric.map((dim) => byKey.get(dim.key)!),
+  };
+}
+
+export async function evaluateInterviewWithRubric(
+  modelConfig: RuntimeModelConfig,
+  input: EvaluationPipelineInput
+): Promise<EvaluationPipelineResult> {
+  const prompt = buildEvaluatorPrompt(input);
+
+  if (modelConfig.provider === "MOCK") {
+    const output = normalizeAndValidateOutput(buildMockEvaluation(input), input.rubric);
+    const aiWeightedScore = computeAiWeightedScore(input.rubric, output.dimensions);
+    const inputTokens = estimateTokensRough(prompt.system + prompt.user);
+    const outputTokens = estimateTokensRough(JSON.stringify(output));
+    return {
+      output,
+      aiWeightedScore,
+      inputTokens,
+      outputTokens,
+      estimatedCostUsd: estimateCostUsd(modelConfig, inputTokens, outputTokens),
+    };
+  }
+
+  const model = createLanguageModel(modelConfig);
+  let lastRaw = "";
+  let totalIn = 0;
+  let totalOut = 0;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const userPrompt =
+      attempt === 0
+        ? prompt.user
+        : `${prompt.user}\n\nPrevious response was invalid JSON or missed rubric keys. Repair and output ONLY valid JSON matching the schema. Previous output:\n${lastRaw.slice(0, 1500)}`;
+
+    const res = await generateText({
+      model,
+      system: prompt.system,
+      prompt: userPrompt,
+      temperature: 0.1,
+      maxTokens: modelConfig.maxOutputTokens,
+    });
+    lastRaw = res.text;
+    totalIn += res.usage?.promptTokens ?? estimateTokensRough(prompt.system + userPrompt);
+    totalOut += res.usage?.completionTokens ?? estimateTokensRough(res.text);
+
+    try {
+      const parsed = AiEvaluationOutputSchema.parse(extractJsonObject(res.text));
+      const output = normalizeAndValidateOutput(parsed, input.rubric);
+      const aiWeightedScore = computeAiWeightedScore(input.rubric, output.dimensions);
+      return {
+        output,
+        aiWeightedScore,
+        inputTokens: totalIn,
+        outputTokens: totalOut,
+        estimatedCostUsd: estimateCostUsd(modelConfig, totalIn, totalOut),
+      };
+    } catch (err) {
+      if (attempt === 1) {
+        throw new Error(
+          `Evaluator model failed schema validation after repair attempt: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+  }
+
+  throw new Error("Unexpected evaluator termination");
+}

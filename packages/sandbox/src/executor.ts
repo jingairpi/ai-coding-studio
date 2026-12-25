@@ -1,0 +1,375 @@
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { sanitizeWorkspacePath, type Language } from "@ais/shared";
+import {
+  NODE_RUNNER_SCRIPT,
+  parseGoTestJsonOutput,
+  parseMarkerOutput,
+  PYTHON_RUNNER_SCRIPT,
+} from "./runners.ts";
+import type {
+  ResolvedSandboxMode,
+  SandboxExecutionRequest,
+  SandboxExecutionResult,
+  SandboxModeOption,
+} from "./types.ts";
+
+const MAX_OUTPUT_BYTES = 65_536;
+const DEFAULT_TIMEOUT_MS = 12_000;
+
+const DOCKER_IMAGES: Record<Language, string> = {
+  python: "python:3.12-alpine",
+  typescript: "node:22-alpine",
+  go: "golang:1.23-alpine",
+};
+
+function commandExists(cmd: string): boolean {
+  const res = spawnSync("which", [cmd], { stdio: "ignore" });
+  return res.status === 0;
+}
+
+function isDockerAvailableForImage(image: string): boolean {
+  const info = spawnSync("docker", ["info"], { stdio: "ignore", timeout: 2500 });
+  if (info.status !== 0) return false;
+  const img = spawnSync("docker", ["image", "inspect", image], {
+    stdio: "ignore",
+    timeout: 2500,
+  });
+  return img.status === 0;
+}
+
+function getNodeMajorVersion(): number {
+  const match = /^v?(\d+)/.exec(process.version);
+  return match ? Number(match[1]) : 22;
+}
+
+function buildSanitizedEnv(workDir: string): Record<string, string> {
+  return {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin",
+    HOME: workDir,
+    TMPDIR: workDir,
+    GOCACHE: path.join(workDir, ".gocache"),
+    GOPATH: path.join(workDir, ".gopath"),
+    PYTHONDONTWRITEBYTECODE: "1",
+    NODE_NO_WARNINGS: "1",
+  };
+}
+
+function runSubprocess(
+  command: string,
+  args: string[],
+  options: { cwd: string; env: Record<string, string | undefined>; timeoutMs: number }
+): Promise<{ exitCode: number; stdout: string; stderr: string; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
+    let timedOut = false;
+
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      env: options.env as NodeJS.ProcessEnv,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const killTree = () => {
+      if (child.pid) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Already exited
+          }
+        }
+      }
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree();
+    }, options.timeoutMs);
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (stdout.length < MAX_OUTPUT_BYTES) {
+        stdout += chunk.toString("utf8");
+        if (stdout.length >= MAX_OUTPUT_BYTES) {
+          stdout = stdout.slice(0, MAX_OUTPUT_BYTES) + "\n...[stdout truncated]";
+          stdoutTruncated = true;
+        }
+      } else if (!stdoutTruncated) {
+        stdoutTruncated = true;
+      }
+    });
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderr.length < MAX_OUTPUT_BYTES) {
+        stderr += chunk.toString("utf8");
+        if (stderr.length >= MAX_OUTPUT_BYTES) {
+          stderr = stderr.slice(0, MAX_OUTPUT_BYTES) + "\n...[stderr truncated]";
+          stderrTruncated = true;
+        }
+      } else if (!stderrTruncated) {
+        stderrTruncated = true;
+      }
+    });
+
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({
+        exitCode: 127,
+        stdout,
+        stderr: stderr ? `${stderr}\n${err.message}` : err.message,
+        timedOut: false,
+      });
+    });
+
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({
+        exitCode: code ?? (timedOut ? 124 : 1),
+        stdout,
+        stderr,
+        timedOut,
+      });
+    });
+  });
+}
+
+async function writeSafeFile(rootDir: string, relativePath: string, content: string): Promise<void> {
+  const fullPath = path.resolve(rootDir, relativePath);
+  const resolvedRoot = path.resolve(rootDir);
+  if (!fullPath.startsWith(resolvedRoot + path.sep)) {
+    throw new Error(`Resolved path escapes sandbox directory: ${relativePath}`);
+  }
+  await fs.mkdir(path.dirname(fullPath), { recursive: true });
+  await fs.writeFile(fullPath, content, "utf8");
+}
+
+function resolveMode(language: Language, requested?: SandboxModeOption): ResolvedSandboxMode {
+  const option: SandboxModeOption =
+    requested ?? ((process.env.SANDBOX_MODE as SandboxModeOption | undefined) || "auto");
+  if (option === "local-fallback") return "LOCAL_FALLBACK";
+  if (option === "docker") return "DOCKER";
+  return isDockerAvailableForImage(DOCKER_IMAGES[language]) ? "DOCKER" : "LOCAL_FALLBACK";
+}
+
+export function detectLocalRuntimeCapabilities(): Record<Language, { available: boolean; detail: string }> {
+  return {
+    python: {
+      available: commandExists("python3"),
+      detail: commandExists("python3") ? "python3 available" : "python3 not found",
+    },
+    typescript: {
+      available: commandExists("node"),
+      detail: commandExists("node") ? `node ${process.version} available` : "node not found",
+    },
+    go: {
+      available: commandExists("go"),
+      detail: commandExists("go")
+        ? "go available"
+        : "go binary not installed locally (enable Docker with golang:1.23-alpine or install Go)",
+    },
+  };
+}
+
+export async function executeInSandbox(
+  request: SandboxExecutionRequest
+): Promise<SandboxExecutionResult> {
+  const startedAt = Date.now();
+  const timeoutMs = request.timeoutMs ?? (Number(process.env.SANDBOX_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS);
+  const sandboxMode = resolveMode(request.language, request.mode);
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "ais-sandbox-"));
+
+  try {
+    // Stage 3 DV-01: Write candidate workspace files FIRST, validating every path.
+    for (const file of request.workspaceFiles) {
+      const safePath = sanitizeWorkspacePath(file.path);
+      await writeSafeFile(workDir, safePath, file.content);
+    }
+
+    // Overwrite with immutable test files AFTER candidate files so candidate cannot clobber tests.
+    for (const testFile of request.testFiles) {
+      const safePath = sanitizeWorkspacePath(testFile.path);
+      await writeSafeFile(workDir, safePath, testFile.content);
+    }
+
+    // Write immutable runner script last (reserved filename blocked from candidate writes).
+    if (request.language === "python") {
+      await writeSafeFile(workDir, "_ais_runner.py", PYTHON_RUNNER_SCRIPT);
+    } else if (request.language === "typescript") {
+      await writeSafeFile(workDir, "_ais_runner.mjs", NODE_RUNNER_SCRIPT);
+    }
+
+    let command: string;
+    let args: string[];
+
+    if (sandboxMode === "DOCKER") {
+      const image = DOCKER_IMAGES[request.language];
+      const innerCmd =
+        request.language === "python"
+          ? ["python3", "_ais_runner.py"]
+          : request.language === "typescript"
+            ? ["node", "--experimental-strip-types", "_ais_runner.mjs"]
+            : ["go", "test", "-json", "./..."];
+
+      command = "docker";
+      args = [
+        "run",
+        "--rm",
+        "--network=none",
+        "--memory=256m",
+        "--memory-swap=256m",
+        "--cpus=0.5",
+        "--pids-limit=64",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "-v",
+        `${workDir}:/work:rw`,
+        "-w",
+        "/work",
+        image,
+        ...innerCmd,
+      ];
+    } else {
+      // LOCAL_FALLBACK mode
+      if (request.language === "python") {
+        if (!commandExists("python3")) {
+          return {
+            status: "UNAVAILABLE",
+            sandboxMode,
+            passedCount: 0,
+            totalCount: 0,
+            exitCode: 127,
+            durationMs: Date.now() - startedAt,
+            stdout: "",
+            stderr: "Python runtime (python3) is not installed on this host and Docker sandbox is unavailable.",
+            testCases: [],
+          };
+        }
+        command = "python3";
+        args = ["_ais_runner.py"];
+      } else if (request.language === "typescript") {
+        if (!commandExists("node")) {
+          return {
+            status: "UNAVAILABLE",
+            sandboxMode,
+            passedCount: 0,
+            totalCount: 0,
+            exitCode: 127,
+            durationMs: Date.now() - startedAt,
+            stdout: "",
+            stderr: "Node.js runtime is not installed on this host and Docker sandbox is unavailable.",
+            testCases: [],
+          };
+        }
+        command = "node";
+        // Stage 3 DV-06: Node 22 needs --experimental-strip-types; Node 24+/26 strips types natively.
+        const major = getNodeMajorVersion();
+        args = major === 22 ? ["--experimental-strip-types", "_ais_runner.mjs"] : ["_ais_runner.mjs"];
+      } else {
+        if (!commandExists("go")) {
+          return {
+            status: "UNAVAILABLE",
+            sandboxMode,
+            passedCount: 0,
+            totalCount: 0,
+            exitCode: 127,
+            durationMs: Date.now() - startedAt,
+            stdout: "",
+            stderr:
+              "Go runtime is not installed locally and Docker sandbox (golang:1.23-alpine) is unavailable. Install Go (`brew install go`) or start Docker to run Go tests.",
+            testCases: [],
+          };
+        }
+        command = "go";
+        args = ["test", "-json", "./..."];
+      }
+    }
+
+    const env = sandboxMode === "DOCKER" ? process.env : buildSanitizedEnv(workDir);
+    const runResult = await runSubprocess(command, args, {
+      cwd: workDir,
+      env,
+      timeoutMs,
+    });
+
+    const durationMs = Date.now() - startedAt;
+
+    if (runResult.timedOut) {
+      return {
+        status: "TIMEOUT",
+        sandboxMode,
+        passedCount: 0,
+        totalCount: 0,
+        exitCode: 124,
+        durationMs,
+        stdout: runResult.stdout.trim(),
+        stderr: `Execution timed out after ${timeoutMs}ms.\n${runResult.stderr}`.trim(),
+        testCases: [],
+      };
+    }
+
+    if (request.language === "go") {
+      const parsed = parseGoTestJsonOutput(runResult.stdout);
+      const status =
+        parsed.total === 0
+          ? "ERROR"
+          : parsed.passed === parsed.total && runResult.exitCode === 0
+            ? "PASSED"
+            : "FAILED";
+      return {
+        status,
+        sandboxMode,
+        passedCount: parsed.passed,
+        totalCount: parsed.total,
+        exitCode: runResult.exitCode,
+        durationMs,
+        stdout: parsed.cleanedStdout,
+        stderr: runResult.stderr.trim(),
+        testCases: parsed.cases,
+      };
+    }
+
+    const parsed = parseMarkerOutput(runResult.stdout);
+    if (!parsed) {
+      return {
+        status: "ERROR",
+        sandboxMode,
+        passedCount: 0,
+        totalCount: 0,
+        exitCode: runResult.exitCode,
+        durationMs,
+        stdout: runResult.stdout.trim(),
+        stderr: runResult.stderr.trim() || "Runner did not produce structured test output.",
+        testCases: [],
+      };
+    }
+
+    const status =
+      parsed.total === 0
+        ? "ERROR"
+        : parsed.passed === parsed.total && runResult.exitCode === 0
+          ? "PASSED"
+          : "FAILED";
+
+    return {
+      status,
+      sandboxMode,
+      passedCount: parsed.passed,
+      totalCount: parsed.total,
+      exitCode: runResult.exitCode,
+      durationMs,
+      stdout: parsed.cleanedStdout,
+      stderr: runResult.stderr.trim(),
+      testCases: parsed.cases,
+    };
+  } finally {
+    await fs.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}

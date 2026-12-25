@@ -1,0 +1,253 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+// Switch provider to "postgresql" and update DATABASE_URL for PostgreSQL deployment.
+// All fields are designed for 100% SQLite <-> PostgreSQL portability.
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  role         String   // ADMIN | INTERVIEWER
+  passwordHash String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  problems          Problem[]          @relation("ProblemAuthor")
+  conductedSessions InterviewSession[] @relation("SessionInterviewer")
+  notes             InterviewerNote[]
+  decisions         EvaluationReport[] @relation("DecisionAuthor")
+}
+
+model ModelProfile {
+  id              String   @id @default(cuid())
+  name            String   @unique
+  provider        String   // OPENAI | ANTHROPIC | GOOGLE | OPENAI_COMPATIBLE | MOCK
+  modelId         String
+  roleScope       String   @default("BOTH") // CODING | EVALUATOR | BOTH
+  baseUrl         String?
+  apiKeyEnvVar    String?
+  encryptedApiKey String?
+  maskedKeyHint   String?
+  temperature     Float    @default(0.2)
+  maxOutputTokens Int      @default(2048)
+  inputCostPer1k  Float    @default(0)
+  outputCostPer1k Float    @default(0)
+  enabled         Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  defaultForProblems Problem[]          @relation("ProblemDefaultCodingModel")
+  codingSessions     InterviewSession[] @relation("SessionCodingModel")
+  evaluatorSessions  InterviewSession[] @relation("SessionEvaluatorModel")
+  evaluations        EvaluationReport[]
+}
+
+model Problem {
+  id                   String   @id @default(cuid())
+  slug                 String   @unique
+  title                String
+  descriptionMd        String
+  language             String   // python | typescript | go
+  difficulty           String   @default("MEDIUM") // EASY | MEDIUM | HARD
+  defaultDurationMin   Int      @default(45)
+  version              Int      @default(1)
+  starterFilesJson     String
+  visibleTestsJson     String
+  hiddenTestsJson      String
+  rubricJson           String
+  defaultCodingModelId String?
+  defaultSystemPrompt  String
+  defaultMaxAiTurns    Int      @default(20)
+  defaultMaxAiTokens   Int      @default(40000)
+  createdById          String?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  defaultCodingModel ModelProfile?      @relation("ProblemDefaultCodingModel", fields: [defaultCodingModelId], references: [id])
+  createdBy          User?              @relation("ProblemAuthor", fields: [createdById], references: [id])
+  sessions           InterviewSession[]
+}
+
+model InterviewSession {
+  id                     String    @id @default(cuid())
+  inviteTokenHash        String    @unique
+  inviteTokenEncrypted   String
+  candidateName          String
+  candidateEmail         String
+  candidateBindingHash   String?
+  status                 String    @default("SCHEDULED")
+  problemId              String
+  interviewerId          String
+  codingModelId          String
+  evaluatorModelId       String
+  problemVersion         Int
+  problemSnapshotJson    String
+  rubricSnapshotJson     String
+  aiPolicySnapshotJson   String
+  followUpPromptsJson    String    @default("[]")
+  durationSec            Int
+  extraTimeSec           Int       @default(0)
+  startedAt              DateTime?
+  expiresAt              DateTime?
+  submittedAt            DateTime?
+  completedAt            DateTime?
+  aiTurnsUsed            Int       @default(0)
+  aiTokensUsed           Int       @default(0)
+  estimatedCodingCostUsd Float     @default(0)
+  lastSeq                Int       @default(0)
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  problem        Problem             @relation(fields: [problemId], references: [id])
+  interviewer    User                @relation("SessionInterviewer", fields: [interviewerId], references: [id])
+  codingModel    ModelProfile        @relation("SessionCodingModel", fields: [codingModelId], references: [id])
+  evaluatorModel ModelProfile        @relation("SessionEvaluatorModel", fields: [evaluatorModelId], references: [id])
+  files          WorkspaceFile[]
+  snapshots      WorkspaceSnapshot[]
+  aiMessages     AiMessage[]
+  runs           ExecutionRun[]
+  timeline       TimelineEvent[]
+  notes          InterviewerNote[]
+  evaluation     EvaluationReport?
+
+  @@index([status])
+  @@index([interviewerId])
+  @@index([problemId])
+}
+
+model WorkspaceFile {
+  id        String   @id @default(cuid())
+  sessionId String
+  path      String
+  content   String
+  readOnly  Boolean  @default(false)
+  updatedAt DateTime @updatedAt
+
+  session InterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, path])
+}
+
+model WorkspaceSnapshot {
+  id              String   @id @default(cuid())
+  sessionId       String
+  seq             Int
+  trigger         String   // INIT | PERIODIC | RUN | AI_APPLY | SUBMIT
+  filesJson       String
+  diffSummaryJson String
+  createdAt       DateTime @default(now())
+
+  session InterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, seq])
+}
+
+model AiMessage {
+  id               String   @id @default(cuid())
+  sessionId        String
+  seq              Int
+  role             String   // USER | ASSISTANT
+  content          String
+  contextMetaJson  String   @default("{}")
+  modelId          String
+  inputTokens      Int      @default(0)
+  outputTokens     Int      @default(0)
+  latencyMs        Int      @default(0)
+  estimatedCostUsd Float    @default(0)
+  appliedCount     Int      @default(0)
+  createdAt        DateTime @default(now())
+
+  session InterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, seq])
+}
+
+model ExecutionRun {
+  id            String   @id @default(cuid())
+  sessionId     String
+  seq           Int
+  kind          String   // VISIBLE | HIDDEN_EVAL
+  language      String
+  sandboxMode   String   // DOCKER | LOCAL_FALLBACK
+  status        String   // PASSED | FAILED | ERROR | TIMEOUT | UNAVAILABLE
+  passedCount   Int      @default(0)
+  totalCount    Int      @default(0)
+  exitCode      Int      @default(0)
+  durationMs    Int      @default(0)
+  stdout        String   @default("")
+  stderr        String   @default("")
+  testCasesJson String   @default("[]")
+  createdAt     DateTime @default(now())
+
+  session InterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, seq])
+}
+
+model TimelineEvent {
+  id          String   @id @default(cuid())
+  sessionId   String
+  seq         Int
+  type        String
+  actorRole   String
+  visibility  String   @default("INTERVIEWER_ONLY") // ALL | INTERVIEWER_ONLY
+  payloadJson String   @default("{}")
+  createdAt   DateTime @default(now())
+
+  session InterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, seq])
+  @@index([sessionId, seq])
+}
+
+model InterviewerNote {
+  id                 String   @id @default(cuid())
+  sessionId          String
+  authorId           String
+  elapsedSec         Int      @default(0)
+  rubricDimensionKey String?
+  content            String
+  createdAt          DateTime @default(now())
+
+  session InterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  author  User             @relation(fields: [authorId], references: [id])
+
+  @@index([sessionId, createdAt])
+}
+
+model EvaluationReport {
+  id                       String    @id @default(cuid())
+  sessionId                String    @unique
+  evaluatorModelId         String
+  status                   String    // COMPLETED | FAILED
+  errorMessage             String?
+  deterministicMetricsJson String
+  aiDimensionScoresJson    String
+  aiWeightedScore          Float     @default(0)
+  aiSummary                String    @default("")
+  aiStrengthsJson          String    @default("[]")
+  aiRisksJson              String    @default("[]")
+  evaluatorInputTokens     Int       @default(0)
+  evaluatorOutputTokens    Int       @default(0)
+  evaluatorCostUsd         Float     @default(0)
+  interviewerOverridesJson String?
+  finalWeightedScore       Float?
+  humanAiDelta             Float?
+  interviewerSummary       String?
+  decision                 String?   // STRONG_HIRE | HIRE | LEAN_HIRE | LEAN_NO_HIRE | NO_HIRE
+  decisionRationale        String?
+  decidedById              String?
+  decidedAt                DateTime?
+  createdAt                DateTime  @default(now())
+  updatedAt                DateTime  @updatedAt
+
+  session        InterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  evaluatorModel ModelProfile     @relation(fields: [evaluatorModelId], references: [id])
+  decidedBy      User?            @relation("DecisionAuthor", fields: [decidedById], references: [id])
+}

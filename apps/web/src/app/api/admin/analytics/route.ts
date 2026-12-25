@@ -1,0 +1,239 @@
+import { DeterministicMetricsSchema, parseJsonWithSchema, roundToOneDecimal } from "@ais/shared";
+import { detectLocalRuntimeCapabilities } from "@ais/sandbox";
+import { requireStaff } from "@/lib/auth";
+import { ensureDbReady, prisma } from "@/lib/prisma";
+
+const HIRE_DECISIONS = new Set(["STRONG_HIRE", "HIRE", "LEAN_HIRE"]);
+
+export async function GET(req: Request) {
+  await ensureDbReady();
+  const auth = await requireStaff(["ADMIN"]);
+  if ("error" in auth) return auth.error;
+
+  const url = new URL(req.url);
+  const problemId = url.searchParams.get("problemId") || undefined;
+  const language = url.searchParams.get("language") || undefined;
+  const modelId = url.searchParams.get("modelId") || undefined;
+
+  const sessions = await prisma.interviewSession.findMany({
+    where: {
+      ...(problemId ? { problemId } : {}),
+      ...(modelId ? { codingModelId: modelId } : {}),
+      ...(language ? { problem: { language } } : {}),
+    },
+    include: {
+      problem: { select: { id: true, title: true, language: true, difficulty: true } },
+      interviewer: { select: { id: true, name: true } },
+      codingModel: { select: { id: true, name: true, provider: true, modelId: true } },
+      evaluation: true,
+    },
+    orderBy: { createdAt: "desc" },
+  });
+
+  const totalSessions = sessions.length;
+  const completedSessions = sessions.filter((s) =>
+    ["SUBMITTED", "TIMED_OUT", "EVALUATING", "REVIEWED", "DECIDED"].includes(s.status)
+  );
+  const decidedSessions = sessions.filter((s) => s.evaluation?.decision);
+  const hiredSessions = decidedSessions.filter(
+    (s) => s.evaluation?.decision && HIRE_DECISIONS.has(s.evaluation.decision)
+  );
+
+  const decisionCounts: Record<string, number> = {
+    STRONG_HIRE: 0,
+    HIRE: 0,
+    LEAN_HIRE: 0,
+    LEAN_NO_HIRE: 0,
+    NO_HIRE: 0,
+  };
+  for (const s of decidedSessions) {
+    const d = s.evaluation?.decision;
+    if (d && d in decisionCounts) decisionCounts[d] += 1;
+  }
+
+  let totalAiTokens = 0;
+  let totalAiTurns = 0;
+  let totalCodingCostUsd = 0;
+  let totalEvalCostUsd = 0;
+  const aiScores: number[] = [];
+  const finalScores: number[] = [];
+  const absDeltas: number[] = [];
+
+  const problemMap = new Map<
+    string,
+    {
+      problemId: string;
+      title: string;
+      language: string;
+      difficulty: string;
+      sessionCount: number;
+      scores: number[];
+      hiddenPassRates: number[];
+      durations: number[];
+    }
+  >();
+
+  const modelMap = new Map<
+    string,
+    {
+      modelProfileId: string;
+      name: string;
+      provider: string;
+      sessionCount: number;
+      totalTurns: number;
+      totalTokens: number;
+      totalCostUsd: number;
+    }
+  >();
+
+  const interviewerMap = new Map<
+    string,
+    {
+      interviewerId: string;
+      name: string;
+      sessionCount: number;
+      decidedCount: number;
+      hireCount: number;
+      avgFinalScoreSum: number;
+      avgFinalScoreCount: number;
+    }
+  >();
+
+  for (const s of sessions) {
+    totalAiTokens += s.aiTokensUsed;
+    totalAiTurns += s.aiTurnsUsed;
+    totalCodingCostUsd += s.estimatedCodingCostUsd;
+    if (s.evaluation?.evaluatorCostUsd) {
+      totalEvalCostUsd += s.evaluation.evaluatorCostUsd;
+    }
+
+    const pEntry = problemMap.get(s.problem.id) ?? {
+      problemId: s.problem.id,
+      title: s.problem.title,
+      language: s.problem.language,
+      difficulty: s.problem.difficulty,
+      sessionCount: 0,
+      scores: [],
+      hiddenPassRates: [],
+      durations: [],
+    };
+    pEntry.sessionCount += 1;
+
+    const mEntry = modelMap.get(s.codingModel.id) ?? {
+      modelProfileId: s.codingModel.id,
+      name: s.codingModel.name,
+      provider: s.codingModel.provider,
+      sessionCount: 0,
+      totalTurns: 0,
+      totalTokens: 0,
+      totalCostUsd: 0,
+    };
+    mEntry.sessionCount += 1;
+    mEntry.totalTurns += s.aiTurnsUsed;
+    mEntry.totalTokens += s.aiTokensUsed;
+    mEntry.totalCostUsd += s.estimatedCodingCostUsd;
+    modelMap.set(s.codingModel.id, mEntry);
+
+    const iEntry = interviewerMap.get(s.interviewer.id) ?? {
+      interviewerId: s.interviewer.id,
+      name: s.interviewer.name,
+      sessionCount: 0,
+      decidedCount: 0,
+      hireCount: 0,
+      avgFinalScoreSum: 0,
+      avgFinalScoreCount: 0,
+    };
+    iEntry.sessionCount += 1;
+
+    if (s.evaluation && s.evaluation.status === "COMPLETED") {
+      aiScores.push(s.evaluation.aiWeightedScore);
+      const effectiveScore = s.evaluation.finalWeightedScore ?? s.evaluation.aiWeightedScore;
+      pEntry.scores.push(effectiveScore);
+
+      if (s.evaluation.finalWeightedScore !== null) {
+        finalScores.push(s.evaluation.finalWeightedScore);
+        iEntry.avgFinalScoreSum += s.evaluation.finalWeightedScore;
+        iEntry.avgFinalScoreCount += 1;
+      }
+      if (s.evaluation.humanAiDelta !== null) {
+        absDeltas.push(Math.abs(s.evaluation.humanAiDelta));
+      }
+      if (s.evaluation.decision) {
+        iEntry.decidedCount += 1;
+        if (HIRE_DECISIONS.has(s.evaluation.decision)) iEntry.hireCount += 1;
+      }
+      try {
+        const metrics = parseJsonWithSchema(
+          s.evaluation.deterministicMetricsJson,
+          DeterministicMetricsSchema
+        );
+        pEntry.hiddenPassRates.push(metrics.hiddenPassRate);
+        if (metrics.timeSpentSec > 0) pEntry.durations.push(metrics.timeSpentSec);
+      } catch {
+        // ignore
+      }
+    }
+
+    problemMap.set(s.problem.id, pEntry);
+    interviewerMap.set(s.interviewer.id, iEntry);
+  }
+
+  const avg = (arr: number[]) =>
+    arr.length === 0 ? 0 : roundToOneDecimal(arr.reduce((a, b) => a + b, 0) / arr.length);
+
+  return Response.json({
+    overview: {
+      totalSessions,
+      completedCount: completedSessions.length,
+      completionRatePct:
+        totalSessions > 0 ? roundToOneDecimal((completedSessions.length / totalSessions) * 100) : 0,
+      decidedCount: decidedSessions.length,
+      hireRatePct:
+        decidedSessions.length > 0
+          ? roundToOneDecimal((hiredSessions.length / decidedSessions.length) * 100)
+          : 0,
+      avgAiScore: avg(aiScores),
+      avgFinalScore: avg(finalScores),
+      meanAbsHumanAiDelta: avg(absDeltas),
+      totalAiTurns,
+      avgAiTurnsPerSession:
+        totalSessions > 0 ? roundToOneDecimal(totalAiTurns / totalSessions) : 0,
+      totalAiTokens,
+      totalCodingCostUsd: Math.round(totalCodingCostUsd * 10000) / 10000,
+      totalEvaluatorCostUsd: Math.round(totalEvalCostUsd * 10000) / 10000,
+    },
+    decisionCounts,
+    byProblem: Array.from(problemMap.values()).map((p) => ({
+      problemId: p.problemId,
+      title: p.title,
+      language: p.language,
+      difficulty: p.difficulty,
+      sessionCount: p.sessionCount,
+      avgScore: avg(p.scores),
+      avgHiddenPassRatePct:
+        p.hiddenPassRates.length > 0
+          ? roundToOneDecimal(
+              (p.hiddenPassRates.reduce((a, b) => a + b, 0) / p.hiddenPassRates.length) * 100
+            )
+          : 0,
+      avgDurationSec: Math.round(avg(p.durations)),
+    })),
+    byModel: Array.from(modelMap.values()).map((m) => ({
+      ...m,
+      totalCostUsd: Math.round(m.totalCostUsd * 10000) / 10000,
+    })),
+    byInterviewer: Array.from(interviewerMap.values()).map((i) => ({
+      interviewerId: i.interviewerId,
+      name: i.name,
+      sessionCount: i.sessionCount,
+      decidedCount: i.decidedCount,
+      hireRatePct:
+        i.decidedCount > 0 ? roundToOneDecimal((i.hireCount / i.decidedCount) * 100) : 0,
+      avgFinalScore:
+        i.avgFinalScoreCount > 0
+          ? roundToOneDecimal(i.avgFinalScoreSum / i.avgFinalScoreCount)
+          : null,
+    })),
+    runtimeCapabilities: detectLocalRuntimeCapabilities(),
+  });
+}

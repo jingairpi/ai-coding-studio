@@ -1,0 +1,15 @@
+node_modules/
+.next/
+dist/
+coverage/
+playwright-report/
+test-results/
+apps/web/prisma/*.db
+apps/web/prisma/*.db-journal
+apps/web/prisma/*.db-shm
+apps/web/prisma/*.db-wal
+.env
+.env.local
+.DS_Store
+*.log
+*.tsbuildinfo

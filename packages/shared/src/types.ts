@@ -1,0 +1,244 @@
+import { z } from "zod";
+
+export const UserRoleSchema = z.enum(["ADMIN", "INTERVIEWER"]);
+export type UserRole = z.infer<typeof UserRoleSchema>;
+
+export const ActorRoleSchema = z.enum(["ADMIN", "INTERVIEWER", "CANDIDATE", "SYSTEM"]);
+export type ActorRole = z.infer<typeof ActorRoleSchema>;
+
+export const LanguageSchema = z.enum(["python", "typescript", "go"]);
+export type Language = z.infer<typeof LanguageSchema>;
+
+export const DifficultySchema = z.enum(["EASY", "MEDIUM", "HARD"]);
+export type Difficulty = z.infer<typeof DifficultySchema>;
+
+export const ModelProviderSchema = z.enum([
+  "OPENAI",
+  "ANTHROPIC",
+  "GOOGLE",
+  "OPENAI_COMPATIBLE",
+  "MOCK",
+]);
+export type ModelProvider = z.infer<typeof ModelProviderSchema>;
+
+export const ModelRoleScopeSchema = z.enum(["CODING", "EVALUATOR", "BOTH"]);
+export type ModelRoleScope = z.infer<typeof ModelRoleScopeSchema>;
+
+export const SessionStatusSchema = z.enum([
+  "SCHEDULED",
+  "LOBBY",
+  "ACTIVE",
+  "SUBMITTED",
+  "TIMED_OUT",
+  "EVALUATING",
+  "EVALUATION_FAILED",
+  "REVIEWED",
+  "DECIDED",
+]);
+export type SessionStatus = z.infer<typeof SessionStatusSchema>;
+
+export const HiringDecisionSchema = z.enum([
+  "STRONG_HIRE",
+  "HIRE",
+  "LEAN_HIRE",
+  "LEAN_NO_HIRE",
+  "NO_HIRE",
+]);
+export type HiringDecision = z.infer<typeof HiringDecisionSchema>;
+
+export const TimelineEventTypeSchema = z.enum([
+  "STATUS_CHANGED",
+  "FILE_SAVED",
+  "SNAPSHOT_CREATED",
+  "AI_PROMPT",
+  "AI_RESPONSE",
+  "AI_CODE_APPLIED",
+  "RUN_STARTED",
+  "RUN_COMPLETED",
+  "INTEGRITY_SIGNAL",
+  "NOTE_ADDED",
+  "TIME_EXTENDED",
+  "FOLLOWUP_SENT",
+  "EVALUATION_COMPLETED",
+  "EVALUATION_FAILED",
+  "DECISION_SUBMITTED",
+]);
+export type TimelineEventType = z.infer<typeof TimelineEventTypeSchema>;
+
+export const CodeFileSchema = z.object({
+  path: z.string().min(1).max(200),
+  content: z.string(),
+  readOnly: z.boolean().default(false),
+});
+export type CodeFile = z.infer<typeof CodeFileSchema>;
+
+export const RubricDimensionSchema = z.object({
+  key: z.string().min(1).max(64).regex(/^[a-z0-9_]+$/),
+  name: z.string().min(1).max(120),
+  description: z.string().min(1).max(500),
+  weight: z.number().positive().max(100),
+  anchors: z.object({
+    "1": z.string().min(1),
+    "2": z.string().min(1),
+    "3": z.string().min(1),
+    "4": z.string().min(1),
+  }),
+});
+export type RubricDimension = z.infer<typeof RubricDimensionSchema>;
+
+export const RubricSchema = z
+  .array(RubricDimensionSchema)
+  .min(1)
+  .refine(
+    (dims) => {
+      const sum = dims.reduce((acc, d) => acc + d.weight, 0);
+      return Math.abs(sum - 100) < 0.01;
+    },
+    { message: "Rubric dimension weights must sum to 100" }
+  )
+  .refine(
+    (dims) => new Set(dims.map((d) => d.key)).size === dims.length,
+    { message: "Rubric dimension keys must be unique" }
+  );
+export type Rubric = z.infer<typeof RubricSchema>;
+
+export const AiPolicySnapshotSchema = z.object({
+  systemPrompt: z.string().min(1),
+  maxTurns: z.number().int().min(1).max(200),
+  maxTokens: z.number().int().min(500).max(500000),
+  allowFileContext: z.boolean().default(true),
+});
+export type AiPolicySnapshot = z.infer<typeof AiPolicySnapshotSchema>;
+
+export const ProblemSnapshotSchema = z.object({
+  title: z.string(),
+  slug: z.string(),
+  descriptionMd: z.string(),
+  language: LanguageSchema,
+  difficulty: DifficultySchema,
+  version: z.number().int().min(1),
+  starterFiles: z.array(CodeFileSchema),
+  visibleTests: z.array(CodeFileSchema),
+  hiddenTests: z.array(CodeFileSchema),
+});
+export type ProblemSnapshot = z.infer<typeof ProblemSnapshotSchema>;
+
+export const TestCaseResultSchema = z.object({
+  name: z.string(),
+  passed: z.boolean(),
+  durationMs: z.number().optional(),
+  error: z.string().optional(),
+});
+export type TestCaseResult = z.infer<typeof TestCaseResultSchema>;
+
+export const DeterministicMetricsSchema = z.object({
+  visiblePassed: z.number().int().min(0),
+  visibleTotal: z.number().int().min(0),
+  visiblePassRate: z.number().min(0).max(1),
+  hiddenPassed: z.number().int().min(0),
+  hiddenTotal: z.number().int().min(0),
+  hiddenPassRate: z.number().min(0).max(1),
+  sandboxUnavailable: z.boolean().default(false),
+  totalRuns: z.number().int().min(0),
+  timeSpentSec: z.number().int().min(0),
+  filesModified: z.number().int().min(0),
+  linesAdded: z.number().int().min(0),
+  linesRemoved: z.number().int().min(0),
+  aiTurnsUsed: z.number().int().min(0),
+  aiTokensUsed: z.number().int().min(0),
+  estimatedCodingCostUsd: z.number().min(0),
+  aiApplyCount: z.number().int().min(0),
+  postApplyEditCount: z.number().int().min(0),
+  largePasteCount: z.number().int().min(0),
+  tabBlurCount: z.number().int().min(0),
+});
+export type DeterministicMetrics = z.infer<typeof DeterministicMetricsSchema>;
+
+export const AiDimensionScoreSchema = z.object({
+  dimensionKey: z.string().min(1),
+  score: z.number().min(1).max(4),
+  rationale: z.string().min(1),
+  evidenceRefs: z.array(z.string().min(1)).min(1),
+});
+export type AiDimensionScore = z.infer<typeof AiDimensionScoreSchema>;
+
+export const AiEvaluationOutputSchema = z.object({
+  dimensions: z.array(AiDimensionScoreSchema).min(1),
+  summary: z.string().min(1),
+  strengths: z.array(z.string().min(1)),
+  risks: z.array(z.string().min(1)),
+});
+export type AiEvaluationOutput = z.infer<typeof AiEvaluationOutputSchema>;
+
+export const InterviewerOverrideSchema = z.object({
+  dimensionKey: z.string().min(1),
+  score: z.number().min(1).max(4),
+  note: z.string().optional(),
+});
+export type InterviewerOverride = z.infer<typeof InterviewerOverrideSchema>;
+
+export const FollowUpPromptSchema = z.object({
+  id: z.string(),
+  text: z.string().min(1),
+  sentAt: z.string(),
+  authorName: z.string(),
+});
+export type FollowUpPrompt = z.infer<typeof FollowUpPromptSchema>;
+
+export const CreateModelProfileSchema = z.object({
+  name: z.string().min(1).max(100),
+  provider: ModelProviderSchema,
+  modelId: z.string().min(1).max(120),
+  roleScope: ModelRoleScopeSchema.default("BOTH"),
+  baseUrl: z.string().url().optional().or(z.literal("")),
+  apiKeyEnvVar: z.string().max(80).optional().or(z.literal("")),
+  apiKey: z.string().max(400).optional().or(z.literal("")),
+  temperature: z.number().min(0).max(2).default(0.2),
+  maxOutputTokens: z.number().int().min(128).max(32000).default(2048),
+  inputCostPer1k: z.number().min(0).default(0),
+  outputCostPer1k: z.number().min(0).default(0),
+  enabled: z.boolean().default(true),
+});
+
+export const CreateProblemSchema = z.object({
+  slug: z.string().min(2).max(80).regex(/^[a-z0-9-]+$/),
+  title: z.string().min(3).max(160),
+  descriptionMd: z.string().min(10),
+  language: LanguageSchema,
+  difficulty: DifficultySchema.default("MEDIUM"),
+  defaultDurationMin: z.number().int().min(5).max(180).default(45),
+  starterFiles: z.array(CodeFileSchema).min(1),
+  visibleTests: z.array(CodeFileSchema).min(1),
+  hiddenTests: z.array(CodeFileSchema).min(1),
+  rubric: RubricSchema,
+  defaultCodingModelId: z.string().optional().nullable(),
+  defaultSystemPrompt: z.string().min(10).default(
+    "You are an AI pair-programming assistant in a technical coding interview. Help the candidate thoughtfully, explain trade-offs clearly, and format suggested code inside fenced code blocks."
+  ),
+  defaultMaxAiTurns: z.number().int().min(1).max(200).default(20),
+  defaultMaxAiTokens: z.number().int().min(1000).max(500000).default(40000),
+});
+
+export const CreateSessionSchema = z.object({
+  candidateName: z.string().min(1).max(120),
+  candidateEmail: z.string().email(),
+  problemId: z.string().min(1),
+  codingModelId: z.string().optional(),
+  evaluatorModelId: z.string().optional(),
+  durationMin: z.number().int().min(5).max(180).optional(),
+  maxAiTurns: z.number().int().min(1).max(200).optional(),
+  maxAiTokens: z.number().int().min(1000).max(500000).optional(),
+  systemPrompt: z.string().min(10).optional(),
+});
+
+export const SubmitDecisionSchema = z.object({
+  overrides: z.array(InterviewerOverrideSchema).default([]),
+  interviewerSummary: z.string().min(1).max(4000),
+  decision: HiringDecisionSchema,
+  decisionRationale: z.string().min(1).max(4000),
+});
+
+export function parseJsonWithSchema<S extends z.ZodTypeAny>(raw: string, schema: S): z.output<S> {
+  const parsed: unknown = JSON.parse(raw);
+  return schema.parse(parsed);
+}
