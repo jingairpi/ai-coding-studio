@@ -5,7 +5,10 @@ import {
   type EmittedTimelineEvent,
 } from "@/lib/event-bus";
 import { ensureDbReady, prisma } from "@/lib/prisma";
-import { checkAndEnforceTimeout } from "@/lib/session-service";
+import {
+  checkAndEnforceTimeout,
+  recoverInterruptedSessionsOnce,
+} from "@/lib/session-service";
 
 export const dynamic = "force-dynamic";
 
@@ -57,45 +60,53 @@ export async function GET(
         }
       };
 
+      // Strictly serialized DB catch-up: ONLY ordered DB reads advance `lastSeq`, so a
+      // newer local bus event can never skip an unseen lower-seq event from another Pod.
+      let catchingUp = false;
+      let needsAnotherPass = false;
+
       const catchUpFromDb = async () => {
         if (closed) return;
-        try {
-          const missed = await prisma.timelineEvent.findMany({
-            where: { sessionId: id, seq: { gt: lastSeq } },
-            orderBy: { seq: "asc" },
-            take: 100,
-          });
-          for (const rec of missed) {
-            sendEvent({
-              id: rec.id,
-              sessionId: rec.sessionId,
-              seq: rec.seq,
-              type: rec.type as EmittedTimelineEvent["type"],
-              actorRole: rec.actorRole as EmittedTimelineEvent["actorRole"],
-              visibility: rec.visibility as "ALL" | "INTERVIEWER_ONLY",
-              payload: JSON.parse(rec.payloadJson || "{}"),
-              createdAt: rec.createdAt.toISOString(),
-            });
-          }
-        } catch {
-          // ignore transient poll errors
-        }
-      };
-
-      let initialCatchUpDone = false;
-      const pendingLive: EmittedTimelineEvent[] = [];
-
-      const onLiveEvent = (evt: EmittedTimelineEvent) => {
-        if (!initialCatchUpDone) {
-          pendingLive.push(evt);
+        if (catchingUp) {
+          needsAnotherPass = true;
           return;
         }
-        sendEvent(evt);
+        catchingUp = true;
+        try {
+          do {
+            needsAnotherPass = false;
+            const missed = await prisma.timelineEvent.findMany({
+              where: { sessionId: id, seq: { gt: lastSeq } },
+              orderBy: { seq: "asc" },
+              take: 100,
+            });
+            for (const rec of missed) {
+              sendEvent({
+                id: rec.id,
+                sessionId: rec.sessionId,
+                seq: rec.seq,
+                type: rec.type as EmittedTimelineEvent["type"],
+                actorRole: rec.actorRole as EmittedTimelineEvent["actorRole"],
+                visibility: rec.visibility as "ALL" | "INTERVIEWER_ONLY",
+                payload: JSON.parse(rec.payloadJson || "{}"),
+                createdAt: rec.createdAt.toISOString(),
+              });
+            }
+            if (missed.length === 100) {
+              needsAnotherPass = true;
+            }
+          } while (needsAnotherPass && !closed);
+        } catch {
+          // ignore transient poll errors
+        } finally {
+          catchingUp = false;
+        }
       };
 
-      // Subscribe before initial DB catch-up and buffer live events until catch-up finishes
-      // so out-of-order live events can never advance lastSeq past missed DB rows.
-      unsubscribe = subscribeSessionEvents(id, onLiveEvent);
+      // Use local bus events strictly as an instant wake-up signal for ordered DB catch-up.
+      unsubscribe = subscribeSessionEvents(id, () => {
+        void catchUpFromDb();
+      });
       unsubscribeEphemeral = subscribeEphemeralEvents(id, (evt) => {
         if (closed || evt.type !== "PRESENCE") return;
         try {
@@ -107,16 +118,13 @@ export async function GET(
         }
       });
       await catchUpFromDb();
-      initialCatchUpDone = true;
-      pendingLive.sort((a, b) => a.seq - b.seq);
-      for (const evt of pendingLive) {
-        sendEvent(evt);
+      if (!closed) {
+        controller.enqueue(encoder.encode(`: connected\n\n`));
       }
-      pendingLive.length = 0;
-      controller.enqueue(encoder.encode(`: connected\n\n`));
 
-      // 1.5s DB catch-up fallback + server-side timeout + online/offline transition check
+      // 1.5s DB catch-up fallback + server-side timeout + cross-pod online/active-file sync
       let lastKnownOnline: boolean | null = null;
+      let lastKnownActiveFile: string | null | undefined = undefined;
       const checkPresenceFlip = async () => {
         if (closed) return;
         try {
@@ -129,7 +137,11 @@ export async function GET(
             row.candidateLastSeenAt &&
               Date.now() - row.candidateLastSeenAt.getTime() < 25_000
           );
-          if (lastKnownOnline !== null && isOnline !== lastKnownOnline) {
+          const changed =
+            (lastKnownOnline !== null && isOnline !== lastKnownOnline) ||
+            (lastKnownActiveFile !== undefined &&
+              row.candidateActiveFile !== lastKnownActiveFile);
+          if (changed) {
             controller.enqueue(
               encoder.encode(
                 `event: presence\ndata: ${JSON.stringify({
@@ -140,6 +152,7 @@ export async function GET(
             );
           }
           lastKnownOnline = isOnline;
+          lastKnownActiveFile = row.candidateActiveFile;
         } catch {
           // ignore transient poll errors
         }
@@ -149,6 +162,7 @@ export async function GET(
       pollInterval = setInterval(() => {
         if (closed) return;
         void checkAndEnforceTimeout(id).catch(() => undefined);
+        void recoverInterruptedSessionsOnce().catch(() => undefined);
         void checkPresenceFlip();
         void catchUpFromDb();
         try {

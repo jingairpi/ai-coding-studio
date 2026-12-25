@@ -242,6 +242,7 @@ export async function POST(
             status: "ACTIVE",
             endedByInterviewer: false,
             evaluationEpoch: { increment: 1 },
+            evaluationLeaseUntil: null,
             expiresAt: nextExpiresAt,
             submittedAt: null,
           },

@@ -328,39 +328,126 @@ export async function checkAndEnforceTimeout(sessionId: string): Promise<Intervi
 }
 
 const globalForRecovery = globalThis as unknown as {
-  __aisStartupRecoveryPromise?: Promise<void>;
+  __aisRecoveryInFlight?: Promise<void>;
+  __aisLastRecoveryAt?: number;
+  __aisRecoveryTimer?: ReturnType<typeof setInterval>;
 };
 
-/**
- * Single-instance startup recovery: memoizes the in-flight recovery Promise so
- * concurrent callers await completion of the single scan before starting new evaluations.
- */
-export function recoverInterruptedSessionsOnce(): Promise<void> {
-  if (!globalForRecovery.__aisStartupRecoveryPromise) {
-    globalForRecovery.__aisStartupRecoveryPromise = (async () => {
-      await ensureDbReady();
+const EVAL_LEASE_MS = 5 * 60_000;
+const EVAL_LEASE_RENEW_MS = 60_000;
+const CHAT_TURN_LEASE_MS = 120_000;
+const RECOVERY_THROTTLE_MS = 30_000;
 
-      // 1. Scan orphaned EVALUATING rows FIRST before expiring/triggering new evaluations,
-      //    so newly started evaluations are never falsely marked failed.
+/**
+ * Cross-pod atomic DB lease for single in-flight AI chat turn per session.
+ * Automatically expires after `ttlMs` if the owning pod crashes mid-stream.
+ */
+export async function claimChatTurnLease(
+  sessionId: string,
+  token: string,
+  ttlMs = CHAT_TURN_LEASE_MS
+): Promise<boolean> {
+  await ensureDbReady();
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + ttlMs);
+  const res = await prisma.interviewSession.updateMany({
+    where: {
+      id: sessionId,
+      OR: [
+        { activeChatTurnToken: null },
+        { activeChatTurnExpiresAt: null },
+        { activeChatTurnExpiresAt: { lte: now } },
+      ],
+    },
+    data: {
+      activeChatTurnToken: token,
+      activeChatTurnExpiresAt: expiresAt,
+    },
+  });
+  return res.count > 0;
+}
+
+export async function renewChatTurnLease(
+  sessionId: string,
+  token: string,
+  ttlMs = CHAT_TURN_LEASE_MS
+): Promise<void> {
+  await prisma.interviewSession
+    .updateMany({
+      where: { id: sessionId, activeChatTurnToken: token },
+      data: { activeChatTurnExpiresAt: new Date(Date.now() + ttlMs) },
+    })
+    .catch(() => undefined);
+}
+
+export async function releaseChatTurnLease(sessionId: string, token: string): Promise<void> {
+  await prisma.interviewSession
+    .updateMany({
+      where: { id: sessionId, activeChatTurnToken: token },
+      data: { activeChatTurnToken: null, activeChatTurnExpiresAt: null },
+    })
+    .catch(() => undefined);
+}
+
+/**
+ * Multi-pod periodic recovery: runs immediately on first request and re-scans at most
+ * once every 30s so evaluations orphaned by a crashed Pod are reliably recovered once
+ * their DB lease expires (without interrupting live evaluations on healthy peer Pods).
+ */
+export function recoverInterruptedSessionsOnce(force = false): Promise<void> {
+  if (!globalForRecovery.__aisRecoveryTimer && process.env.NODE_ENV !== "test") {
+    const timer = setInterval(() => {
+      void recoverInterruptedSessionsOnce().catch(() => undefined);
+    }, RECOVERY_THROTTLE_MS);
+    timer.unref?.();
+    globalForRecovery.__aisRecoveryTimer = timer;
+  }
+
+  const nowMs = Date.now();
+  if (globalForRecovery.__aisRecoveryInFlight) {
+    return globalForRecovery.__aisRecoveryInFlight;
+  }
+  if (
+    !force &&
+    globalForRecovery.__aisLastRecoveryAt &&
+    nowMs - globalForRecovery.__aisLastRecoveryAt < RECOVERY_THROTTLE_MS
+  ) {
+    return Promise.resolve();
+  }
+
+  const runPromise = (async () => {
+    try {
+      await ensureDbReady();
+      const now = new Date();
+
+      // 1. Scan orphaned EVALUATING rows whose cross-pod lease has expired FIRST
       const orphaned = await prisma.interviewSession.findMany({
-        where: { status: "EVALUATING" },
+        where: {
+          status: "EVALUATING",
+          OR: [{ evaluationLeaseUntil: null }, { evaluationLeaseUntil: { lte: now } }],
+        },
         select: { id: true, evaluatorModelId: true, evaluationEpoch: true },
       });
       for (const s of orphaned) {
         // Never mark a live evaluation started in this process as orphaned
         if (activeEvaluations.has(s.id)) continue;
-        await prisma.$transaction(async (tx) => {
+        const recovered = await prisma.$transaction(async (tx) => {
           const updated = await tx.interviewSession.updateMany({
-            where: { id: s.id, status: "EVALUATING", evaluationEpoch: s.evaluationEpoch },
-            data: { status: "EVALUATION_FAILED" },
+            where: {
+              id: s.id,
+              status: "EVALUATING",
+              evaluationEpoch: s.evaluationEpoch,
+              OR: [{ evaluationLeaseUntil: null }, { evaluationLeaseUntil: { lte: now } }],
+            },
+            data: { status: "EVALUATION_FAILED", evaluationLeaseUntil: null },
           });
-          if (updated.count === 0) return;
+          if (updated.count === 0) return false;
           await tx.evaluationReport.upsert({
             where: { sessionId: s.id },
             update: {
               evaluationEpoch: s.evaluationEpoch,
               status: "FAILED",
-              errorMessage: "Evaluation was interrupted by a server restart. Retry or complete manually.",
+              errorMessage: "Evaluation was interrupted by a server restart or worker timeout. Retry or complete manually.",
               aiDimensionScoresJson: "[]",
               aiWeightedScore: null,
               interviewerOverridesJson: null,
@@ -372,20 +459,31 @@ export function recoverInterruptedSessionsOnce(): Promise<void> {
               evaluationEpoch: s.evaluationEpoch,
               evaluatorModelId: s.evaluatorModelId,
               status: "FAILED",
-              errorMessage: "Evaluation was interrupted by a server restart. Retry or complete manually.",
+              errorMessage: "Evaluation was interrupted by a server restart or worker timeout. Retry or complete manually.",
               deterministicMetricsJson: "{}",
               aiDimensionScoresJson: "[]",
               aiWeightedScore: null,
               aiSummary: "",
             },
           });
+          return true;
         });
+        if (recovered) {
+          await appendTimelineEvent({
+            sessionId: s.id,
+            type: "EVALUATION_FAILED",
+            actorRole: "SYSTEM",
+            visibility: "INTERVIEWER_ONLY",
+            payload: {
+              error: "Evaluation was interrupted by a server restart or worker timeout. Retry or complete manually.",
+            },
+          });
+        }
       }
 
       // 2. Expire overdue ACTIVE sessions and trigger pending SUBMITTED/TIMED_OUT evaluations
-      const now = new Date();
       const overdue = await prisma.interviewSession.findMany({
-        where: { status: "ACTIVE", expiresAt: { lte: now } },
+        where: { status: "ACTIVE", expiresAt: { lte: new Date() } },
         select: { id: true },
       });
       for (const s of overdue) {
@@ -399,9 +497,14 @@ export function recoverInterruptedSessionsOnce(): Promise<void> {
       for (const s of pending) {
         triggerEvaluationAsync(s.id);
       }
-    })();
-  }
-  return globalForRecovery.__aisStartupRecoveryPromise;
+      globalForRecovery.__aisLastRecoveryAt = Date.now();
+    } finally {
+      globalForRecovery.__aisRecoveryInFlight = undefined;
+    }
+  })();
+
+  globalForRecovery.__aisRecoveryInFlight = runPromise;
+  return runPromise;
 }
 
 const activeEvaluations = new Set<string>();
@@ -433,8 +536,8 @@ export function triggerEvaluationAsync(sessionId: string): void {
 export async function runEvaluationPipeline(sessionId: string): Promise<void> {
   await ensureDbReady();
 
-  // Atomically claim transition into EVALUATING and bump evaluationEpoch on EVERY claim
-  // so both resumes AND retries isolate stale in-flight workers.
+  // Atomically claim transition into EVALUATING, bump evaluationEpoch, and acquire
+  // a cross-pod DB lease so peer replicas never treat this live evaluation as orphaned.
   const evaluationEpoch = await prisma.$transaction(async (tx) => {
     const claimed = await tx.interviewSession.updateMany({
       where: {
@@ -444,6 +547,7 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
       data: {
         status: "EVALUATING",
         evaluationEpoch: { increment: 1 },
+        evaluationLeaseUntil: new Date(Date.now() + EVAL_LEASE_MS),
       },
     });
     if (claimed.count === 0) return null;
@@ -463,6 +567,17 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
     visibility: "ALL",
     payload: { to: "EVALUATING" },
   });
+
+  // Periodically renew the DB lease while this evaluation is actively running so slow
+  // LLM calls never get falsely marked failed by a peer Pod's periodic recovery scan.
+  const leaseRenewer = setInterval(() => {
+    void prisma.interviewSession
+      .updateMany({
+        where: { id: sessionId, status: "EVALUATING", evaluationEpoch },
+        data: { evaluationLeaseUntil: new Date(Date.now() + EVAL_LEASE_MS) },
+      })
+      .catch(() => undefined);
+  }, EVAL_LEASE_RENEW_MS);
 
   try {
     const session = await prisma.interviewSession.findUnique({
@@ -663,6 +778,7 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
         data: {
           status: "REVIEWED",
           completedAt: new Date(),
+          evaluationLeaseUntil: null,
         },
       });
       if (finalized.count === 0) return false;
@@ -723,7 +839,7 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
     const failedCommitted = await prisma.$transaction(async (tx) => {
       const failedUpdate = await tx.interviewSession.updateMany({
         where: { id: sessionId, status: "EVALUATING", evaluationEpoch },
-        data: { status: "EVALUATION_FAILED" },
+        data: { status: "EVALUATION_FAILED", evaluationLeaseUntil: null },
       });
       if (failedUpdate.count === 0) return false;
       const session = await tx.interviewSession.findUnique({ where: { id: sessionId } });
@@ -764,5 +880,7 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
       visibility: "INTERVIEWER_ONLY",
       payload: { error: message },
     });
+  } finally {
+    clearInterval(leaseRenewer);
   }
 }

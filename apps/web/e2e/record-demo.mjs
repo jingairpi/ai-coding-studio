@@ -128,7 +128,11 @@ async function main() {
   const nextBin = path.resolve(process.cwd(), "../../node_modules/.bin/next");
   const server = spawn(nextBin, ["start", "--port", String(PORT)], {
     cwd: process.cwd(),
-    env: { ...process.env, SANDBOX_MODE: "local-fallback" },
+    env: {
+      ...process.env,
+      SANDBOX_MODE: "local-fallback",
+      AIS_ALLOW_TRUSTED_LOCAL_FALLBACK: "true",
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
   server.stderr.on("data", (d) => process.stderr.write(`[next] ${d}`));
@@ -159,6 +163,10 @@ async function main() {
       await pause(900);
       await page.getByTestId("brand-preset-indigo-studio").click();
       await pause(500);
+
+      await page.goto(`${BASE_URL}/admin/users`, { waitUntil: "networkidle" });
+      await attachDemoOverlay(page, "ADMIN", "#7c3aed", "1/7 • Multi-User Team Management — Concurrent Interviewer Accounts");
+      await pause(1200);
 
       await page.goto(`${BASE_URL}/admin/models`, { waitUntil: "networkidle" });
       await attachDemoOverlay(page, "ADMIN", "#7c3aed", "1/7 • Configurable AI Models (Local Ollama, OpenAI, Anthropic, Gemini)");
@@ -336,11 +344,14 @@ async function main() {
       await page.goto(`${BASE_URL}/i/${inviteToken}`, { waitUntil: "networkidle" });
       await page.getByTestId("revealed-phase-banner").waitFor({ state: "visible" });
       await page.getByTestId("open-revealed-phase-btn").click();
-      await attachDemoOverlay(page, "CANDIDATE", "#059669", "5/7 • Live Revealed Phase 2 Brief Opened -> Submit Final Solution");
-      await pause(1600);
+      await attachDemoOverlay(page, "CANDIDATE", "#059669", "5/7 • Live Revealed Phase 2 Brief Opened -> Confirm & Submit");
+      await pause(1300);
       await page.getByTestId("submit-interview-btn").click();
+      await page.getByTestId("submit-confirm-modal").waitFor({ state: "visible" });
+      await pause(1000);
+      await page.getByTestId("confirm-submit-btn").click();
       await page.getByTestId("candidate-submitted-view").waitFor({ state: "visible" });
-      await pause(1400);
+      await pause(1200);
 
       clips.push(await closeAndGetVideoPath(ctx, page));
     }
@@ -355,10 +366,23 @@ async function main() {
         timeout: 20_000,
       });
       await page.getByTestId("console-tab-evaluation").click();
-      await attachDemoOverlay(page, "INTERVIEWER", "#0284c7", "6/7 • Grounded Auto-Eval (Hidden 4/4, Evidence Refs) & Rubric Calibration");
-      await pause(2300);
+      await attachDemoOverlay(page, "INTERVIEWER", "#0284c7", "6/7 • Grounded Auto-Eval (Hidden 4/4) — Click Evidence to Jump to Code");
+      await pause(1600);
 
+      // Showcase one-click Evidence Jump -> Frozen Snapshot Line Highlight -> back to Evaluation
+      const firstEvBtn = page.getByTestId("evidence-ref-btn").first();
+      if (await firstEvBtn.isVisible()) {
+        await firstEvBtn.click();
+        await pause(1300);
+        await page.getByTestId("console-tab-evaluation").click();
+        await pause(600);
+      }
+
+      await attachDemoOverlay(page, "INTERVIEWER", "#0284c7", "6/7 • Rubric Calibration, Override Rationale & Final Decision Lock");
       await page.getByTestId("override-score-ai_verification").selectOption("4");
+      await page
+        .getByTestId("override-note-ai_verification")
+        .fill("Verified every AI hunk with explicit tests before accepting.");
       await page.getByTestId("decision-select").selectOption("STRONG_HIRE");
       await page
         .getByTestId("interviewer-summary-input")

@@ -1,7 +1,7 @@
 # AI Interview Studio — 系统与架构设计文档
 
 - **上游需求**：[01-prd.md](./01-prd.md)
-- **设计原则**：遵循第一性原理与最小必要复杂度；默认面向单组织单应用实例高可靠运行，不引入未经容量触发验证的分布式中间件，同时保持清晰的横向扩展演进路径。
+- **设计原则**：遵循第一性原理与最小必要复杂度；同时支持**本地开发/单机运行**与**云端 Kubernetes 多副本集群部署**，依靠关系数据库原子租约与原生 Kubernetes 隔离 Pod 承载多用户并发多会话，不引入 Redis、Kafka 等额外中间件。
 
 ---
 
@@ -9,9 +9,11 @@
 
 ## 1.1 设计目标与架构约束
 1. **严格隔离边界**：候选人浏览器、非可信代码执行环境、外部模型服务均处于不同信任域；隐藏测试、未揭示阶段、评分标准与模型密钥不得跨越边界泄露。
-2. **默认简洁与可移植**：单 Next.js 应用进程承载页面、API、实时推送与轻量异步评估；数据层通过 Prisma 通用标量类型建模，当前在 SQLite（WAL 模式）上完成全量自动化验证，模型结构设计兼容 PostgreSQL（正式切换 PostgreSQL 前须在目标库执行迁移与冒烟验证）。
-3. **故障域透明**：进程内流式重放缓存与事件总线保障**存活进程内的页面刷新与短暂断线**无缝恢复；服务进程重启后，所有已落库状态、代码、完整消息与事件通过数据库自动恢复，在途流式响应明确降级为可重试状态。
-4. **演进触发条件**：当单实例达到实测容量上限或需要多实例无中断滚动发布时，再评估引入共享事件总线与独立异步任务队列。
+2. **双形态部署（本地 + 云端 Kubernetes）**：
+   - **本地开发/演示**：Next.js 单进程 + SQLite（WAL 模式）+ `local-fallback` 或本机 Docker Desktop。
+   - **云端 Kubernetes 集群**：无状态多副本 Next.js `Deployment`（`replicas >= 2`、`/api/health` 存活/就绪探针、Ingress 粘性会话提升同副本低延迟）+ PostgreSQL + 专用隔离命名空间 `ais-sandbox` 内的临时沙箱 Pod（经 ServiceAccount 调用 K8s API，无需挂载宿主 `docker.sock`）。
+3. **无中间件多副本一致性**：通过数据库原子租约列（`activeChatTurnToken`/`activeChatTurnExpiresAt`、`evaluationLeaseUntil`）实现跨 Pod AI 并发互斥与防误杀评估恢复；SSE 依托 1.5s–2s 数据库游标与状态同步兜底实现跨 Pod 最终一致（包括绑定重置断开与在线/活动文件跟随），免除 Redis/消息队列运维成本。
+4. **故障域透明**：存活副本内流式重放缓存保障页面刷新与短暂断线续接；副本重启或漂移后，所有已落库状态、代码、完整消息与事件通过数据库自动恢复，过期租约由存活副本安全接管或转入 `EVALUATION_FAILED` 供重试/人工补评。
 
 ## 1.2 系统上下文与信任边界
 ```mermaid
@@ -35,7 +37,7 @@ flowchart TB
   end
 
   subgraph UntrustedCompute["信任边界 D：受限非可信代码执行"]
-    Sandbox["沙箱运行器\n(生产强制 Docker 隔离 / 开发可选本地降级)"]
+    Sandbox["沙箱运行器\n(K8s 临时隔离 Pod / Docker Fail-Closed / 开发本地降级)"]
   end
 
   subgraph ExternalServices["信任边界 E：外部/私有模型服务"]
@@ -148,7 +150,9 @@ sequenceDiagram
 ## 1.5 关键技术决策与取舍
 | 决策项 | 选定方案 | 放弃方案 | 取舍依据 |
 | :--- | :--- | :--- | :--- |
-| **实时同步传输** | 单事务 DB 持久化事件 + 进程内 EventEmitter + 初次补齐缓冲 + 1.5s DB 游标兜底 | 引入独立消息队列 | 单实例下零额外运维依赖，DB 游标与初次缓冲保证断线补齐不漏序 |
+| **实时同步传输** | 单事务 DB 持久化事件 + 进程内 EventEmitter + 初次补齐缓冲 + 1.5s–2s 跨副本 DB 游标/状态兜底 + Ingress 粘性会话 | 引入独立消息队列（Redis / Kafka） | 同副本保持 `<10ms` 推送，跨副本与重启漂移通过 DB 兜底 ≤ 2s 同步，零额外中间件依赖 |
+| **跨副本并发互斥与评估恢复** | `InterviewSession` 数据库原子租约列（`activeChatTurnToken/ExpiresAt`、`evaluationLeaseUntil`） | 引入 Redis 分布式锁或 Celery/BullMQ | 一套逻辑同时覆盖本地 SQLite 与云端 K8s 多副本 PostgreSQL，避免多副本启动恢复误杀其他 Pod 在途评估 |
+| **云端 K8s 代码执行隔离** | 原生 Kubernetes 临时沙箱 Pod（专用 `ais-sandbox` 命名空间 + Deny-All `NetworkPolicy` + 非 root 只读根文件系统） | 挂载宿主机 `/var/run/docker.sock` 或特权 DinD | 适配现代 containerd K8s 集群（GKE/EKS/AKS），消除容器逃逸风险并天然支持多会话并行调度 |
 | **在线状态同步** | 心跳更新 `candidateLastSeenAt/candidateActiveFile` + 易失内存事件推送 | 每次心跳写入 `TimelineEvent` | 避免高频心跳膨胀审计时间线，同时保持 Follow Candidate 实时响应 |
 | **代码执行隔离** | 生产环境强制 Docker（Fail-Closed）；本地开发显式允许 Local Fallback | 生产静默降级为宿主机进程 | 防止真实面试或隐藏测试在宿主机无隔离执行造成越权与泄露 |
 | **单测结果防伪造** | 每次执行注入随机 16 位 Hex 结果标记 Nonce + 严格退出码与数量校验 | 固定字符串标记 `__AIS_RESULT__:` | 低成本阻止硬编码标记伪造；同沙箱主动篡改明确列为残余风险并由代码审阅补偿 |
@@ -177,7 +181,7 @@ sequenceDiagram
 - **`Problem`**：`id`、`slug`（唯一）、`title`、`descriptionMd`、`assistantContext`、`language`、`difficulty`、`defaultDurationMin`、`version`、`starterFilesJson`、`visibleTestsJson`、`hiddenTestsJson`（每项支持可选 `phaseId`）、`hiddenPhasesJson`、`rubricJson`（每维度支持可选 `phaseId`）、`defaultCodingModelId`、`defaultSystemPrompt`、`defaultMaxAiTurns`、`defaultMaxAiTokens`。
 - **`InterviewSession`**：
   - 身份与同意：`inviteTokenHash`（唯一）、`inviteTokenEncrypted`、`candidateName`、`candidateEmail`、`candidateBindingHash`、`consentAcceptedAt`（记录候场知情同意时间）。
-  - 归属与生命周期：`interviewerId`、`codingModelId`、`evaluatorModelId`、`status`、`evaluationEpoch`（整型默认 0，每次评估抢占或面试恢复均原子递增以隔离过期任务）、`endedByInterviewer`、`durationSec`、`extraTimeSec`、`startedAt`、`expiresAt`、`submittedAt`、`completedAt`。
+  - 归属与生命周期：`interviewerId`、`codingModelId`、`evaluatorModelId`、`status`、`evaluationEpoch`（整型默认 0，每次评估抢占或面试恢复均原子递增以隔离过期任务）、`evaluationLeaseUntil`（评估执行租约过期时间，防止多副本启动恢复误杀其他副本在途评估）、`activeChatTurnToken` / `activeChatTurnExpiresAt`（跨副本 AI 并发回合原子租约）、`endedByInterviewer`、`durationSec`、`extraTimeSec`、`startedAt`、`expiresAt`、`submittedAt`、`completedAt`。
   - 冻结快照：`problemVersion`、`problemSnapshotJson`、`rubricSnapshotJson`、`aiPolicySnapshotJson`（包含冻结的 `codingModel` 与 `evaluatorModel` 标识、模型参数及单价；密钥仅通过 `ModelProfile` 引用，不复制到快照）。
   - 协作与排序：`revealedPhaseIdsJson`、`followUpPromptsJson`、`candidateActiveFile`、`candidateLastSeenAt`、`pendingAiReviewNote`、`lastSeq`。
   - 用量统计：`aiTurnsUsed`、`aiTokensUsed`、`estimatedCodingCostUsd`。
@@ -196,7 +200,7 @@ sequenceDiagram
 - 当前仓库在本地 SQLite 上通过全部自动化单测与 E2E；PostgreSQL 目标环境切换前须切换 `provider = "postgresql"`、初始化迁移并在目标 PostgreSQL 实例上运行冒烟验证。
 
 ## 2.3 认证、邀请绑定与对象级授权
-1. **工作人员鉴权**：HttpOnly + SameSite=Lax 签名会话 Cookie；密码采用随机盐 `scrypt` 哈希。
+1. **工作人员鉴权与改密即刻吊销**：HttpOnly + SameSite=Lax 签名会话 Cookie（内含密码哈希摘要指纹）；密码采用随机盐 `scrypt` 哈希；管理员重置成员密码后，旧 Cookie 立即在全部副本失效。
 2. **对象级会话权限与隐私边界**：
    - `ADMIN` 可访问、控制、导出及按数据保留政策删除组织内所有面试（`DELETE /api/sessions/[id]` 仅限 `ADMIN`，独立于业务决策锁定）。
    - `INTERVIEWER` 仅可访问、订阅、导出、撰写笔记、控制与决策本人负责的面试（`GET /api/sessions` 按 `interviewerId` 过滤；详情/`stream`/`export`/`notes`/`control`/`decision` 校验 `session.interviewerId === staff.userId`，越权一律返回 `403`）；详情与导出中的 `InterviewerNote` 按作者过滤，非管理员仅见本人笔记。
@@ -221,13 +225,13 @@ sequenceDiagram
 | `REVIEWED` / `EVALUATION_FAILED` | 锁定最终决策 | 负责面试官/管理员 | 所有适用维度均具备有效 AI 分或人工覆盖分 | `DECIDED` | 单事务原子锁定 `DECIDED` 并写入人工覆盖、最终总分、`humanAiDelta`（纯人工或无完整自动分时为 `null`）与决策理由 |
 | `DECIDED` | 任何控制/决策变更 | 任意 | — | 拒绝 (`409`) | 所有控制动作与决策接口一律拒绝（管理员政策性删除除外） |
 
-- **单实例进程重启恢复（`recoverInterruptedSessionsOnce()`）**：服务进程启动后首次处理会话请求时自动扫描一次：将已过期 `ACTIVE` 转为 `TIMED_OUT`；将因重启遗留的 `EVALUATING` 转为 `EVALUATION_FAILED`（支持重试或人工完成）；重新触发遗留的 `SUBMITTED` / `TIMED_OUT` 评估任务。
+- **跨副本周期性评估恢复与租约续期（`recoverInterruptedSessionsOnce()`）**：服务进程在首次处理会话请求时立即扫描，之后按 30 秒节流周期性复扫：将已过期 `ACTIVE` 转为 `TIMED_OUT`；仅当 `status === "EVALUATING"` 且 `evaluationLeaseUntil` 为空或早于当前时间（并跳过本进程 `activeEvaluations`）时，才将其判定为孤儿评估转为 `EVALUATION_FAILED`，彻底避免多副本滚动发布或扩容时误伤其他 Pod 正在执行的评估任务，同时也确保崩溃副本的评估在租约到期后被存活副本自动回收；在途评估每 60 秒续期 `evaluationLeaseUntil`，在途 AI 聊天每 30 秒续期 `activeChatTurnExpiresAt`。
 - **保存与提交并发边界**：`PUT /api/candidate/files` 在单个 `prisma.$transaction()` 内原子校验 `status === ACTIVE && (!expiresAt || now < expiresAt)` 后写入 `WorkspaceFile`，防止在途保存越过冻结边界。
 
 ## 2.5 API 契约与统一错误模型
 | 域 | 关键端点 | 角色权限 | 幂等与冲突控制 |
 | :--- | :--- | :--- | :--- |
-| **品牌与认证** | `GET /api/branding`、`PUT /api/admin/branding`、`POST /api/auth/login`、`POST /api/auth/logout` | 公开 / Admin / 公开 | 严格 Zod 校验，颜色/Logo 非法返回 `400` |
+| **品牌、健康检查与团队** | `GET /api/health`、`GET /api/branding`、`PUT /api/admin/branding`、`GET/POST /api/admin/users`、`PATCH/DELETE /api/admin/users/[id]`、`POST /api/auth/login`、`POST /api/auth/logout` | 公开 / Admin / 公开 | `/api/health` 校验 DB 连通供 K8s 探针使用；用户管理禁止删除自身或最后一名 Admin，邮箱冲突返回 `409` |
 | **题库与模型** | `GET/POST /api/admin/problems`、`GET/POST /api/admin/models`、`GET /api/admin/analytics` | Admin（列表读取含 Interviewer） | 唯一 slug/name 冲突返回 `409` |
 | **会话管理** | `GET/POST /api/sessions`、`GET /api/sessions/[id]`、`DELETE /api/sessions/[id]`、`POST /api/sessions/[id]/control`、`POST /api/sessions/[id]/notes`、`POST /api/sessions/[id]/decision`、`GET /api/sessions/[id]/export`、`GET /api/sessions/[id]/stream` | `DELETE` 仅限 Admin；控制与决策限 Admin / 负责 Interviewer | 状态不合法或终态锁定返回 `409`；对象越权返回 `403` |
 | **候选人工作区** | `POST /api/candidate/join`、`GET /api/candidate/session`、`POST /api/candidate/start`、`PUT /api/candidate/files`、`POST /api/candidate/run`、`GET/POST /api/candidate/chat`、`POST /api/candidate/events`、`POST /api/candidate/presence`、`POST /api/candidate/submit`、`GET /api/candidate/stream` | 已绑定 Candidate | 非 `ACTIVE` 写操作返回 `409`；并发 AI 回合返回 `409`；预算耗尽返回 `429`；绑定失效返回 `403` |
@@ -237,12 +241,12 @@ sequenceDiagram
 ## 2.6 实时同步双协议设计
 1. **持久化业务事件流（Interviewer `/api/sessions/[id]/stream` 与 Candidate `/api/candidate/stream`）**：
    - `appendTimelineEvent()` 在**单个 `prisma.$transaction()` 事务内**同时执行 `interviewSession.update({ lastSeq: increment(1) })` 与 `timelineEvent.create({ seq })`，消除并发提交倒序导致 `seq > lastSentSeq` 永久漏事件的风险。
-   - 订阅先于首次数据库补齐执行，且在首次 `catchUp()` 完成前将实时事件暂存至 `pendingLive` 队列，补齐结束后按 `seq` 升序刷新并去重，防止实时高序号事件抢先推进游标导致漏发数据库历史行；随后以 1.5s–2s 定时数据库查询兜底。
-   - 候选人流严格白名单过滤 `visibility === "ALL"` 持久化事件（`TIME_EXTENDED`、`FOLLOWUP_SENT`、`PHASE_REVEALED`、`INTERVIEW_ENDED`、`INTERVIEW_RESUMED`、`STATUS_CHANGED`）；绑定重置断连信号仅经易失通道投递并立即关闭旧连接。
-2. **易失在线态通道（`POST /api/candidate/presence` 与 `GET /api/sessions/[id]/stream`）**：
-   - 心跳更新数据库 `candidateLastSeenAt` / `candidateActiveFile` 并顺带触发到期检查；文件切换或离线重连时通过进程内 `emitEphemeralSessionEvent()` 实时推送 `event: presence`。面试官 SSE 的 1.5s 定时器同步监测 `candidateLastSeenAt` 与 25 秒在线阈值，在候选人离线翻转时主动推送 `presence`，且全链路不写入 `TimelineEvent` 表。
-3. **AI 文本增量流（`POST /api/candidate/chat` & `GET /api/candidate/chat?replay=1`）**：
-   - 在首个异步数据库调用之前通过同步互斥锁 `tryAcquireInFlightSlot(sessionId)` 占用在途槽位（冲突立即返回 `409`，并在 `finally` 释放），消除并发竞态。
+   - 订阅先于首次数据库补齐执行；**本地内存总线事件仅作为即时唤醒信号触发串行化数据库补齐（`catchUp`），严禁直接以本地事件推进 `lastSeq` 游标**——所有游标推进严格源自按 `seq` 升序排列的数据库查询（`seq > lastSeq`），彻底消除跨副本低序号事件被高序号本地事件跳过的问题；同时保留 1.5s–2s 定时数据库查询兜底。
+   - 候选人流严格白名单过滤 `visibility === "ALL"` 持久化事件（`TIME_EXTENDED`、`FOLLOWUP_SENT`、`PHASE_REVEALED`、`INTERVIEW_ENDED`、`INTERVIEW_RESUMED`、`STATUS_CHANGED`）；绑定重置断连信号除同副本易失通道即时推送外，2s 定时轮询同步校验数据库 `candidateBindingHash` 与 Cookie 哈希，跨副本亦在 ≤ 2s 内立即断开旧连接。
+2. **易失在线态与跨副本活动文件同步（`POST /api/candidate/presence` 与 `GET /api/sessions/[id]/stream`）**：
+   - 心跳更新数据库 `candidateLastSeenAt` / `candidateActiveFile` 并顺带触发到期检查；同副本通过 `emitEphemeralSessionEvent()` 即时推送 `event: presence`。面试官 SSE 的 1.5s 定时器同步监测 `candidateLastSeenAt`（25s 阈值）及 `candidateActiveFile` 变化，跨副本亦自动推送 `presence` 驱动 Follow Candidate，全链路不写入 `TimelineEvent` 表。
+3. **AI 文本增量流与跨副本互斥（`POST /api/candidate/chat` & `GET /api/candidate/chat?replay=1`）**：
+   - 在首个外部模型调用前先通过进程内同步互斥 `tryAcquireInFlightSlot(sessionId)` 快速拦截同副本并发，再通过数据库原子租约 `claimChatTurnLease()`（`activeChatTurnToken` + 120s `activeChatTurnExpiresAt`）拦截跨副本并发（冲突均返回 `409`，`finally` 释放租约）。
    - 若候选人中途刷新，客户端拉取 `?replay=1` 接收累计内容并继续订阅实时 `delta` 至 `done`/`error`；回合结束后在内存保留 30 秒供瞬时重连后释放。
 
 ## 2.7 AI 编排、双轨预算与上下文治理
@@ -252,14 +256,16 @@ sequenceDiagram
   - **会话累计硬预算**：调用前采用冻结的 `codingModel` 参数，估算本次请求输入 Token（`estimatedInputTokens`），计算 `remainingAfterInput = maxTokens - aiTokensUsed - estimatedInputTokens`；不足 64 直接退还轮数并返回 `429`，否则将本次模型 `maxOutputTokens` 钳位至 `min(frozenModel.maxOutputTokens, remainingAfterInput)`，联合约束输入+输出避免单轮越界；完成后结算真实用量与成本，上游报错时退还 `aiTurnsUsed - 1` 并写入脱敏后的 `INTERVIEWER_ONLY` `AI_ERROR` 事件。
 
 ## 2.8 工作区编辑、逐段差异审查与阶段文件合并
-- **多文件自动保存与提交屏障**：前端按文件路径维护独立防抖计时器与待保存队列；运行测试、发送 AI 请求或提交前并发刷盘所有脏文件，若提交前存在任意文件保存失败则阻断提交并提示重试。应用 AI 代码通过 Monaco `editor.executeEdits("ai-apply", ...)` 保留原生 `Ctrl/Cmd+Z` 栈。
+- **多文件可伸缩工作区、安全 Markdown 与提交确认**：候选人工作台提供纯指针事件驱动的可拖拽分栏（左栏题面/文件树、中栏编辑器、右栏 AI 助手及底部测试抽屉）与侧栏折叠；题面采用零外部依赖的安全 React Markdown 渲染器（禁止原始 HTML 注入）；提交前展示含剩余时间与最新测试结果的二次确认弹窗，确认后冻结编辑器并按单调文件修订号（`fileRevisionRef`）排空全部脏文件与在途写入（新建文件携带 `createOnly: true` 防止覆盖既有路径）。
+- **面试官证据一键跳转**：评估报告中每条 `file:<path>:L<start>`、`run:#<seq>`、`chat:#<seq>` 证据支持点击直接切换至回放视图并定位对应冻结文件行号（Monaco 行高亮滚动）、测试记录或 AI 对话消息。
 - **逐段审查**：`computeLineDiffHunks(before, after)` 生成连续变更块，内联渲染新增行与删除视图区及逐块 `Keep` / `Undo` 按钮；每次操作上报 `AI_HUNK_REVIEWED` 更新 `AiMessage.hunksKept/hunksUndone`，撤销时追加简短静默审阅提示至 `pendingAiReviewNote` 供下一轮 AI 请求消费并清空。
 - **隐藏阶段文件合并（仅限 `ACTIVE`）**：`REVEAL_PHASE` 在单个数据库事务内校验 `status === "ACTIVE"` 且尚未揭示（非 `ACTIVE` 返回 `409`，防止提交后改变评分适用范围），创建不存在的文件或仅更新原本已为只读（`existing.readOnly === true`）的说明文件、记录 `revealedPhaseIdsJson`；凡候选人可编辑文件（`!existing.readOnly`）一律保留不覆盖，并在 `PHASE_REVEALED` 事件中携带 `skippedFiles` 清单。
 
 ## 2.9 代码执行沙箱与抗篡改多语言适配器
-1. **隔离策略、容器超时终止与 Fail-Closed 门禁**：
-   - Docker 模式强制附加 `--rm --name ais-run-<runNonce> --user <uid>:<gid> --network=none --memory=256m --memory-swap=256m --cpus=0.5 --pids-limit=64 --cap-drop=ALL --security-opt=no-new-privileges`，注入 `HOME/GOCACHE/GOPATH=/work` 并挂载独立临时目录；超时除终止客户端进程外，异步执行 `docker rm -f ais-run-<runNonce>` 强杀运行中容器；容器因内存/资源超限返回退出码 `137` 归类为 `TIMEOUT` 并在 `stderr` 头部注明资源限制（Go/TypeScript 测试子进程被单独强杀时，父进程退出码可能不是 `137`，此时结果可能为 `FAILED` 或 `ERROR`，属已知限制）；若 `docker run` 自身返回退出码 `125 / 126 / 127`（容器引擎/启动基础设施故障），统一归类为 `UNAVAILABLE` 绝不计为候选人测试失败。
-   - 生产环境（`NODE_ENV=production`）默认强制 Docker（Fail-Closed）且绝不静默降级；设置 `SANDBOX_REQUIRE_DOCKER=true` 时在所有环境无例外拒绝本地执行；仅在非生产本地开发（`NODE_ENV !== "production"` 且未设置 `SANDBOX_REQUIRE_DOCKER=true`）或显式声明 `SANDBOX_MODE=local-fallback` 与 `AIS_ALLOW_TRUSTED_LOCAL_FALLBACK=true`（如本地 E2E）时允许本地模式。
+1. **隔离策略（K8s 原生临时 Pod / Docker / 本地降级）与 Fail-Closed 门禁**：
+   - **Kubernetes 模式（`SANDBOX_MODE=k8s` 或 `auto` 检测到 `KUBERNETES_SERVICE_HOST`）**：通过挂载的 ServiceAccount Token 与集群 CA 直连 Kubernetes REST API，在受限命名空间 `ais-sandbox`（配套 Deny-All `NetworkPolicy`、`restricted` Pod Security Standard 及 10 分钟孤儿清理 `CronJob`）为每次运行创建一次性 `ConfigMap`（使用 POSIX PAX 扩展头打包最长 200 字符路径）与临时 `Pod`（`Pod` 名称使用独立随机后缀，与结果标记 `runNonce` 完全解耦防止经主机名泄露；`restartPolicy: Never`、`automountServiceAccountToken: false`、`runAsNonRoot: true`、`readOnlyRootFilesystem: true`、`capabilities.drop: ["ALL"]`、`seccompProfile: RuntimeDefault`）。区分调度启动超时与容器运行超时（进入 `Running` 后开始执行计时）；日志截断保留首尾各 32 KB 防止尾部结果标记丢失；`OOMKilled`/退出码 `137`/临时存储超限驱逐归类为 `TIMEOUT` 并在 `stderr` 头部注明资源限制；不可调度 `Pending`、`ImagePullBackOff`、`StartError`、节点压力驱逐、Pod 404/API 5xx 及日志拉取失败统一归类为 `UNAVAILABLE`（绝不计为候选人失败）。
+   - **Docker 模式（`SANDBOX_MODE=docker` 或单机 `auto`）**：强制附加 `--rm --name ais-run-<runNonce> --user <uid>:<gid> --network=none --memory=256m --memory-swap=256m --cpus=0.5 --pids-limit=64 --cap-drop=ALL --security-opt=no-new-privileges`，注入 `HOME/GOCACHE/GOPATH=/work` 并挂载独立临时目录；超时异步执行 `docker rm -f ais-run-<runNonce>` 强杀容器；退出码 `137` 归类为 `TIMEOUT` 并在 `stderr` 头部注明资源限制（Go/TypeScript 子进程被单独强杀时可能呈 `FAILED`/`ERROR`，属已知限制）；退出码 `125 / 126 / 127` 归类为 `UNAVAILABLE` 绝不计为候选人测试失败。
+   - **Fail-Closed 门禁**：生产环境（`NODE_ENV=production`）默认强制隔离（优先 K8s，否则 Docker）且绝不静默降级；设置 `SANDBOX_REQUIRE_DOCKER=true` 或 `SANDBOX_REQUIRE_ISOLATION=true` 时在所有环境无例外拒绝本地执行；仅在非生产本地开发或显式声明 `SANDBOX_MODE=local-fallback` 与 `AIS_ALLOW_TRUSTED_LOCAL_FALLBACK=true`（如本地 E2E）时允许本地模式。
    - Local Fallback 仅限非生产本地开发与演示，使用独立临时目录、剥离宿主敏感环境变量、独立进程组 `SIGKILL` 超时强杀与 64 KB 输出截断。
 2. **文件写入顺序与防伪造结果标记**：
    - 写入顺序严格为：候选人校验路径后的文件 -> 不可变测试文件覆盖 -> 不可变内置运行器脚本覆盖（拒绝 `../`、只读路径、隐藏测试路径与 `_ais_runner.*` 保留名）。

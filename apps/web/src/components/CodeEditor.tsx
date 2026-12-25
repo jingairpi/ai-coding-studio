@@ -15,6 +15,7 @@ interface CodeEditorProps {
   filePath?: string;
   readOnly?: boolean;
   diffBaseline?: string | null;
+  highlightLine?: number | null;
   onChange?: (val: string) => void;
   onSelectionChange?: (selectedText: string) => void;
   onLargePaste?: (charCount: number) => void;
@@ -39,6 +40,7 @@ export function CodeEditor({
   filePath,
   readOnly = false,
   diffBaseline = null,
+  highlightLine = null,
   onChange,
   onSelectionChange,
   onLargePaste,
@@ -57,6 +59,7 @@ export function CodeEditor({
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const monacoRef = useRef<any>(null);
   const decorationsRef = useRef<string[]>([]);
+  const highlightDecorationsRef = useRef<string[]>([]);
   const viewZonesRef = useRef<string[]>([]);
   const suppressChangeRef = useRef(false);
 
@@ -150,6 +153,33 @@ export function CodeEditor({
       }
     });
   }, [activeHunks, plainMode]);
+
+  // Scroll & spotlight an evidence citation line when requested by Interviewer Console
+  useEffect(() => {
+    const editor = editorRef.current;
+    const monaco = monacoRef.current;
+    if (!editor || !monaco || plainMode) return;
+    if (!highlightLine || highlightLine < 1) {
+      highlightDecorationsRef.current = editor.deltaDecorations(
+        highlightDecorationsRef.current,
+        []
+      );
+      return;
+    }
+    const model = editor.getModel();
+    const maxLine = model ? model.getLineCount() : highlightLine;
+    const targetLine = Math.min(highlightLine, Math.max(1, maxLine));
+    editor.revealLineInCenter(targetLine);
+    highlightDecorationsRef.current = editor.deltaDecorations(highlightDecorationsRef.current, [
+      {
+        range: new monaco.Range(targetLine, 1, targetLine, 1),
+        options: {
+          isWholeLine: true,
+          className: "ais-evidence-highlight-line",
+        },
+      },
+    ]);
+  }, [highlightLine, value, plainMode, monacoReady]);
 
   function handleKeepSingle(hunk: DiffHunk) {
     setKeptHunkIds((prev) => new Set(prev).add(hunk.id));

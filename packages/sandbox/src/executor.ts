@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { sanitizeTestNameFilter, sanitizeWorkspacePath, type Language } from "@ais/shared";
+import { executeInK8sPod, isK8sSandboxConfigured } from "./k8s-executor.ts";
 import {
   buildNodeRunnerScript,
   buildPythonRunnerScript,
@@ -174,9 +175,14 @@ async function writeSafeFile(rootDir: string, relativePath: string, content: str
   await fs.writeFile(fullPath, content, "utf8");
 }
 
-function isStrictDockerRequired(requested?: SandboxModeOption): boolean {
-  if (process.env.SANDBOX_REQUIRE_DOCKER === "true") return true;
-  if (requested === "docker") return true;
+function isStrictIsolationRequired(requested?: SandboxModeOption): boolean {
+  if (
+    process.env.SANDBOX_REQUIRE_DOCKER === "true" ||
+    process.env.SANDBOX_REQUIRE_ISOLATION === "true"
+  ) {
+    return true;
+  }
+  if (requested === "docker" || requested === "k8s") return true;
   if (
     process.env.NODE_ENV === "production" &&
     !(
@@ -195,16 +201,27 @@ function resolveMode(
 ): { mode: ResolvedSandboxMode; unavailableReason?: string } {
   const option: SandboxModeOption =
     requested ?? ((process.env.SANDBOX_MODE as SandboxModeOption | undefined) || "auto");
-  const strictRequired = isStrictDockerRequired(option);
+  const strictRequired = isStrictIsolationRequired(option);
   if (option === "local-fallback") {
     if (strictRequired) {
       return {
-        mode: "DOCKER",
+        mode: isK8sSandboxConfigured() ? "K8S_POD" : "DOCKER",
         unavailableReason:
-          "Isolated Docker sandbox is strictly required in production or when SANDBOX_REQUIRE_DOCKER=true; local fallback is disabled.",
+          "Isolated sandbox (Kubernetes Pod or Docker) is strictly required in production or when SANDBOX_REQUIRE_DOCKER/SANDBOX_REQUIRE_ISOLATION=true; local fallback is disabled.",
       };
     }
     return { mode: "LOCAL_FALLBACK" };
+  }
+  if (option === "k8s") {
+    if (isK8sSandboxConfigured()) return { mode: "K8S_POD" };
+    return {
+      mode: "K8S_POD",
+      unavailableReason:
+        "Kubernetes sandbox mode requested but cluster credentials (KUBERNETES_SERVICE_HOST / K8S_API_URL) are unavailable.",
+    };
+  }
+  if (option === "auto" && isK8sSandboxConfigured()) {
+    return { mode: "K8S_POD" };
   }
   const image = DOCKER_IMAGES[language];
   const dockerReady = isDockerAvailableForImage(image);
@@ -262,6 +279,32 @@ export async function executeInSandbox(
 
   const runNonce = crypto.randomBytes(8).toString("hex");
   const resultMarker = `__AIS_RESULT_${runNonce}__:`;
+
+  if (sandboxMode === "K8S_POD") {
+    // Validate & layer files in identical precedence order: workspace -> immutable tests -> immutable runner
+    const layered = new Map<string, string>();
+    for (const file of request.workspaceFiles) {
+      layered.set(sanitizeWorkspacePath(file.path), file.content);
+    }
+    for (const testFile of request.testFiles) {
+      layered.set(sanitizeWorkspacePath(testFile.path), testFile.content);
+    }
+    if (request.language === "python") {
+      layered.set("_ais_runner.py", buildPythonRunnerScript(resultMarker));
+    } else if (request.language === "typescript") {
+      layered.set("_ais_runner.mjs", buildNodeRunnerScript(resultMarker));
+    }
+    const goRegex = safeFilter ? buildGoExactTestRegex(safeFilter) : undefined;
+    return executeInK8sPod({
+      language: request.language,
+      files: Array.from(layered.entries()).map(([p, content]) => ({ path: p, content })),
+      resultMarker,
+      safeFilter,
+      goRegex,
+      timeoutMs,
+    });
+  }
+
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "ais-sandbox-"));
 
   try {

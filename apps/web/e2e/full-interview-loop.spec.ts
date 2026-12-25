@@ -187,13 +187,15 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
       await interviewerPage.getByTestId("interviewer-note-submit").click();
       await expect(interviewerPage.getByTestId("interviewer-notes-list")).toContainText("all 4 INC tickets");
 
-      // --- E. Candidate reloads page (persistence check) and submits ---
+      // --- E. Candidate reloads page (persistence check), sees submit confirmation modal, and submits ---
       await candidatePage.reload();
       await expect(candidatePage.getByTestId("submit-interview-btn")).toBeVisible();
       await candidatePage.getByTestId("submit-interview-btn").click();
+      await expect(candidatePage.getByTestId("submit-confirm-modal")).toBeVisible();
+      await candidatePage.getByTestId("confirm-submit-btn").click();
       await expect(candidatePage.getByTestId("candidate-submitted-view")).toBeVisible();
 
-      // --- F. Grounded Auto-Evaluation runs hidden tests (4/4) -> Interviewer overrides & decides ---
+      // --- F. Grounded Auto-Evaluation runs hidden tests (4/4) -> Interviewer clicks evidence jump, overrides & decides ---
       await expect(interviewerPage.getByTestId("console-session-status")).toHaveText("REVIEWED", {
         timeout: 20_000,
       });
@@ -203,6 +205,13 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
       await expect(interviewerPage.getByTestId("eval-visible-tests")).toHaveText("3/3");
       await expect(interviewerPage.getByTestId("eval-ai-summary")).toContainText("100% hidden");
       await expect(interviewerPage.getByTestId("eval-debrief-questions")).toBeVisible();
+
+      // Verify clickable evidence citation deep-link jump -> Live Replay view, then return to Evaluation tab
+      const firstEvidenceBtn = interviewerPage.getByTestId("evidence-ref-btn").first();
+      await expect(firstEvidenceBtn).toBeVisible();
+      await firstEvidenceBtn.click();
+      await expect(interviewerPage.getByTestId("console-code-viewer")).toBeVisible();
+      await interviewerPage.getByTestId("console-tab-evaluation").click();
 
       await interviewerPage.getByTestId("override-score-ai_verification").selectOption("4");
       await interviewerPage.getByTestId("decision-select").selectOption("STRONG_HIRE");
@@ -330,6 +339,8 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
       await expect(candPage.getByTestId("test-run-summary")).toContainText("PASSED (3/3)");
 
       await candPage.getByTestId("submit-interview-btn").click();
+      await expect(candPage.getByTestId("submit-confirm-modal")).toBeVisible();
+      await candPage.getByTestId("confirm-submit-btn").click();
       await expect(candPage.getByTestId("candidate-submitted-view")).toBeVisible();
 
       await staffPage.goto(`/interviewer/sessions/${session.id}`);
@@ -342,6 +353,134 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
     } finally {
       await staffCtx.close();
       await candCtx.close();
+    }
+  });
+
+  test("4. Multi-User Team Accounts, Concurrent Multi-Session Isolation, and /api/health Probe", async ({
+    browser,
+  }) => {
+    const adminCtx = await browser.newContext();
+    const int1Ctx = await browser.newContext();
+    const int2Ctx = await browser.newContext();
+    const cand1Ctx = await browser.newContext();
+    const cand2Ctx = await browser.newContext();
+
+    const adminPage = await adminCtx.newPage();
+    const int1Page = await int1Ctx.newPage();
+    const int2Page = await int2Ctx.newPage();
+    const cand1Page = await cand1Ctx.newPage();
+    const cand2Page = await cand2Ctx.newPage();
+
+    try {
+      // 1. Verify Kubernetes /api/health probe
+      const healthRes = await adminPage.request.get("/api/health");
+      expect(healthRes.status()).toBe(200);
+      const healthJson = await healthRes.json();
+      expect(healthJson.status).toBe("ok");
+      expect(healthJson.db).toBe("ok");
+
+      // 2. Admin logs in and creates a second interviewer account via /admin/users
+      await adminPage.goto("/login");
+      await adminPage.getByTestId("quickfill-admin").click();
+      await adminPage.getByTestId("login-submit").click();
+      await adminPage.waitForURL("**/admin");
+
+      await adminPage.goto("/admin/users");
+      const uniqueEmail = `interviewer2-${Date.now()}@studio.local`;
+      await adminPage.getByTestId("user-name-input").fill("Jordan Staff");
+      await adminPage.getByTestId("user-email-input").fill(uniqueEmail);
+      await adminPage.getByTestId("user-role-select").selectOption("INTERVIEWER");
+      await adminPage.getByTestId("user-password-input").fill("Interviewer2Pass!");
+      await adminPage.getByTestId("create-user-submit").click();
+      await expect(adminPage.getByTestId("users-list")).toContainText(uniqueEmail);
+
+      // 3. Two interviewers log in simultaneously
+      await int1Page.goto("/login");
+      await int1Page.getByTestId("quickfill-interviewer").click();
+      await int1Page.getByTestId("login-submit").click();
+      await int1Page.waitForURL("**/interviewer");
+
+      await int2Page.goto("/login");
+      await int2Page.locator('input[type="email"]').fill(uniqueEmail);
+      await int2Page.locator('input[type="password"]').fill("Interviewer2Pass!");
+      await int2Page.getByTestId("login-submit").click();
+      await int2Page.waitForURL("**/interviewer");
+
+      // 4. Both interviewers create concurrent sessions for two distinct candidates
+      const createSessionFor = async (page: typeof int1Page, candidateName: string, email: string) => {
+        await page.getByTestId("open-create-session-modal").click();
+        await page.getByTestId("create-candidate-name").fill(candidateName);
+        await page.getByTestId("create-candidate-email").fill(email);
+        const [res] = await Promise.all([
+          page.waitForResponse(
+            (r) => r.url().includes("/api/sessions") && r.request().method() === "POST"
+          ),
+          page.getByTestId("confirm-create-session-btn").click(),
+        ]);
+        expect(res.status()).toBe(201);
+        const body = await res.json();
+        return body.session as { id: string; inviteToken: string };
+      };
+
+      const [s1, s2] = await Promise.all([
+        createSessionFor(int1Page, "Concurrent Candidate A", "cand-a@example.com"),
+        createSessionFor(int2Page, "Concurrent Candidate B", "cand-b@example.com"),
+      ]);
+      expect(s1.id).not.toBe(s2.id);
+
+      // 5. Verify strict cross-interviewer object-level isolation (403 on other's session)
+      const isolationProbe = await int2Page.evaluate(async (otherSessionId) => {
+        const [getRes, listRes] = await Promise.all([
+          fetch(`/api/sessions/${otherSessionId}`),
+          fetch("/api/sessions"),
+        ]);
+        const listJson = await listRes.json();
+        return {
+          otherGetStatus: getRes.status,
+          ownSessionIds: (listJson.sessions as Array<{ id: string }>).map((s) => s.id),
+        };
+      }, s1.id);
+      expect(isolationProbe.otherGetStatus).toBe(403);
+      expect(isolationProbe.ownSessionIds).toContain(s2.id);
+      expect(isolationProbe.ownSessionIds).not.toContain(s1.id);
+
+      // 6. Both candidates start & run tests concurrently with zero interference
+      await Promise.all([
+        (async () => {
+          await cand1Page.goto(`/i/${s1.inviteToken}`);
+          await cand1Page.getByTestId("consent-checkbox").check();
+          await cand1Page.getByTestId("start-interview-btn").click();
+          await expect(cand1Page.getByTestId("run-tests-btn")).toBeVisible();
+        })(),
+        (async () => {
+          await cand2Page.goto(`/i/${s2.inviteToken}`);
+          await cand2Page.getByTestId("consent-checkbox").check();
+          await cand2Page.getByTestId("start-interview-btn").click();
+          await expect(cand2Page.getByTestId("run-tests-btn")).toBeVisible();
+        })(),
+      ]);
+
+      await Promise.all([
+        cand1Page.getByTestId("run-tests-btn").click(),
+        cand2Page.getByTestId("run-tests-btn").click(),
+      ]);
+      await expect(cand1Page.getByTestId("test-run-summary")).toBeVisible();
+      await expect(cand2Page.getByTestId("test-run-summary")).toBeVisible();
+
+      // 7. Admin sees both concurrent sessions
+      const adminSessions = await adminPage.evaluate(async () => {
+        const res = await fetch("/api/sessions");
+        const json = await res.json();
+        return (json.sessions as Array<{ id: string }>).map((s) => s.id);
+      });
+      expect(adminSessions).toContain(s1.id);
+      expect(adminSessions).toContain(s2.id);
+    } finally {
+      await adminCtx.close();
+      await int1Ctx.close();
+      await int2Ctx.close();
+      await cand1Ctx.close();
+      await cand2Ctx.close();
     }
   });
 });

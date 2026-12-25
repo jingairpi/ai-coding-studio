@@ -29,6 +29,7 @@
 | **AC-08** 证据核验、人工兜底与决策锁定 | `verifyEvidenceRefs()` 校验快照行号且要求至少 1 条具体产物引用（仅 `metric:` 不足）；存在 `insufficientEvidence` 时 `aiWeightedScore = null`；单事务原子锁定 `DECIDED` 且全控制动作 `409`；控制台支持 `EVALUATION_FAILED` 人工评分 | LLM 幻觉 `file:L999` 或仅报 `metric:` 混过计分；锁定后再次改分或触发控制 | `packages/ai/test/ai.test.ts`（行号边界 + 仅 `metric:` 拒收）+ `packages/shared/test/shared.test.ts`（`insufficientEvidence` 返回 `null` + 人工兜底计分）+ E2E 主决策流；锁定后并发拒绝集成测试待补充 | **Partial** |
 | **AC-09** 离线品牌安全报告 | 全量 `escapeHtml()` + 严格 CSP；遍历完整 Rubric 输出已揭示阶段、`N/A (Phase Unrevealed)`、`Insufficient evidence` 及人工覆盖分；上传 Data URI 100% 离线呈现，远程 Logo 配置 `onerror` 回退组织缩写 | 候选人代码嵌入 `<script>` 触发 XSS；纯人工或证据不足维度在报告中缺失/误导 | `apps/web/test/security-dto.test.ts`（XSS 转义、CSP、证据不足与未揭示阶段渲染校验）+ E2E 导出端点；断网浏览器交互与远程标志降级实测待补充 | **Partial** |
 | **AC-10** 渐进阶段公平归一化 | `RubricSchema` 强制至少存在一个基础维度；`filterApplicableByPhases()` 与 `getApplicableRubric()` 过滤未揭示测试与维度，零适用隐藏测试不回退执行全部测试；题库同步支持 `hiddenTestPhases`；分析看板按总通过用例÷总适用用例聚合 | 未揭示 30% 阶段拉低总分或污染隐藏测试分母 | `packages/shared/test/shared.test.ts`（基础维度校验 + 70% 归一化 + 隐藏测试过滤单测）；完整端到端阶段跳过评估流水线测试待补充 | **Partial** |
+| **AC-11** 多用户并发多会话与 K8s 多副本隔离 | `/api/admin/users` 多用户管理（事务化防误删最后 Admin、防删有审计记录账号、改密即刻吊销旧会话）；数据库原子租约与周期续期/30s 过期回收；跨副本 SSE 严格由有序 DB 读取推进 `lastSeq`；`k8s-executor.ts` 独立 Pod 名+PAX tar+首尾截断+区分启动/运行超时+`ais-sandbox` Deny-All `NetworkPolicy` 与 GC CronJob | 多面试官并发串扰或越权访问；跨副本 SSE 跳序丢事件；多副本启动恢复误杀或漏回收评估；K8s 不可调度/503/日志失败/OOM/长路径/噪声日志 | `packages/sandbox/test/k8s-executor.test.ts`（6 项 Mock K8s API 覆盖 PAX 超过 100 字节路径、独立 Pod 名防泄露 nonce、>64KB 噪声日志保尾、OOM 137、不可调度/ImagePullBackOff/503/日志失败全归类 `UNAVAILABLE`、Running 超时实删 Pod+ConfigMap、伪造拦截）+ `apps/web/test/security-dto.test.ts`（含 `MarkdownContent` 空标题与 XSS 防护）+ E2E 多用户并发双会话隔离测试；真实云端多副本 K8s 集群实跑冒烟待在目标集群验证 | **Partial** |
 
 ---
 
@@ -36,7 +37,7 @@
 
 | 残余风险 | 影响边界 | 补偿控制与演进条件 |
 | :--- | :--- | :--- |
-| **当前自动化套件均在本地 SQLite + Local Fallback 运行** | `sandbox.test.ts` 与 Playwright E2E 均使用 `local-fallback` 模式与本地 SQLite，真实 Docker 容器隔离、容器超时清理、Go 运行时及 PostgreSQL 迁移尚未在 CI 中执行 | 正式上线前必须在目标 Linux 主机与 PostgreSQL 实例上完成 [04-implementation-plan.md](./04-implementation-plan.md) §4.2 所列的容器与数据库实测门禁 |
+| **当前自动化套件均在本地 SQLite + Local Fallback / Mock K8s API 运行** | `sandbox.test.ts`、`k8s-executor.test.ts` 与 Playwright E2E 均使用本地 SQLite、Local Fallback 或 Mock K8s API，真实集群 K8s Pod 调度、Linux Docker 守护进程、Go 运行时及 PostgreSQL 迁移尚未在 CI 中实跑 | 正式上线前必须在目标云端 K8s 集群（含 `ais-sandbox` NetworkPolicy）与 PostgreSQL 实例上完成 [04-implementation-plan.md](./04-implementation-plan.md) §4.2 所列的实测门禁 |
 | **同沙箱运行器主动篡改** | 每轮随机 `runNonce` 可阻止静态硬编码输出伪造，但候选人代码与运行器同容器时，理论上仍可主动读取或猴子补丁测试框架 | 面试官复核最终提交代码与 Diff 构成人工补偿；若面向无人值守高对抗笔试，再将结果判定移至宿主机独立进程 |
 | **单实例重启中断在途 AI 流与字符级 Token 估算误差** | 存活进程内支持刷新及同页断线续接，但进程重启会丢失内存中的在途流式片段；调用前按字符数估算输入 Token 存在轻微误差，极端长上下文可能小幅波动 | 已落库代码与历史消息零丢失；重启自动执行 `recoverInterruptedSessionsOnce()`；单轮上限配合轮数上限双保险控制总成本 |
 | **LLM 提示词注入无法 100% 消除** | `<untrusted_*>` 边界分隔、剔除中性行为信号与无工具权限显著降低注入风险，但不能数学消除 | 确定性测试结果、快照级证据门禁与面试官人工锁定决定共同把关 |

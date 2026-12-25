@@ -1,4 +1,7 @@
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { MarkdownContent } from "../src/components/MarkdownContent.tsx";
 import { formatPacketAsHtml } from "../src/lib/export.ts";
 import { serializeModelProfile, toCandidateSessionDTO } from "../src/lib/session-service.ts";
 import { releaseInFlightSlot, tryAcquireInFlightSlot } from "../src/lib/turn-store.ts";
@@ -48,6 +51,9 @@ describe("apps/web — zero-leakage security DTO projections", () => {
         consentAcceptedAt: now,
         status: "ACTIVE",
         evaluationEpoch: 0,
+        evaluationLeaseUntil: null,
+        activeChatTurnToken: null,
+        activeChatTurnExpiresAt: null,
         problemId: "p1",
         interviewerId: "u1",
         codingModelId: "m1",
@@ -265,5 +271,24 @@ describe("apps/web — zero-leakage security DTO projections", () => {
     expect(html).not.toContain('<script>alert("xss")</script>');
     expect(html).not.toContain('<img src=x onerror="alert(1)">');
     expect(html).toContain("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;");
+  });
+
+  it("renders MarkdownContent safely without hanging on empty headings (# ) or injecting raw HTML", () => {
+    const md = [
+      "# ",
+      "## ",
+      "### Valid Heading",
+      "Paragraph with **bold**, `code`, and <script>alert(1)</script>.",
+      "| Col A | Col B |",
+      "| --- | --- |",
+      "| 1 | 2 |",
+    ].join("\n");
+    const rendered = renderToStaticMarkup(
+      React.createElement(MarkdownContent, { content: md, variant: "dark" })
+    );
+    expect(rendered).toContain("Valid Heading");
+    expect(rendered).toContain(">bold</strong>");
+    expect(rendered).not.toContain("<script>alert(1)</script>");
+    expect(rendered).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
   });
 });

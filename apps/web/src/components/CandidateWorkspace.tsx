@@ -9,6 +9,10 @@ import {
   Compass,
   FileCode2,
   Loader2,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   Play,
   Plus,
   Send,
@@ -21,6 +25,7 @@ import {
 import { BrandMark, useBrand } from "./BrandProvider";
 import { CodeEditor } from "./CodeEditor";
 import { CommandPalette, type PaletteAction } from "./CommandPalette";
+import { MarkdownContent } from "./MarkdownContent";
 
 interface CandidateFile {
   path: string;
@@ -167,7 +172,43 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   const [running, setRunning] = useState(false);
   const [runningFilter, setRunningFilter] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
   const [remainingSec, setRemainingSec] = useState(0);
+
+  // Resizable IDE pane layout state
+  const [leftWidth, setLeftWidth] = useState(320);
+  const [rightWidth, setRightWidth] = useState(384);
+  const [drawerHeight, setDrawerHeight] = useState(208);
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [rightCollapsed, setRightCollapsed] = useState(false);
+
+  const startPaneResize = useCallback(
+    (axis: "left" | "right" | "drawer", e: React.PointerEvent) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const initLeft = leftWidth;
+      const initRight = rightWidth;
+      const initDrawer = drawerHeight;
+
+      const onMove = (ev: PointerEvent) => {
+        if (axis === "left") {
+          setLeftWidth(Math.max(220, Math.min(540, initLeft + (ev.clientX - startX))));
+        } else if (axis === "right") {
+          setRightWidth(Math.max(280, Math.min(560, initRight - (ev.clientX - startX))));
+        } else {
+          setDrawerHeight(Math.max(120, Math.min(440, initDrawer - (ev.clientY - startY))));
+        }
+      };
+      const onUp = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    },
+    [leftWidth, rightWidth, drawerHeight]
+  );
 
   const [chatInput, setChatInput] = useState("");
   const [planMode, setPlanMode] = useState(false);
@@ -972,6 +1013,30 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         </div>
 
         <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            title={leftCollapsed ? "Show Problem & Files Panel" : "Hide Problem & Files Panel"}
+            onClick={() => setLeftCollapsed((c) => !c)}
+            className="rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 p-1.5 transition cursor-pointer"
+          >
+            {leftCollapsed ? (
+              <PanelLeftOpen className="h-3.5 w-3.5" />
+            ) : (
+              <PanelLeftClose className="h-3.5 w-3.5" />
+            )}
+          </button>
+          <button
+            type="button"
+            title={rightCollapsed ? "Show AI Assistant Panel" : "Hide AI Assistant Panel"}
+            onClick={() => setRightCollapsed((c) => !c)}
+            className="rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 p-1.5 transition cursor-pointer"
+          >
+            {rightCollapsed ? (
+              <PanelRightOpen className="h-3.5 w-3.5" />
+            ) : (
+              <PanelRightClose className="h-3.5 w-3.5" />
+            )}
+          </button>
           <CommandPalette actions={paletteActions} dark />
           <div
             data-testid="candidate-timer"
@@ -1005,7 +1070,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             type="button"
             data-testid="submit-interview-btn"
             disabled={submitting}
-            onClick={handleSubmitInterview}
+            onClick={() => setShowSubmitConfirm(true)}
             style={{ backgroundColor: brand.primaryColor }}
             className="inline-flex items-center gap-1.5 rounded-lg hover:opacity-95 disabled:opacity-50 text-white px-3 py-1.5 text-xs font-medium transition cursor-pointer"
           >
@@ -1054,53 +1119,58 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         </div>
       )}
 
-      {/* Main 3-Pane Split */}
+      {/* Main 3-Pane Resizable Split */}
       <div className="flex-1 flex min-h-0">
         {/* Left Pane: Problem + Files */}
-        <aside className="w-72 shrink-0 border-r border-slate-800 bg-slate-900/60 flex flex-col min-h-0">
-          <div className="flex border-b border-slate-800 text-xs">
-            <button
-              type="button"
-              onClick={() => setLeftTab("problem")}
-              className={`flex-1 py-2 font-medium cursor-pointer ${
-                leftTab === "problem"
-                  ? "text-white border-b-2 border-indigo-500"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
+        {!leftCollapsed && (
+          <>
+            <aside
+              style={{ width: `${leftWidth}px` }}
+              className="shrink-0 border-r border-slate-800 bg-slate-900/60 flex flex-col min-h-0"
             >
-              Problem
-            </button>
-            <button
-              type="button"
-              onClick={() => setLeftTab("files")}
-              className={`flex-1 py-2 font-medium cursor-pointer ${
-                leftTab === "files"
-                  ? "text-white border-b-2 border-indigo-500"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              Files ({sortedFiles.length})
-            </button>
-          </div>
+              <div className="flex border-b border-slate-800 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setLeftTab("problem")}
+                  className={`flex-1 py-2 font-medium cursor-pointer ${
+                    leftTab === "problem"
+                      ? "text-white border-b-2 border-indigo-500"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  Problem
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLeftTab("files")}
+                  className={`flex-1 py-2 font-medium cursor-pointer ${
+                    leftTab === "files"
+                      ? "text-white border-b-2 border-indigo-500"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  Files ({sortedFiles.length})
+                </button>
+              </div>
 
-          {leftTab === "problem" ? (
-            <div className="flex-1 overflow-y-auto p-4 text-xs text-slate-300 leading-relaxed whitespace-pre-wrap">
-              {session.problem.descriptionMd}
-              {session.followUpPrompts.length > 0 && (
-                <div className="mt-4 pt-3 border-t border-slate-800 space-y-2">
-                  <div className="font-semibold text-amber-300">Follow-up Requirements</div>
-                  {session.followUpPrompts.map((f) => (
-                    <div
-                      key={f.id}
-                      className="rounded bg-amber-500/10 border border-amber-500/20 p-2 text-amber-100"
-                    >
-                      {f.text}
+              {leftTab === "problem" ? (
+                <div className="flex-1 overflow-y-auto p-4 text-slate-300">
+                  <MarkdownContent content={session.problem.descriptionMd} variant="dark" />
+                  {session.followUpPrompts.length > 0 && (
+                    <div className="mt-4 pt-3 border-t border-slate-800 space-y-2 text-xs">
+                      <div className="font-semibold text-amber-300">Follow-up Requirements</div>
+                      {session.followUpPrompts.map((f) => (
+                        <div
+                          key={f.id}
+                          className="rounded bg-amber-500/10 border border-amber-500/20 p-2 text-amber-100"
+                        >
+                          {f.text}
+                        </div>
+                      ))}
                     </div>
-                  ))}
+                  )}
                 </div>
-              )}
-            </div>
-          ) : (
+              ) : (
             <div className="flex-1 overflow-y-auto p-2 space-y-1">
               {sortedFiles.map((f) => (
                 <button
@@ -1154,6 +1224,14 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             </div>
           )}
         </aside>
+        <div
+          data-testid="resize-left-pane"
+          onPointerDown={(e) => startPaneResize("left", e)}
+          className="w-1 shrink-0 cursor-col-resize bg-slate-800/40 hover:bg-indigo-500/70 transition-colors"
+          title="Drag to resize Problem/Files panel"
+        />
+        </>
+        )}
 
         {/* Center Pane: File Tabs + Editor + Test Output Console */}
         <section className="flex-1 flex flex-col min-w-0 min-h-0">
@@ -1294,8 +1372,19 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             )}
           </div>
 
+          {/* Horizontal Resize Handle for Test Drawer */}
+          <div
+            data-testid="resize-test-drawer"
+            onPointerDown={(e) => startPaneResize("drawer", e)}
+            className="h-1 shrink-0 cursor-row-resize bg-slate-800/50 hover:bg-indigo-500/70 transition-colors"
+            title="Drag to resize Test Runner drawer"
+          />
+
           {/* Bottom Test Output Drawer (with Per-Test Single Run!) */}
-          <div className="h-52 shrink-0 border-t border-slate-800 bg-slate-950 flex flex-col">
+          <div
+            style={{ height: `${drawerHeight}px` }}
+            className="shrink-0 border-t border-slate-800 bg-slate-950 flex flex-col"
+          >
             <div className="h-8 px-3 border-b border-slate-800 flex items-center justify-between text-xs bg-slate-900/80">
               <span className="flex items-center gap-1.5 font-medium text-slate-300">
                 <Terminal className="h-3.5 w-3.5 text-emerald-400" />
@@ -1384,7 +1473,18 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         </section>
 
         {/* Right Pane: Streaming AI Assistant Sidebar */}
-        <aside className="w-96 shrink-0 border-l border-slate-800 bg-slate-900/80 flex flex-col min-h-0">
+        {!rightCollapsed && (
+          <>
+            <div
+              data-testid="resize-right-pane"
+              onPointerDown={(e) => startPaneResize("right", e)}
+              className="w-1 shrink-0 cursor-col-resize bg-slate-800/40 hover:bg-indigo-500/70 transition-colors"
+              title="Drag to resize AI Assistant panel"
+            />
+            <aside
+              style={{ width: `${rightWidth}px` }}
+              className="shrink-0 border-l border-slate-800 bg-slate-900/80 flex flex-col min-h-0"
+            >
           <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Bot className="h-4 w-4 text-indigo-400" />
@@ -1555,7 +1655,75 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             </div>
           </form>
         </aside>
+          </>
+        )}
       </div>
+
+      {/* Submit Confirmation Modal (prevents accidental hand-in) */}
+      {showSubmitConfirm && (
+        <div
+          data-testid="submit-confirm-modal"
+          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="max-w-md w-full bg-slate-900 border border-slate-700 rounded-2xl p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center gap-2.5">
+              <ShieldCheck className="h-5 w-5 text-indigo-400 shrink-0" />
+              <h2 className="text-base font-semibold text-white">Submit Interview?</h2>
+            </div>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Submitting freezes your workspace and triggers automated evaluation against visible and hidden tests. You will not be able to edit files afterward unless the interviewer resumes the session.
+            </p>
+            <div className="rounded-xl bg-slate-950 border border-slate-800 p-3 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Time Remaining</span>
+                <span className="font-mono text-slate-100">{formatClock(remainingSec)}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Workspace Save State</span>
+                <span className="font-mono text-emerald-400">
+                  {saveState === "saved" ? "All changes saved" : "Pending changes will flush before submit"}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Latest Visible Tests</span>
+                <span
+                  className={`font-mono ${
+                    latestRun?.status === "PASSED" ? "text-emerald-400" : "text-amber-300"
+                  }`}
+                >
+                  {latestRun
+                    ? `${latestRun.status} (${latestRun.passedCount}/${latestRun.totalCount})`
+                    : "Not run yet"}
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                data-testid="cancel-submit-btn"
+                disabled={submitting}
+                onClick={() => setShowSubmitConfirm(false)}
+                className="rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 px-3.5 py-2 text-xs font-medium cursor-pointer"
+              >
+                Keep Editing
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-submit-btn"
+                disabled={submitting}
+                onClick={() => {
+                  setShowSubmitConfirm(false);
+                  void handleSubmitInterview();
+                }}
+                style={{ backgroundColor: brand.primaryColor }}
+                className="rounded-lg hover:opacity-95 disabled:opacity-50 text-white px-4 py-2 text-xs font-medium cursor-pointer"
+              >
+                {submitting ? "Submitting..." : "Confirm & Submit"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

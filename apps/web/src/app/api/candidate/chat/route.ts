@@ -16,6 +16,9 @@ import { appendTimelineEvent } from "@/lib/event-bus";
 import { prisma } from "@/lib/prisma";
 import {
   checkAndEnforceTimeout,
+  claimChatTurnLease,
+  releaseChatTurnLease,
+  renewChatTurnLease,
   requireCandidateSession,
   toRuntimeModelConfig,
 } from "@/lib/session-service";
@@ -125,7 +128,7 @@ export async function POST(req: Request) {
   const auth = await requireCandidateSession();
   if ("error" in auth) return auth.error;
 
-  // Synchronous mutex BEFORE any async DB calls prevents concurrent turn races
+  // Synchronous local mutex BEFORE any async DB calls prevents same-pod concurrent turn races
   const turnLockToken = tryAcquireInFlightSlot(auth.session.id);
   if (!turnLockToken) {
     return Response.json(
@@ -135,7 +138,22 @@ export async function POST(req: Request) {
   }
 
   let delegatedLockToStream = false;
+  let dbLeaseAcquired = false;
+  let leaseRenewer: ReturnType<typeof setInterval> | null = null;
   try {
+    // Cross-pod atomic DB lease prevents concurrent turns across multiple Kubernetes replicas
+    dbLeaseAcquired = await claimChatTurnLease(auth.session.id, turnLockToken);
+    if (!dbLeaseAcquired) {
+      return Response.json(
+        { error: "An AI response is already streaming for this session. Please wait for it to finish." },
+        { status: 409 }
+      );
+    }
+    // Renew lease every 30s while LLM call is active so slow responses never allow concurrent turns
+    leaseRenewer = setInterval(() => {
+      void renewChatTurnLease(auth.session.id, turnLockToken);
+    }, 30_000);
+
   const latest = await checkAndEnforceTimeout(auth.session.id);
   if (!latest || latest.status !== "ACTIVE") {
     return Response.json({ error: "Interview session is not active." }, { status: 409 });
@@ -464,7 +482,9 @@ export async function POST(req: Request) {
           finishActiveTurn(latest.id, { error: safeMsg });
           send("error", { message: safeMsg });
         } finally {
+          if (leaseRenewer) clearInterval(leaseRenewer);
           releaseInFlightSlot(latest.id, turnLockToken);
+          await releaseChatTurnLease(latest.id, turnLockToken);
           try {
             controller.close();
           } catch {
@@ -493,7 +513,11 @@ export async function POST(req: Request) {
   }
   } finally {
     if (!delegatedLockToStream) {
+      if (leaseRenewer) clearInterval(leaseRenewer);
       releaseInFlightSlot(auth.session.id, turnLockToken);
+      if (dbLeaseAcquired) {
+        await releaseChatTurnLease(auth.session.id, turnLockToken);
+      }
     }
   }
 }

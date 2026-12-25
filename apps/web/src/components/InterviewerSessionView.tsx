@@ -160,7 +160,84 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
 
   const [selectedSnapshotIdx, setSelectedSnapshotIdx] = useState<number | null>(null);
   const [selectedFilePath, setSelectedFilePath] = useState<string>("");
+  const [highlightedLine, setHighlightedLine] = useState<number | null>(null);
+  const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
+  const [highlightedChatId, setHighlightedChatId] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
+
+  const handleJumpToEvidence = useCallback(
+    (ref: string) => {
+      if (!session) return;
+      const trimmed = ref.trim();
+      const fileMatch = /^file:([^:]+)(?::L(\d+)(?:-L?\d+)?)?$/.exec(trimmed);
+      if (fileMatch) {
+        const targetPath = fileMatch[1];
+        const lineNum = fileMatch[2] ? Number(fileMatch[2]) : 1;
+        // Prefer the frozen SUBMIT snapshot so line numbers match exact evaluated submission
+        let submitIdx = -1;
+        for (let idx = session.snapshots.length - 1; idx >= 0; idx--) {
+          if (session.snapshots[idx].trigger === "SUBMIT") {
+            submitIdx = idx;
+            break;
+          }
+        }
+        setFollowCandidate(false);
+        setSelectedSnapshotIdx(submitIdx >= 0 ? submitIdx : null);
+        setSelectedFilePath(targetPath);
+        setHighlightedLine(lineNum);
+        setHighlightedRunId(null);
+        setHighlightedChatId(null);
+        setActiveTab("live");
+        setControlFeedback(`Jumped to evidence ${trimmed}`);
+        setTimeout(() => setControlFeedback(null), 3500);
+        return;
+      }
+
+      const runMatch = /^run:(.+)$/.exec(trimmed);
+      if (runMatch) {
+        const key = runMatch[1];
+        const matchedRun = session.runs.find(
+          (r) => r.id === key || `#${r.seq}` === key || String(r.seq) === key
+        );
+        if (matchedRun) {
+          setHighlightedRunId(matchedRun.id);
+          setHighlightedChatId(null);
+          setHighlightedLine(null);
+          setActiveTab("live");
+          setControlFeedback(`Jumped to evidence ${trimmed}`);
+          setTimeout(() => {
+            document
+              .getElementById(`console-run-${matchedRun.id}`)
+              ?.scrollIntoView({ behavior: "smooth", block: "center" });
+          }, 80);
+          setTimeout(() => setControlFeedback(null), 3500);
+        }
+        return;
+      }
+
+      const chatMatch = /^chat:(.+)$/.exec(trimmed);
+      if (chatMatch) {
+        const key = chatMatch[1];
+        const matchedChat = session.aiMessages.find(
+          (m) => m.id === key || `#${m.seq}` === key || String(m.seq) === key
+        );
+        if (matchedChat) {
+          setHighlightedChatId(matchedChat.id);
+          setHighlightedRunId(null);
+          setHighlightedLine(null);
+          setActiveTab("live");
+          setControlFeedback(`Jumped to evidence ${trimmed}`);
+          setTimeout(() => {
+            document
+              .getElementById(`console-chat-${matchedChat.id}`)
+              ?.scrollIntoView({ behavior: "smooth", block: "center" });
+          }, 80);
+          setTimeout(() => setControlFeedback(null), 3500);
+        }
+      }
+    },
+    [session]
+  );
 
   const [noteText, setNoteText] = useState("");
   const [noteDim, setNoteDim] = useState("");
@@ -216,6 +293,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
       session?.candidateActiveFile &&
       session.files.some((f) => f.path === session.candidateActiveFile)
     ) {
+      setHighlightedLine(null);
       setSelectedFilePath(session.candidateActiveFile);
     }
   }, [followCandidate, selectedSnapshotIdx, session?.candidateActiveFile, session?.files]);
@@ -731,9 +809,10 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
               <div className="flex items-center gap-2">
                 <select
                   value={selectedSnapshotIdx === null ? "live" : String(selectedSnapshotIdx)}
-                  onChange={(e) =>
-                    setSelectedSnapshotIdx(e.target.value === "live" ? null : Number(e.target.value))
-                  }
+                  onChange={(e) => {
+                    setHighlightedLine(null);
+                    setSelectedSnapshotIdx(e.target.value === "live" ? null : Number(e.target.value));
+                  }}
                   className="rounded border border-slate-300 bg-white px-2 py-1 text-xs"
                 >
                   <option value="live">Live Current Code</option>
@@ -748,6 +827,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                   value={displayedFile?.path || ""}
                   onChange={(e) => {
                     setFollowCandidate(false);
+                    setHighlightedLine(null);
                     setSelectedFilePath(e.target.value);
                   }}
                   className="rounded border border-slate-300 bg-white px-2 py-1 text-xs font-mono"
@@ -764,8 +844,10 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
             <div className="h-[460px]">
               {displayedFile && (
                 <CodeEditor
+                  filePath={displayedFile.path}
                   value={displayedFile.content}
                   language={session.problemSnapshot.language}
+                  highlightLine={highlightedLine}
                   readOnly
                   testId="console-code-viewer"
                 />
@@ -794,10 +876,13 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                   session.aiMessages.map((m) => (
                     <div
                       key={m.id}
-                      className={`rounded-lg p-2.5 border ${
-                        m.role === "USER"
-                          ? "bg-indigo-50/70 border-indigo-200"
-                          : "bg-slate-50 border-slate-200"
+                      id={`console-chat-${m.id}`}
+                      className={`rounded-lg p-2.5 border transition ${
+                        highlightedChatId === m.id
+                          ? "bg-amber-50 border-amber-400 ring-2 ring-amber-300/60"
+                          : m.role === "USER"
+                            ? "bg-indigo-50/70 border-indigo-200"
+                            : "bg-slate-50 border-slate-200"
                       }`}
                     >
                       <div className="flex items-center justify-between text-[10px] text-slate-500 mb-1">
@@ -849,7 +934,13 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                   <div className="text-slate-400 text-center py-6">No test runs recorded yet.</div>
                 ) : (
                   session.runs.map((r) => (
-                    <div key={r.id} className="p-3 flex items-center justify-between">
+                    <div
+                      key={r.id}
+                      id={`console-run-${r.id}`}
+                      className={`p-3 flex items-center justify-between transition ${
+                        highlightedRunId === r.id ? "bg-amber-50 ring-1 ring-inset ring-amber-400" : ""
+                      }`}
+                    >
                       <div className="flex items-center gap-2">
                         {r.status === "PASSED" ? (
                           <CheckCircle2 className="h-4 w-4 text-emerald-600" />
@@ -1142,14 +1233,31 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                         )}
                         {aiDim && aiDim.evidenceRefs.length > 0 && (
                           <div className="flex flex-wrap gap-1.5">
-                            {aiDim.evidenceRefs.map((ref, idx) => (
-                              <span
-                                key={idx}
-                                className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-[10px] text-slate-700"
-                              >
-                                {ref}
-                              </span>
-                            ))}
+                            {aiDim.evidenceRefs.map((ref, idx) => {
+                              const isJumpable =
+                                ref.startsWith("file:") ||
+                                ref.startsWith("run:") ||
+                                ref.startsWith("chat:");
+                              return isJumpable ? (
+                                <button
+                                  key={idx}
+                                  type="button"
+                                  data-testid="evidence-ref-btn"
+                                  onClick={() => handleJumpToEvidence(ref)}
+                                  title="Click to jump directly to this evidence in Replay view"
+                                  className="px-2 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 font-mono text-[10px] text-indigo-700 cursor-pointer transition"
+                                >
+                                  ↗ {ref}
+                                </button>
+                              ) : (
+                                <span
+                                  key={idx}
+                                  className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-[10px] text-slate-700"
+                                >
+                                  {ref}
+                                </span>
+                              );
+                            })}
                           </div>
                         )}
                       </div>

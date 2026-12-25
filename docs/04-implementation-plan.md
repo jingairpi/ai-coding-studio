@@ -7,24 +7,24 @@
 
 ## 1. 按依赖排序的交付工作流
 
-每个工作流仅保留必要交付物、前置依赖与验收出口，保持单组织单实例极简架构，不引入未经容量验证的分布式组件。
+每个工作流仅保留必要交付物、前置依赖与验收出口，兼顾本地轻量运行与云端 Kubernetes 多副本部署，不引入 Redis/Kafka 等多余中间件。
 
 | 顺序 | 工作流 | 前置依赖 | 核心交付物（涉及模块） | 验收出口 |
 | :---: | :--- | :--- | :--- | :--- |
-| **1** | **领域契约与数据模型** | 无 | `packages/shared`（Zod Schema、可选 `phaseId`、基础维度约束、冻结模型配置、状态机、适用性过滤与归一化计分、行级 Diff 与安全校验）+ `apps/web/prisma/schema.prisma`（含 `evaluationEpoch`、`consentAcceptedAt`、可空 `aiWeightedScore`） | `npm test -w @ais/shared` 全绿；覆盖 AC-08/AC-10 领域规则 |
-| **2** | **会话生命周期、冻结与实时一致性** | 1 | `apps/web` 会话 API（对象级归属校验与私人笔记隔离）、`freezeSubmissionAndCreateSnapshot()` 单事务提交冻结、单事务 `appendTimelineEvent`、SSE 初次补齐缓冲、易失在线态与 `BINDING_RESET` 通道、`DECIDED` 全动作 `409` 与原子恢复、`ADMIN` 删除、单实例启动恢复 | `apps/web/test/security-dto.test.ts` 全绿；覆盖 AC-01 至 AC-04 主路径 |
-| **3** | **代码沙箱与 AI 编排** | 1 | `packages/sandbox`（生产默认 Docker Fail-Closed、`SANDBOX_REQUIRE_DOCKER=true` 无例外强隔离、超时 `docker rm -f` 强杀容器、退出码 `137` 归类为 `TIMEOUT` 并在 `stderr` 头部注明资源限制、`125/126/127` 归类为 `UNAVAILABLE`、每轮随机 Nonce、Python/TS/Go 零模糊回退精准单测匹配）+ `packages/ai`（AES-256-GCM、流式上下文与独立窗口压缩、诊断脱敏）+ `turn-store.ts` 同步互斥 + 输入输出联合预算钳位与冻结模型参数 | `npm test -w @ais/sandbox`、`npm test -w @ais/ai` 全绿；覆盖 Python/TS 精确与零匹配、Fail-Closed 及诊断脱敏 |
-| **4** | **混合评估、人工兜底与决策锁定** | 2、3 | `runEvaluationPipeline()`（严格读取 `SUBMIT` 快照、阶段适用性过滤、零适用隐藏测试不回退、沙箱不可用转 `EVALUATION_FAILED`、单事务 `evaluationEpoch` 写回与重提补触发）+ `verifyEvidenceRefs()`（快照行号核验与禁止仅 `metric:` 计分）+ `decision/route.ts` 单事务原子锁定与 `EVALUATION_FAILED` 人工兜底 | 覆盖 AC-08、AC-10 领域及评估流水线规则 |
-| **5** | **前端工作台、离线导出、分析与端到端验证** | 2、3、4 | 三角色 UI（Monaco 内联 Diff、Follow Candidate、品牌定制页、评估失败人工评分表单）、带 CSP 与 `onerror` 徽标降级的离线 HTML 导出器、按用例聚合的隐藏通过率与统一口径分析看板、题库 `hiddenTestPhases` 同步、Playwright 多角色端到端验证 | `npm run build && npm run test:e2e` 全绿；覆盖全旅程主路径 |
+| **1** | **领域契约与数据模型** | 无 | `packages/shared`（Zod Schema、可选 `phaseId`、基础维度约束、冻结模型配置、状态机、适用性过滤与归一化计分、行级 Diff 与安全校验）+ `apps/web/prisma/schema.prisma`（含 `evaluationEpoch`、`evaluationLeaseUntil`、`activeChatTurnToken/ExpiresAt`、`consentAcceptedAt`、可空 `aiWeightedScore`）+ `scripts/prisma-prepare.mjs` 双库切换脚本 | `npm test -w @ais/shared` 全绿；覆盖 AC-08/AC-10 领域规则 |
+| **2** | **多用户管理、会话生命周期与跨副本一致性** | 1 | `/admin/users` 与 `/api/admin/users` 团队管理、`/api/health` 探针、`apps/web` 会话 API（对象级归属校验与私人笔记隔离）、`freezeSubmissionAndCreateSnapshot()` 单事务提交冻结、单事务 `appendTimelineEvent`、SSE 初次补齐缓冲与跨副本绑定/在线态同步、数据库原子租约跨副本评估恢复 | `apps/web/test/security-dto.test.ts` 全绿；覆盖 AC-01 至 AC-04 与 AC-11 主路径 |
+| **3** | **多模式代码沙箱（K8s Pod / Docker / 本地）与 AI 编排** | 1 | `packages/sandbox`（K8s 临时沙箱 Pod 执行器 `k8s-executor.ts`、Docker Fail-Closed、退出码 `137` 归类 `TIMEOUT`、`125/126/127` 与 K8s 镜像/调度故障归类 `UNAVAILABLE`、每轮随机 Nonce、Python/TS/Go 精准单测匹配）+ `packages/ai`（AES-256-GCM、流式上下文压缩、诊断脱敏）+ 进程内+DB 租约双层互斥 | `npm test -w @ais/sandbox`、`npm test -w @ais/ai` 全绿；覆盖 Mock K8s API、Python/TS 精准匹配、Fail-Closed 与脱敏 |
+| **4** | **混合评估、人工兜底与决策锁定** | 2、3 | `runEvaluationPipeline()`（严格读取 `SUBMIT` 快照、租约保护、阶段适用性过滤、零适用隐藏测试不回退、沙箱不可用转 `EVALUATION_FAILED`、单事务 `evaluationEpoch` 写回）+ `verifyEvidenceRefs()`（快照行号核验与禁止仅 `metric:` 计分）+ `decision/route.ts` 单事务原子锁定与 `EVALUATION_FAILED` 人工兜底 | 覆盖 AC-08、AC-10 领域及评估流水线规则 |
+| **5** | **前端体验打磨、云原生交付与端到端验证** | 2、3、4 | 三角色 UI（可拖拽分栏 IDE、提交确认弹窗、安全 Markdown 渲染、证据引用一键跳转、Monaco 内联 Diff、Follow Candidate、团队与品牌管理）、`Dockerfile`、`docker-compose.yml`、`deploy/k8s/` 全套清单（含 `ais-sandbox` Deny-All `NetworkPolicy`、最小权限 RBAC、多副本 Deployment/HPA/Ingress）、离线 HTML 导出器、Playwright 多角色与并发双会话 E2E 验证、新版 Demo GIF/MP4 | `npm run build && npm run test:e2e` 全绿；覆盖全旅程与并发多会话主路径 |
 
 ---
 
 ## 2. 数据库迁移、兼容性与回退策略
 - **本地开发（SQLite，当前已验证）**：使用 `npm run db:push` 同步 Schema，配合 `npm run db:seed` 初始化本地开发数据。
-- **生产部署（PostgreSQL，上线前必须执行初始化与冒烟）**：当前仓库仅默认配置 SQLite 且未预置 PostgreSQL 迁移目录。正式部署 PostgreSQL 时按以下步骤执行：
-  1. 在**开发/预发 PostgreSQL 实例**上将 `apps/web/prisma/schema.prisma` 的 `provider` 设为 `"postgresql"`，运行 `npx prisma migrate dev --name init` 生成版本化基线迁移文件并提交至仓库（严禁对生产数据库运行 `migrate dev`）。
-  2. 在**生产 PostgreSQL 实例**先完成数据库备份，再执行 `npx prisma migrate deploy` 应用版本化迁移。
-  3. 在目标 PostgreSQL 实例上运行 `npm test` 与关键接口冒烟验证。
+- **生产部署（PostgreSQL + K8s / Docker Compose）**：仓库通过 `scripts/prisma-prepare.mjs`（或在容器构建时 `PRISMA_PROVIDER=postgresql`）切换 PostgreSQL 数据源：
+  1. 在**开发/预发 PostgreSQL 实例**上执行 `PRISMA_PROVIDER=postgresql node scripts/prisma-prepare.mjs` 并运行 `npx prisma migrate dev --name init` 生成版本化基线迁移文件提交至仓库（严禁对生产数据库运行 `migrate dev`）。
+  2. 在**生产 PostgreSQL 实例**先完成数据库备份，再执行 `npx prisma migrate deploy`（或通过 `deploy/k8s/` 初始化任务）应用迁移。
+  3. 部署 `deploy/k8s/` 清单（含 `ais-sandbox` Deny-All `NetworkPolicy`）并在目标集群上运行 `/api/health` 与三语言沙箱 Pod 冒烟验证。
 - **兼容性与回滚**：后续表结构演进优先采用可空或带默认值的新增列，应用回退时保留兼容列；涉及不可逆变更时按发布前备份恢复并核对会话与报告完整性。
 
 ---

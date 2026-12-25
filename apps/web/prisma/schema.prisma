@@ -98,6 +98,9 @@ model InterviewSession {
   consentAcceptedAt      DateTime?
   status                 String    @default("SCHEDULED")
   evaluationEpoch        Int       @default(0)
+  evaluationLeaseUntil   DateTime?
+  activeChatTurnToken    String?
+  activeChatTurnExpiresAt DateTime?
   problemId              String
   interviewerId          String
   codingModelId          String

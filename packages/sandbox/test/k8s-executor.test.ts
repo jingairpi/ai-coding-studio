@@ -1,0 +1,379 @@
+import http from "node:http";
+import { afterEach, describe, expect, it } from "vitest";
+import { buildTarBuffer, executeInSandbox } from "../src/index.ts";
+
+interface MockK8sBehavior {
+  onPodGet?: (podName: string, pollCount: number) => { status?: number; body: Record<string, unknown> };
+  onPodLogs?: (podName: string, runnerMarker: string | null) => { status?: number; body: string };
+}
+
+async function startMockK8sServer(behavior: MockK8sBehavior) {
+  const createdConfigMaps: Array<{ name: string; tarBase64: string }> = [];
+  const createdPods: Array<{ name: string; spec: Record<string, unknown> }> = [];
+  const deletedResources: string[] = [];
+  const pollCounts = new Map<string, number>();
+
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const bodyStr = Buffer.concat(chunks).toString("utf8");
+      const url = new URL(req.url || "/", "http://127.0.0.1");
+      const method = req.method || "GET";
+
+      if (method === "POST" && url.pathname.endsWith("/configmaps")) {
+        const parsed = JSON.parse(bodyStr);
+        createdConfigMaps.push({
+          name: parsed.metadata.name,
+          tarBase64: parsed.binaryData["workspace.tar"],
+        });
+        res.writeHead(201, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(parsed));
+        return;
+      }
+
+      if (method === "POST" && url.pathname.endsWith("/pods")) {
+        const parsed = JSON.parse(bodyStr);
+        createdPods.push({ name: parsed.metadata.name, spec: parsed.spec });
+        res.writeHead(201, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(parsed));
+        return;
+      }
+
+      const logMatch = /\/pods\/([^/]+)\/log$/.exec(url.pathname);
+      if (method === "GET" && logMatch) {
+        const podName = decodeURIComponent(logMatch[1]);
+        const cm = createdConfigMaps.find((c) => c.name === podName);
+        const tarText = cm ? Buffer.from(cm.tarBase64, "base64").toString("utf8") : "";
+        const markerMatch = /__AIS_RESULT_[a-f0-9]{16}__:/.exec(tarText);
+        const logRes = behavior.onPodLogs
+          ? behavior.onPodLogs(podName, markerMatch ? markerMatch[0] : null)
+          : { status: 200, body: "" };
+        res.writeHead(logRes.status ?? 200, { "Content-Type": "text/plain" });
+        res.end(logRes.body);
+        return;
+      }
+
+      const podMatch = /\/pods\/([^/]+)$/.exec(url.pathname);
+      if (method === "GET" && podMatch) {
+        const podName = decodeURIComponent(podMatch[1]);
+        const count = (pollCounts.get(podName) ?? 0) + 1;
+        pollCounts.set(podName, count);
+        const podRes = behavior.onPodGet
+          ? behavior.onPodGet(podName, count)
+          : {
+              status: 200,
+              body: {
+                status: {
+                  phase: "Succeeded",
+                  containerStatuses: [{ state: { terminated: { exitCode: 0 } } }],
+                },
+              },
+            };
+        res.writeHead(podRes.status ?? 200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(podRes.body));
+        return;
+      }
+
+      if (method === "DELETE") {
+        deletedResources.push(url.pathname);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "Success" }));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end("not found");
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  return {
+    apiUrl: `http://127.0.0.1:${port}`,
+    createdConfigMaps,
+    createdPods,
+    deletedResources,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
+  const prevApiUrl = process.env.K8S_API_URL;
+  const prevToken = process.env.K8S_BEARER_TOKEN;
+  const prevNs = process.env.K8S_SANDBOX_NAMESPACE;
+  const prevStartup = process.env.K8S_SANDBOX_STARTUP_TIMEOUT_MS;
+
+  afterEach(() => {
+    if (prevApiUrl === undefined) delete process.env.K8S_API_URL;
+    else process.env.K8S_API_URL = prevApiUrl;
+    if (prevToken === undefined) delete process.env.K8S_BEARER_TOKEN;
+    else process.env.K8S_BEARER_TOKEN = prevToken;
+    if (prevNs === undefined) delete process.env.K8S_SANDBOX_NAMESPACE;
+    else process.env.K8S_SANDBOX_NAMESPACE = prevNs;
+    if (prevStartup === undefined) delete process.env.K8S_SANDBOX_STARTUP_TIMEOUT_MS;
+    else process.env.K8S_SANDBOX_STARTUP_TIMEOUT_MS = prevStartup;
+  });
+
+  it("packs nested files and long (>100 byte) paths via POSIX PAX extended header without truncation", () => {
+    const longFilename = `${"very_long_module_name_".repeat(5)}solution.py`;
+    expect(longFilename.length).toBeGreaterThan(100);
+    const tar = buildTarBuffer([
+      { path: "src/app.py", content: "print('ok')\n" },
+      { path: longFilename, content: "x = 1\n" },
+    ]);
+    expect(tar.length % 512).toBe(0);
+    const asText = tar.toString("utf8");
+    expect(asText).toContain("src/app.py");
+    expect(asText).toContain(`path=${longFilename}\n`);
+  });
+
+  it("runs hardened Pod with Pod name independent of result nonce, preserves tail marker in >64KB logs, and cleans up", async () => {
+    let observedMarker: string | null = null;
+    const mock = await startMockK8sServer({
+      onPodGet: () => ({
+        body: {
+          status: {
+            phase: "Succeeded",
+            containerStatuses: [{ state: { terminated: { exitCode: 0, reason: "Completed" } } }],
+          },
+        },
+      }),
+      onPodLogs: (_podName, marker) => {
+        observedMarker = marker;
+        const noisyPrefix = "verbose debug line\n".repeat(5000); // > 90 KB
+        return {
+          body: `${noisyPrefix}${marker}${JSON.stringify({
+            passed: 2,
+            total: 2,
+            cases: [
+              { name: "test_a", passed: true },
+              { name: "test_b", passed: true },
+            ],
+          })}\n`,
+        };
+      },
+    });
+
+    try {
+      process.env.K8S_API_URL = mock.apiUrl;
+      process.env.K8S_BEARER_TOKEN = "test-sa-token";
+      process.env.K8S_SANDBOX_NAMESPACE = "ais-sandbox";
+
+      const result = await executeInSandbox({
+        language: "python",
+        mode: "k8s",
+        workspaceFiles: [{ path: "solution.py", content: "def add(a, b): return a + b\n", readOnly: false }],
+        testFiles: [{ path: "test_solution.py", content: "import unittest\n", readOnly: true }],
+      });
+
+      expect(result.sandboxMode).toBe("K8S_POD");
+      expect(result.status).toBe("PASSED");
+      expect(result.passedCount).toBe(2);
+      expect(result.totalCount).toBe(2);
+
+      // Pod name must NOT leak the result marker nonce (which candidate code could read via os.hostname())
+      expect(mock.createdPods).toHaveLength(1);
+      expect(observedMarker).toBeTruthy();
+      const nonce = observedMarker!.replace("__AIS_RESULT_", "").replace("__:", "");
+      expect(mock.createdPods[0].name).not.toContain(nonce);
+
+      const podSpec = mock.createdPods[0].spec as {
+        automountServiceAccountToken: boolean;
+        restartPolicy: string;
+        securityContext: { runAsNonRoot: boolean };
+        containers: Array<{
+          securityContext: { readOnlyRootFilesystem: boolean; allowPrivilegeEscalation: boolean };
+        }>;
+      };
+      expect(podSpec.automountServiceAccountToken).toBe(false);
+      expect(podSpec.restartPolicy).toBe("Never");
+      expect(podSpec.securityContext.runAsNonRoot).toBe(true);
+      expect(podSpec.containers[0].securityContext.readOnlyRootFilesystem).toBe(true);
+      expect(podSpec.containers[0].securityContext.allowPrivilegeEscalation).toBe(false);
+
+      expect(mock.deletedResources.some((p) => p.includes("/pods/ais-run-"))).toBe(true);
+      expect(mock.deletedResources.some((p) => p.includes("/configmaps/ais-run-"))).toBe(true);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("classifies OOMKilled / exit code 137 as TIMEOUT with resource-limit notice", async () => {
+    const mock = await startMockK8sServer({
+      onPodGet: () => ({
+        body: {
+          status: {
+            phase: "Failed",
+            containerStatuses: [{ state: { terminated: { exitCode: 137, reason: "OOMKilled" } } }],
+          },
+        },
+      }),
+      onPodLogs: () => ({ body: "allocating 1GB..." }),
+    });
+
+    try {
+      process.env.K8S_API_URL = mock.apiUrl;
+      const result = await executeInSandbox({
+        language: "python",
+        mode: "k8s",
+        workspaceFiles: [{ path: "solution.py", content: "x = 'a' * (10**9)\n", readOnly: false }],
+        testFiles: [{ path: "test_solution.py", content: "", readOnly: true }],
+      });
+
+      expect(result.status).toBe("TIMEOUT");
+      expect(result.exitCode).toBe(137);
+      expect(result.stderr).toContain("memory/resource limit");
+      expect(result.stderr).toContain("allocating 1GB...");
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("classifies unschedulable Pending, ImagePullBackOff, HTTP 503 poll errors, and log-fetch errors as UNAVAILABLE", async () => {
+    const cases: Array<{ name: string; behavior: MockK8sBehavior }> = [
+      {
+        name: "Unschedulable Pending",
+        behavior: {
+          onPodGet: () => ({
+            body: {
+              status: {
+                phase: "Pending",
+                conditions: [
+                  {
+                    type: "PodScheduled",
+                    status: "False",
+                    reason: "Unschedulable",
+                    message: "0/3 nodes available: insufficient cpu",
+                  },
+                ],
+              },
+            },
+          }),
+        },
+      },
+      {
+        name: "ImagePullBackOff",
+        behavior: {
+          onPodGet: () => ({
+            body: {
+              status: {
+                phase: "Pending",
+                containerStatuses: [
+                  { state: { waiting: { reason: "ImagePullBackOff", message: "pull backoff" } } },
+                ],
+              },
+            },
+          }),
+        },
+      },
+      {
+        name: "HTTP 503 during poll",
+        behavior: {
+          onPodGet: () => ({ status: 503, body: { message: "apiserver overloaded" } }),
+        },
+      },
+      {
+        name: "Failed /log retrieval",
+        behavior: {
+          onPodGet: () => ({
+            body: {
+              status: {
+                phase: "Succeeded",
+                containerStatuses: [{ state: { terminated: { exitCode: 0 } } }],
+              },
+            },
+          }),
+          onPodLogs: () => ({ status: 500, body: "kubelet unavailable" }),
+        },
+      },
+    ];
+
+    for (const c of cases) {
+      const mock = await startMockK8sServer(c.behavior);
+      try {
+        process.env.K8S_API_URL = mock.apiUrl;
+        process.env.K8S_SANDBOX_STARTUP_TIMEOUT_MS = "400";
+        const result = await executeInSandbox({
+          language: "python",
+          mode: "k8s",
+          timeoutMs: 400,
+          workspaceFiles: [{ path: "solution.py", content: "pass\n", readOnly: false }],
+          testFiles: [{ path: "test_solution.py", content: "", readOnly: true }],
+        });
+        expect(result.status, c.name).toBe("UNAVAILABLE");
+        expect(mock.deletedResources.length, c.name).toBe(2);
+      } finally {
+        await mock.close();
+      }
+    }
+  });
+
+  it("enforces execution timeout on a Running pod and deletes both Pod and ConfigMap", async () => {
+    const mock = await startMockK8sServer({
+      onPodGet: () => ({
+        body: {
+          status: {
+            phase: "Running",
+            containerStatuses: [{ state: { running: { startedAt: new Date().toISOString() } } }],
+          },
+        },
+      }),
+      onPodLogs: () => ({ body: "infinite loop..." }),
+    });
+
+    try {
+      process.env.K8S_API_URL = mock.apiUrl;
+      const result = await executeInSandbox({
+        language: "python",
+        mode: "k8s",
+        timeoutMs: 250,
+        workspaceFiles: [{ path: "solution.py", content: "while True: pass\n", readOnly: false }],
+        testFiles: [{ path: "test_solution.py", content: "", readOnly: true }],
+      });
+
+      expect(result.status).toBe("TIMEOUT");
+      expect(result.exitCode).toBe(124);
+      expect(mock.deletedResources.some((p) => p.includes("/pods/ais-run-"))).toBe(true);
+      expect(mock.deletedResources.some((p) => p.includes("/configmaps/ais-run-"))).toBe(true);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("rejects forged result markers", async () => {
+    const mock = await startMockK8sServer({
+      onPodGet: () => ({
+        body: {
+          status: {
+            phase: "Succeeded",
+            containerStatuses: [{ state: { terminated: { exitCode: 0 } } }],
+          },
+        },
+      }),
+      onPodLogs: () => ({
+        body: `__AIS_RESULT_0000000000000000__:${JSON.stringify({
+          passed: 99,
+          total: 99,
+          cases: [{ name: "forged", passed: true }],
+        })}\n`,
+      }),
+    });
+
+    try {
+      process.env.K8S_API_URL = mock.apiUrl;
+      const result = await executeInSandbox({
+        language: "python",
+        mode: "k8s",
+        workspaceFiles: [{ path: "solution.py", content: "pass\n", readOnly: false }],
+        testFiles: [{ path: "test_solution.py", content: "", readOnly: true }],
+      });
+
+      expect(result.status).toBe("ERROR");
+      expect(result.passedCount).toBe(0);
+    } finally {
+      await mock.close();
+    }
+  });
+});

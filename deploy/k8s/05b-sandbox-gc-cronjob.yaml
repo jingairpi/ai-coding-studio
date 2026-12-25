@@ -1,0 +1,111 @@
+# Garbage-collects any orphaned sandbox Pods & ConfigMaps (including hidden test bundles)
+# older than 10 minutes in ais-sandbox in case a web replica died before its finally cleanup ran.
+# Runs in the ai-coding-studio namespace (not ais-sandbox) so ais-sandbox's deny-all NetworkPolicy
+# does not block the GC Job's Kubernetes API calls, using a least-privilege cross-namespace RoleBinding.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sandbox-gc
+  namespace: ai-coding-studio
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sandbox-gc-role
+  namespace: ais-sandbox
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "configmaps"]
+    verbs: ["list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sandbox-gc-binding
+  namespace: ais-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: sandbox-gc
+    namespace: ai-coding-studio
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sandbox-gc-role
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: ais-sandbox-gc
+  namespace: ai-coding-studio
+spec:
+  schedule: "*/10 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 300
+      template:
+        spec:
+          serviceAccountName: sandbox-gc
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: gc
+              image: node:22-alpine
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              command:
+                - node
+                - -e
+                - |
+                  const fs = require("fs");
+                  const https = require("https");
+                  const token = fs.readFileSync("/var/run/secrets/kubernetes.io/serviceaccount/token", "utf8").trim();
+                  const ca = fs.readFileSync("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt", "utf8");
+                  const host = process.env.KUBERNETES_SERVICE_HOST;
+                  const port = process.env.KUBERNETES_SERVICE_PORT_HTTPS || "443";
+                  const ns = "ais-sandbox";
+                  const cutoff = Date.now() - 10 * 60 * 1000;
+                  function req(method, path) {
+                    return new Promise((res, rej) => {
+                      const r = https.request({ hostname: host, port, path, method, ca, headers: { Authorization: "Bearer " + token } }, (resp) => {
+                        let b = "";
+                        resp.on("data", (d) => b += d);
+                        resp.on("end", () => {
+                          if (!resp.statusCode || resp.statusCode < 200 || resp.statusCode >= 300) {
+                            return rej(new Error(`HTTP ${resp.statusCode} on ${method} ${path}: ${b.slice(0, 200)}`));
+                          }
+                          res(b);
+                        });
+                      });
+                      r.on("error", rej);
+                      r.end();
+                    });
+                  }
+                  (async () => {
+                    for (const kind of ["pods", "configmaps"]) {
+                      const list = JSON.parse(await req("GET", `/api/v1/namespaces/${ns}/${kind}?labelSelector=ais.run/managed%3Dtrue`));
+                      for (const item of list.items || []) {
+                        const created = Date.parse(item.metadata?.creationTimestamp || "");
+                        if (created && created < cutoff) {
+                          await req("DELETE", `/api/v1/namespaces/${ns}/${kind}/${encodeURIComponent(item.metadata.name)}`);
+                        }
+                      }
+                    }
+                  })().catch((e) => { console.error(e); process.exit(1); });
+              resources:
+                requests:
+                  cpu: 25m
+                  memory: 32Mi
+                limits:
+                  cpu: 100m
+                  memory: 64Mi
