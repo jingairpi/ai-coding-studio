@@ -7,6 +7,9 @@ export const dynamic = "force-dynamic";
 const ALLOWED_CANDIDATE_EVENTS = new Set([
   "TIME_EXTENDED",
   "FOLLOWUP_SENT",
+  "PHASE_REVEALED",
+  "INTERVIEW_ENDED",
+  "INTERVIEW_RESUMED",
   "STATUS_CHANGED",
 ]);
 

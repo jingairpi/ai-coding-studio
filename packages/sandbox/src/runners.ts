@@ -49,11 +49,26 @@ class AisTestResult(unittest.TestResult):
             "error": self._exc_info_to_string(err, test),
         })
 
+def _flatten_tests(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from _flatten_tests(item)
+        else:
+            yield item
+
 def main():
     sys.path.insert(0, os.getcwd())
     loader = unittest.TestLoader()
     target_dir = "tests" if os.path.isdir("tests") else "."
-    suite = loader.discover(start_dir=target_dir, pattern="test_*.py")
+    discovered = loader.discover(start_dir=target_dir, pattern="test_*.py")
+    test_filter = os.environ.get("AIS_TEST_FILTER", "").strip().lower()
+    if test_filter:
+        suite = unittest.TestSuite()
+        for t in _flatten_tests(discovered):
+            if test_filter in t.id().lower():
+                suite.addTest(t)
+    else:
+        suite = discovered
     result = AisTestResult()
     suite.run(result)
     passed = sum(1 for c in result.cases if c["passed"])
@@ -92,8 +107,13 @@ function collectTestFiles(dir) {
 
 const files = collectTestFiles(path.join(process.cwd(), "tests"));
 const cases = [];
+const rawFilter = (process.env.AIS_TEST_FILTER || "").trim();
+const escapedFilter = rawFilter.replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&");
+const runOpts = escapedFilter
+  ? { files, testNamePatterns: [new RegExp(escapedFilter, "i")] }
+  : { files };
 
-const stream = run({ files });
+const stream = run(runOpts);
 for await (const event of stream) {
   if (event.type === "test:pass") {
     if (event.data.nesting === 0 && event.data.name) {

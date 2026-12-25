@@ -4,7 +4,11 @@ import {
   parseJsonWithSchema,
   ProblemSnapshotSchema,
 } from "@ais/shared";
-import { runCodingAssistant } from "@ais/ai";
+import {
+  mentionsTestOutput,
+  runCodingAssistant,
+  streamCodingAssistant,
+} from "@ais/ai";
 import { appendTimelineEvent } from "@/lib/event-bus";
 import { prisma } from "@/lib/prisma";
 import {
@@ -12,13 +16,105 @@ import {
   requireCandidateSession,
   toRuntimeModelConfig,
 } from "@/lib/session-service";
+import {
+  finishActiveTurn,
+  getActiveTurn,
+  pushTurnDelta,
+  startActiveTurn,
+} from "@/lib/turn-store";
+
+export const dynamic = "force-dynamic";
 
 const ChatRequestSchema = z.object({
   message: z.string().min(1).max(6000),
   activeFilePath: z.string().max(200).optional().nullable(),
   selectedCode: z.string().max(20_000).optional().nullable(),
   includeLastTestOutput: z.boolean().default(true),
+  planMode: z.boolean().default(false),
 });
+
+/**
+ * Reconnect / replay endpoint for in-flight streaming AI replies.
+ */
+export async function GET(req: Request) {
+  const auth = await requireCandidateSession();
+  if ("error" in auth) return auth.error;
+
+  const url = new URL(req.url);
+  if (url.searchParams.get("replay") !== "1") {
+    return Response.json({ active: Boolean(getActiveTurn(auth.session.id)) });
+  }
+
+  const turn = getActiveTurn(auth.session.id);
+  if (!turn) {
+    return new Response(null, { status: 204 });
+  }
+
+  const encoder = new TextEncoder();
+  let closed = false;
+  let onDelta: ((chunk: string) => void) | null = null;
+  let onDone: ((payload: Record<string, unknown>) => void) | null = null;
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const send = (event: string, data: unknown) => {
+        if (closed) return;
+        try {
+          controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+        } catch {
+          closed = true;
+        }
+      };
+
+      if (turn.accumulated) {
+        send("delta", { text: turn.accumulated });
+      }
+      if (turn.done) {
+        if (turn.error) {
+          send("error", { message: turn.error });
+        } else {
+          send("done", {
+            assistantMessage: turn.assistantMessage,
+            budget: turn.budget,
+            compactedHistory: turn.compactedHistory,
+          });
+        }
+        controller.close();
+        return;
+      }
+
+      onDelta = (text) => send("delta", { text });
+      onDone = (payload) => {
+        if (payload.error) {
+          send("error", { message: payload.error });
+        } else {
+          send("done", payload);
+        }
+        closed = true;
+        try {
+          controller.close();
+        } catch {
+          // ignore
+        }
+      };
+      turn.emitter.on("delta", onDelta);
+      turn.emitter.on("done", onDone);
+    },
+    cancel() {
+      closed = true;
+      if (onDelta) turn.emitter.off("delta", onDelta);
+      if (onDone) turn.emitter.off("done", onDone);
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+    },
+  });
+}
 
 export async function POST(req: Request) {
   const auth = await requireCandidateSession();
@@ -42,7 +138,7 @@ export async function POST(req: Request) {
   const aiPolicy = parseJsonWithSchema(latest.aiPolicySnapshotJson, AiPolicySnapshotSchema);
   const problemSnapshot = parseJsonWithSchema(latest.problemSnapshotJson, ProblemSnapshotSchema);
 
-  // Stage 3 DV-04: Atomic turn reservation before calling upstream LLM
+  // Atomic turn reservation before calling upstream LLM
   const reserved = await prisma.interviewSession.updateMany({
     where: {
       id: latest.id,
@@ -62,13 +158,15 @@ export async function POST(req: Request) {
     );
   }
 
+  const shouldAttachTestOutput = body.includeLastTestOutput || mentionsTestOutput(body.message);
+
   const [files, historyRecords, lastVisibleRun] = await Promise.all([
-    prisma.workspaceFile.findMany({ where: { sessionId: latest.id } }),
+    prisma.workspaceFile.findMany({ where: { sessionId: latest.id }, orderBy: { path: "asc" } }),
     prisma.aiMessage.findMany({
       where: { sessionId: latest.id },
       orderBy: { seq: "asc" },
     }),
-    body.includeLastTestOutput
+    shouldAttachTestOutput
       ? prisma.executionRun.findFirst({
           where: { sessionId: latest.id, kind: "VISIBLE" },
           orderBy: { seq: "desc" },
@@ -91,6 +189,15 @@ export async function POST(req: Request) {
         .join("\n")
     : null;
 
+  // Consume any queued silent review note from prior AI hunk undos
+  const reviewNote = latest.pendingAiReviewNote;
+  if (reviewNote) {
+    await prisma.interviewSession.update({
+      where: { id: latest.id },
+      data: { pendingAiReviewNote: null },
+    });
+  }
+
   const userEvt = await appendTimelineEvent({
     sessionId: latest.id,
     type: "AI_PROMPT",
@@ -98,6 +205,7 @@ export async function POST(req: Request) {
     visibility: "INTERVIEWER_ONLY",
     payload: {
       activeFilePath: activeFile?.path ?? null,
+      planMode: body.planMode,
       preview: body.message.slice(0, 160),
     },
   });
@@ -108,31 +216,42 @@ export async function POST(req: Request) {
       seq: userEvt.seq,
       role: "USER",
       content: body.message.trim(),
+      planMode: body.planMode,
       contextMetaJson: JSON.stringify({
         activeFile: activeFile?.path ?? null,
         hasSelection: Boolean(body.selectedCode?.trim()),
         includedLastError: Boolean(lastTestText),
+        planMode: body.planMode,
       }),
       modelId: auth.session.codingModel.modelId,
     },
   });
 
-  try {
-    const aiReply = await runCodingAssistant(toRuntimeModelConfig(auth.session.codingModel), {
-      problemTitle: problemSnapshot.title,
-      problemDescriptionMd: problemSnapshot.descriptionMd,
-      language: problemSnapshot.language,
-      systemPrompt: aiPolicy.systemPrompt,
-      activeFile: activeFile ? { path: activeFile.path, content: activeFile.content } : null,
-      selectedCode: body.selectedCode,
-      lastVisibleTestOutput: lastTestText,
-      history: historyRecords.map((h) => ({
-        role: h.role === "USER" ? "user" : "assistant",
-        content: h.content,
-      })),
-      userMessage: body.message.trim(),
-    });
+  const promptInput = {
+    problemTitle: problemSnapshot.title,
+    problemDescriptionMd: problemSnapshot.descriptionMd,
+    assistantContext: problemSnapshot.assistantContext || "",
+    language: problemSnapshot.language,
+    systemPrompt: aiPolicy.systemPrompt,
+    visibleFilePaths: files.map((f) => f.path),
+    activeFile: activeFile ? { path: activeFile.path, content: activeFile.content } : null,
+    selectedCode: body.selectedCode,
+    lastVisibleTestOutput: lastTestText,
+    planMode: body.planMode,
+    reviewNote,
+    maxContextTokens: aiPolicy.maxTokens,
+    history: historyRecords.map((h) => ({
+      role: h.role === "USER" ? ("user" as const) : ("assistant" as const),
+      content: h.content,
+    })),
+    userMessage: body.message.trim(),
+  };
 
+  const wantsStream =
+    req.headers.get("accept")?.includes("text/event-stream") ||
+    new URL(req.url).searchParams.get("stream") === "1";
+
+  const persistCompletion = async (aiReply: Awaited<ReturnType<typeof runCodingAssistant>>) => {
     const totalTokensDelta = aiReply.inputTokens + aiReply.outputTokens;
     await prisma.interviewSession.update({
       where: { id: latest.id },
@@ -149,9 +268,11 @@ export async function POST(req: Request) {
       visibility: "INTERVIEWER_ONLY",
       payload: {
         modelId: auth.session.codingModel.modelId,
+        planMode: body.planMode,
         inputTokens: aiReply.inputTokens,
         outputTokens: aiReply.outputTokens,
         latencyMs: aiReply.latencyMs,
+        compactedHistory: Boolean(aiReply.compactedHistory),
       },
     });
 
@@ -161,6 +282,7 @@ export async function POST(req: Request) {
         seq: assistantEvt.seq,
         role: "ASSISTANT",
         content: aiReply.content,
+        planMode: body.planMode,
         modelId: auth.session.codingModel.modelId,
         inputTokens: aiReply.inputTokens,
         outputTokens: aiReply.outputTokens,
@@ -170,14 +292,16 @@ export async function POST(req: Request) {
     });
 
     const refreshed = await prisma.interviewSession.findUnique({ where: { id: latest.id } });
-
-    return Response.json({
+    return {
       userMessage: {
         id: userMessageRecord.id,
         seq: userMessageRecord.seq,
         role: userMessageRecord.role,
         content: userMessageRecord.content,
+        planMode: userMessageRecord.planMode,
         appliedCount: 0,
+        hunksKept: 0,
+        hunksUndone: 0,
         createdAt: userMessageRecord.createdAt.toISOString(),
       },
       assistantMessage: {
@@ -185,28 +309,128 @@ export async function POST(req: Request) {
         seq: assistantRecord.seq,
         role: assistantRecord.role,
         content: assistantRecord.content,
+        planMode: assistantRecord.planMode,
         appliedCount: 0,
+        hunksKept: 0,
+        hunksUndone: 0,
         createdAt: assistantRecord.createdAt.toISOString(),
       },
       budget: {
         turnsUsed: refreshed?.aiTurnsUsed ?? latest.aiTurnsUsed + 1,
-        turnsRemaining: Math.max(0, aiPolicy.maxTurns - (refreshed?.aiTurnsUsed ?? latest.aiTurnsUsed + 1)),
+        turnsRemaining: Math.max(
+          0,
+          aiPolicy.maxTurns - (refreshed?.aiTurnsUsed ?? latest.aiTurnsUsed + 1)
+        ),
         tokensUsed: refreshed?.aiTokensUsed ?? latest.aiTokensUsed + totalTokensDelta,
         tokensRemaining: Math.max(
           0,
           aiPolicy.maxTokens - (refreshed?.aiTokensUsed ?? latest.aiTokensUsed + totalTokensDelta)
         ),
       },
-    });
-  } catch (err) {
-    // Refund reserved turn if upstream provider fails
+      compactedHistory: Boolean(aiReply.compactedHistory),
+    };
+  };
+
+  const handleProviderError = async (err: unknown): Promise<string> => {
+    const rawDetail = err instanceof Error ? err.message : String(err);
     await prisma.interviewSession.update({
       where: { id: latest.id },
       data: { aiTurnsUsed: { decrement: 1 } },
     });
-    return Response.json(
-      { error: err instanceof Error ? err.message : "Coding AI request failed" },
-      { status: 502 }
+    // Role-separated diagnostics: exact error goes to Interviewer Console ONLY
+    await appendTimelineEvent({
+      sessionId: latest.id,
+      type: "AI_ERROR",
+      actorRole: "SYSTEM",
+      visibility: "INTERVIEWER_ONLY",
+      payload: {
+        modelName: auth.session.codingModel.name,
+        provider: auth.session.codingModel.provider,
+        diagnostic: rawDetail.slice(0, 500),
+      },
+    });
+    // Candidate receives a calm, non-leaking availability notice
+    return "The AI assistant is temporarily unavailable. You can continue coding and running tests, or notify your interviewer.";
+  };
+
+  if (wantsStream) {
+    startActiveTurn(latest.id, userMessageRecord.id);
+    const encoder = new TextEncoder();
+
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const send = (event: string, data: unknown) => {
+          try {
+            controller.enqueue(
+              encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+            );
+          } catch {
+            // client disconnected; turn continues to completion for replay
+          }
+        };
+
+        send("user", {
+          userMessage: {
+            id: userMessageRecord.id,
+            seq: userMessageRecord.seq,
+            role: userMessageRecord.role,
+            content: userMessageRecord.content,
+            planMode: userMessageRecord.planMode,
+            appliedCount: 0,
+            hunksKept: 0,
+            hunksUndone: 0,
+            createdAt: userMessageRecord.createdAt.toISOString(),
+          },
+        });
+
+        try {
+          const aiReply = await streamCodingAssistant(
+            toRuntimeModelConfig(auth.session.codingModel),
+            promptInput,
+            (delta) => {
+              pushTurnDelta(latest.id, delta);
+              send("delta", { text: delta });
+            }
+          );
+          const donePayload = await persistCompletion(aiReply);
+          finishActiveTurn(latest.id, {
+            assistantMessage: donePayload.assistantMessage,
+            budget: donePayload.budget,
+            compactedHistory: donePayload.compactedHistory,
+          });
+          send("done", donePayload);
+        } catch (err) {
+          const safeMsg = await handleProviderError(err);
+          finishActiveTurn(latest.id, { error: safeMsg });
+          send("error", { message: safeMsg });
+        } finally {
+          try {
+            controller.close();
+          } catch {
+            // ignore
+          }
+        }
+      },
+    });
+
+    return new Response(stream, {
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+      },
+    });
+  }
+
+  try {
+    const aiReply = await runCodingAssistant(
+      toRuntimeModelConfig(auth.session.codingModel),
+      promptInput
     );
+    const payload = await persistCompletion(aiReply);
+    return Response.json(payload);
+  } catch (err) {
+    const safeMsg = await handleProviderError(err);
+    return Response.json({ error: safeMsg }, { status: 502 });
   }
 }

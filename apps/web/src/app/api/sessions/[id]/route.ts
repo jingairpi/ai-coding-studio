@@ -55,7 +55,15 @@ export async function GET(
       problemSnapshot: JSON.parse(session.problemSnapshotJson),
       rubricSnapshot: JSON.parse(session.rubricSnapshotJson),
       aiPolicySnapshot: JSON.parse(session.aiPolicySnapshotJson),
+      revealedPhaseIds: JSON.parse(session.revealedPhaseIdsJson || "[]"),
       followUpPrompts: JSON.parse(session.followUpPromptsJson || "[]"),
+      candidateActiveFile: session.candidateActiveFile,
+      candidateLastSeenAt: session.candidateLastSeenAt?.toISOString() ?? null,
+      candidateOnline: Boolean(
+        session.candidateLastSeenAt &&
+          Date.now() - session.candidateLastSeenAt.getTime() < 25_000
+      ),
+      endedByInterviewer: session.endedByInterviewer,
       durationSec: session.durationSec,
       extraTimeSec: session.extraTimeSec,
       remainingSec:
@@ -93,7 +101,10 @@ export async function GET(
         outputTokens: m.outputTokens,
         latencyMs: m.latencyMs,
         estimatedCostUsd: m.estimatedCostUsd,
+        planMode: m.planMode,
         appliedCount: m.appliedCount,
+        hunksKept: m.hunksKept,
+        hunksUndone: m.hunksUndone,
         createdAt: m.createdAt.toISOString(),
       })),
       runs: session.runs.map((r) => ({
@@ -140,6 +151,7 @@ export async function GET(
             aiSummary: session.evaluation.aiSummary,
             aiStrengths: JSON.parse(session.evaluation.aiStrengthsJson || "[]"),
             aiRisks: JSON.parse(session.evaluation.aiRisksJson || "[]"),
+            openQuestions: JSON.parse(session.evaluation.openQuestionsJson || "[]"),
             evaluatorInputTokens: session.evaluation.evaluatorInputTokens,
             evaluatorOutputTokens: session.evaluation.evaluatorOutputTokens,
             evaluatorCostUsd: session.evaluation.evaluatorCostUsd,

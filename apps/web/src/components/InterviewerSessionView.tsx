@@ -10,14 +10,19 @@ import {
   Clock,
   Copy,
   Download,
+  Eye,
   History,
+  Lock,
   MessageSquarePlus,
+  Play,
   Radio,
   RefreshCw,
   Send,
   ShieldAlert,
   Sparkles,
+  Square,
   Terminal,
+  Unlock,
   XCircle,
 } from "lucide-react";
 import { CodeEditor } from "./CodeEditor";
@@ -30,6 +35,12 @@ interface RubricDim {
   anchors: Record<"1" | "2" | "3" | "4", string>;
 }
 
+interface HiddenPhaseItem {
+  id: string;
+  title: string;
+  files: Array<{ path: string; content: string; readOnly: boolean }>;
+}
+
 interface SessionDetail {
   id: string;
   candidateName: string;
@@ -37,6 +48,9 @@ interface SessionDetail {
   status: string;
   inviteToken: string;
   hasCandidateBinding: boolean;
+  candidateOnline: boolean;
+  candidateActiveFile: string | null;
+  endedByInterviewer: boolean;
   codingModel: { name: string; provider: string; modelId: string };
   evaluatorModel: { name: string; provider: string; modelId: string };
   problemVersion: number;
@@ -45,7 +59,9 @@ interface SessionDetail {
     language: string;
     difficulty: string;
     descriptionMd: string;
+    hiddenPhases?: HiddenPhaseItem[];
   };
+  revealedPhaseIds: string[];
   rubricSnapshot: RubricDim[];
   followUpPrompts: Array<{ id: string; text: string; sentAt: string; authorName: string }>;
   remainingSec: number;
@@ -66,9 +82,12 @@ interface SessionDetail {
     seq: number;
     role: string;
     content: string;
+    planMode?: boolean;
     inputTokens: number;
     outputTokens: number;
     appliedCount: number;
+    hunksKept?: number;
+    hunksUndone?: number;
     createdAt: string;
   }>;
   runs: Array<{
@@ -115,6 +134,7 @@ interface SessionDetail {
     aiSummary: string;
     aiStrengths: string[];
     aiRisks: string[];
+    openQuestions?: string[];
     evaluatorCostUsd: number;
     interviewerOverrides: Array<{ dimensionKey: string; score: number; note?: string }>;
     finalWeightedScore: number | null;
@@ -132,6 +152,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
   const [loading, setLoading] = useState(true);
   const [liveConnected, setLiveConnected] = useState(false);
   const [activeTab, setActiveTab] = useState<"live" | "notes" | "evaluation">("live");
+  const [followCandidate, setFollowCandidate] = useState(false);
 
   const [selectedSnapshotIdx, setSelectedSnapshotIdx] = useState<number | null>(null);
   const [selectedFilePath, setSelectedFilePath] = useState<string>("");
@@ -184,6 +205,18 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
     void fetchSession();
   }, [fetchSession]);
 
+  // Follow Candidate active file automatically when Follow switch is ON
+  useEffect(() => {
+    if (
+      followCandidate &&
+      selectedSnapshotIdx === null &&
+      session?.candidateActiveFile &&
+      session.files.some((f) => f.path === session.candidateActiveFile)
+    ) {
+      setSelectedFilePath(session.candidateActiveFile);
+    }
+  }, [followCandidate, selectedSnapshotIdx, session?.candidateActiveFile, session?.files]);
+
   // Live SSE stream for Interviewer Console
   useEffect(() => {
     const es = new EventSource(`/api/sessions/${sessionId}/stream`);
@@ -211,6 +244,12 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
     () => displayedFiles.find((f) => f.path === selectedFilePath) ?? displayedFiles[0] ?? null,
     [displayedFiles, selectedFilePath]
   );
+
+  const latestAiError = useMemo(() => {
+    if (!session) return null;
+    const errEvt = [...session.timeline].reverse().find((e) => e.type === "AI_ERROR");
+    return errEvt ? (errEvt.payload as { modelName?: string; diagnostic?: string }) : null;
+  }, [session]);
 
   const previewFinalScore = useMemo(() => {
     if (!session?.evaluation || session.evaluation.status !== "COMPLETED") return null;
@@ -251,7 +290,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
     });
     if (res.ok) {
       setControlFeedback(message);
-      setTimeout(() => setControlFeedback(null), 3000);
+      setTimeout(() => setControlFeedback(null), 3500);
       await fetchSession();
     }
   }
@@ -290,12 +329,16 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
   }
 
   const inviteUrl =
-    typeof window !== "undefined" ? `${window.location.origin}/i/${session.inviteToken}` : `/i/${session.inviteToken}`;
+    typeof window !== "undefined"
+      ? `${window.location.origin}/i/${session.inviteToken}`
+      : `/i/${session.inviteToken}`;
+
+  const hiddenPhases = session.problemSnapshot.hiddenPhases ?? [];
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {/* Header Bar */}
-      <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+      <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1">
             <Link
@@ -304,7 +347,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
             >
               <ArrowLeft className="h-3.5 w-3.5" /> Back to Sessions
             </Link>
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
               <h1 className="text-xl font-semibold text-slate-900">{session.candidateName}</h1>
               <span
                 data-testid="console-session-status"
@@ -312,9 +355,24 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
               >
                 {session.status}
               </span>
-              <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700">
-                <Radio className={`h-3 w-3 ${liveConnected ? "animate-pulse text-emerald-500" : "text-slate-400"}`} />
-                {liveConnected ? "Live SSE Connected" : "Connecting..."}
+              <span
+                data-testid="candidate-presence-badge"
+                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+                  session.candidateOnline
+                    ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                    : "bg-slate-100 text-slate-500 border-slate-200"
+                }`}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    session.candidateOnline ? "bg-emerald-500 animate-pulse" : "bg-slate-400"
+                  }`}
+                />
+                {session.candidateOnline ? "Candidate Online" : "Candidate Offline"}
+              </span>
+              <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                <Radio className={`h-3 w-3 ${liveConnected ? "text-emerald-500" : "text-slate-400"}`} />
+                {liveConnected ? "SSE Live" : "Connecting..."}
               </span>
             </div>
             <p className="text-xs text-slate-500">
@@ -326,6 +384,20 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <button
               type="button"
+              data-testid="follow-candidate-toggle"
+              onClick={() => setFollowCandidate((f) => !f)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-medium transition cursor-pointer ${
+                followCandidate
+                  ? "bg-indigo-600 border-indigo-600 text-white"
+                  : "border-slate-200 hover:bg-slate-50 text-slate-700"
+              }`}
+            >
+              <Eye className="h-3.5 w-3.5" />
+              {followCandidate ? "Following Candidate" : "Follow Candidate"}
+            </button>
+
+            <button
+              type="button"
               data-testid="console-copy-invite"
               onClick={() => {
                 void navigator.clipboard?.writeText(inviteUrl);
@@ -335,54 +407,132 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 px-3 py-1.5 font-medium text-slate-700 cursor-pointer"
             >
               {copiedLink ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-              Copy Candidate Link
+              Copy Link
             </button>
 
             <a
               href={`/api/sessions/${session.id}/export?format=md`}
               data-testid="export-md-link"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 px-3 py-1.5 font-medium text-slate-700"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 px-2.5 py-1.5 font-medium text-slate-700"
             >
-              <Download className="h-3.5 w-3.5" /> Export MD
+              <Download className="h-3.5 w-3.5" /> MD
             </a>
             <a
               href={`/api/sessions/${session.id}/export?format=json`}
               data-testid="export-json-link"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 px-3 py-1.5 font-medium text-slate-700"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 px-2.5 py-1.5 font-medium text-slate-700"
             >
-              <Download className="h-3.5 w-3.5" /> Export JSON
+              <Download className="h-3.5 w-3.5" /> JSON
             </a>
           </div>
         </div>
 
-        {/* Live Interviewer Controls */}
-        <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center gap-3">
+        {/* Role-Separated AI Diagnostic Alert (Interviewer Only) */}
+        {latestAiError && (
+          <div
+            data-testid="interviewer-ai-diagnostic"
+            className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-800 flex items-center gap-2"
+          >
+            <ShieldAlert className="h-4 w-4 shrink-0 text-rose-600" />
+            <span>
+              <strong>AI Provider Diagnostic (Interviewer Only):</strong> {latestAiError.modelName} —{" "}
+              {latestAiError.diagnostic}
+            </span>
+          </div>
+        )}
+
+        {/* Live Interviewer Controls + Hidden Phase Reveal + End/Resume */}
+        <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center gap-2.5">
           {session.status === "ACTIVE" && (
+            <>
+              <button
+                type="button"
+                data-testid="extend-time-btn"
+                onClick={() =>
+                  void handleControl({ action: "EXTEND_TIME", minutes: 10 }, "Extended timer by +10 minutes.")
+                }
+                className="inline-flex items-center gap-1 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 px-2.5 py-1.5 text-xs font-medium cursor-pointer"
+              >
+                <Clock className="h-3.5 w-3.5" /> +10m
+              </button>
+
+              <button
+                type="button"
+                data-testid="end-interview-btn"
+                onClick={() =>
+                  void handleControl({ action: "END_INTERVIEW" }, "Interview ended and submitted for evaluation.")
+                }
+                className="inline-flex items-center gap-1 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 px-2.5 py-1.5 text-xs font-medium cursor-pointer"
+              >
+                <Square className="h-3 w-3" /> End Interview
+              </button>
+            </>
+          )}
+
+          {(session.status === "SUBMITTED" ||
+            session.status === "TIMED_OUT" ||
+            session.status === "REVIEWED" ||
+            session.status === "EVALUATION_FAILED") && (
             <button
               type="button"
-              data-testid="extend-time-btn"
-              onClick={() => void handleControl({ action: "EXTEND_TIME", minutes: 10 }, "Extended timer by +10 minutes.")}
-              className="inline-flex items-center gap-1 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 px-3 py-1.5 text-xs font-medium cursor-pointer"
+              data-testid="resume-interview-btn"
+              onClick={() =>
+                void handleControl(
+                  { action: "RESUME_INTERVIEW", extraMinutes: 10 },
+                  "Interview resumed (+10m granted)."
+                )
+              }
+              className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 px-2.5 py-1.5 text-xs font-medium cursor-pointer"
             >
-              <Clock className="h-3.5 w-3.5" /> +10m Extend Time
+              <Play className="h-3 w-3" /> Resume Interview
             </button>
           )}
+
+          {/* Progressive Hidden Phase Reveal Pills */}
+          {hiddenPhases.map((phase) => {
+            const isRevealed = session.revealedPhaseIds.includes(phase.id);
+            return (
+              <button
+                key={phase.id}
+                type="button"
+                data-testid={`reveal-phase-${phase.id}`}
+                disabled={isRevealed}
+                onClick={() =>
+                  void handleControl(
+                    { action: "REVEAL_PHASE", phaseId: phase.id },
+                    `Revealed ${phase.title} to candidate workspace.`
+                  )
+                }
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                  isRevealed
+                    ? "bg-emerald-50 border-emerald-200 text-emerald-700 cursor-default"
+                    : "bg-indigo-50 hover:bg-indigo-100 border-indigo-200 text-indigo-700 cursor-pointer"
+                }`}
+              >
+                {isRevealed ? <Unlock className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
+                {isRevealed ? `Revealed: ${phase.title}` : `Reveal ${phase.title}`}
+              </button>
+            );
+          })}
 
           {(session.status === "ACTIVE" || session.status === "LOBBY") && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 if (!followUpText.trim()) return;
-                void handleControl({ action: "SEND_FOLLOWUP", text: followUpText.trim() }, "Follow-up prompt delivered to candidate.");
+                void handleControl(
+                  { action: "SEND_FOLLOWUP", text: followUpText.trim() },
+                  "Follow-up prompt delivered to candidate."
+                );
                 setFollowUpText("");
               }}
-              className="flex-1 min-w-[260px] flex gap-2"
+              className="flex-1 min-w-[240px] flex gap-2"
             >
               <input
                 data-testid="followup-input"
                 value={followUpText}
                 onChange={(e) => setFollowUpText(e.target.value)}
-                placeholder="Send a live Stage 2 follow-up requirement to the candidate..."
+                placeholder="Send a live follow-up message to candidate..."
                 className="flex-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
               />
               <button
@@ -390,7 +540,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                 data-testid="followup-send-btn"
                 className="inline-flex items-center gap-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white px-3 py-1.5 text-xs font-medium cursor-pointer"
               >
-                <Send className="h-3.5 w-3.5" /> Send Follow-Up
+                <Send className="h-3.5 w-3.5" /> Send
               </button>
             </form>
           )}
@@ -398,10 +548,12 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
           {(session.status === "EVALUATION_FAILED" || session.status === "REVIEWED") && (
             <button
               type="button"
-              onClick={() => void handleControl({ action: "RERUN_EVALUATION" }, "Triggered evaluation re-run.")}
-              className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 px-3 py-1.5 text-xs font-medium cursor-pointer"
+              onClick={() =>
+                void handleControl({ action: "RERUN_EVALUATION" }, "Triggered evaluation re-run.")
+              }
+              className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 px-2.5 py-1.5 text-xs font-medium cursor-pointer"
             >
-              <RefreshCw className="h-3.5 w-3.5" /> Re-run Auto Evaluation
+              <RefreshCw className="h-3.5 w-3.5" /> Re-run Eval
             </button>
           )}
 
@@ -430,7 +582,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
             type="button"
             data-testid={`console-tab-${t.key}`}
             onClick={() => setActiveTab(t.key as typeof activeTab)}
-            className={`px-4 py-2.5 text-xs font-semibold border-b-2 transition cursor-pointer ${
+            className={`px-4 py-2 text-xs font-semibold border-b-2 transition cursor-pointer ${
               activeTab === t.key
                 ? "border-indigo-600 text-indigo-700"
                 : "border-transparent text-slate-500 hover:text-slate-900"
@@ -444,9 +596,8 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
       {/* TAB 1: LIVE WORKSPACE & REPLAY */}
       {activeTab === "live" && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* Code + Replay Scrubber */}
           <div className="lg:col-span-7 bg-white rounded-xl border border-slate-200 overflow-hidden flex flex-col">
-            <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs">
                 <History className="h-4 w-4 text-indigo-600" />
                 <span className="font-semibold text-slate-800">
@@ -454,6 +605,11 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                     ? "Live Workspace"
                     : `Snapshot #${selectedSnapshotIdx + 1} (${session.snapshots[selectedSnapshotIdx]?.trigger})`}
                 </span>
+                {session.candidateActiveFile && (
+                  <span className="text-[11px] font-mono text-slate-500">
+                    (Candidate viewing: {session.candidateActiveFile})
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-2">
                 <select
@@ -471,8 +627,12 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                   ))}
                 </select>
                 <select
+                  data-testid="console-file-select"
                   value={displayedFile?.path || ""}
-                  onChange={(e) => setSelectedFilePath(e.target.value)}
+                  onChange={(e) => {
+                    setFollowCandidate(false);
+                    setSelectedFilePath(e.target.value);
+                  }}
                   className="rounded border border-slate-300 bg-white px-2 py-1 text-xs font-mono"
                 >
                   {displayedFiles.map((f) => (
@@ -496,10 +656,9 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
             </div>
           </div>
 
-          {/* Right Column: Live AI Transcript + Execution Runs */}
           <div className="lg:col-span-5 space-y-5">
             <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-              <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
+              <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
                 <span className="font-semibold text-slate-800 flex items-center gap-1.5">
                   <Bot className="h-4 w-4 text-indigo-600" />
                   Candidate AI Chat Transcript
@@ -525,14 +684,28 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                       }`}
                     >
                       <div className="flex items-center justify-between text-[10px] text-slate-500 mb-1">
-                        <span className="font-semibold">{m.role}</span>
-                        <span>
+                        <span className="font-semibold flex items-center gap-1.5">
+                          {m.role}
+                          {m.planMode && (
+                            <span className="px-1 rounded bg-sky-100 text-sky-700">Plan</span>
+                          )}
+                        </span>
+                        <span className="space-x-2">
                           {m.appliedCount > 0 && (
-                            <span className="text-emerald-700 font-semibold mr-2">
+                            <span className="text-emerald-700 font-semibold">
                               Applied ×{m.appliedCount}
                             </span>
                           )}
-                          {m.inputTokens + m.outputTokens > 0 && `${m.inputTokens + m.outputTokens} tok`}
+                          {(m.hunksKept || 0) > 0 && (
+                            <span className="text-emerald-700">Kept {m.hunksKept}</span>
+                          )}
+                          {(m.hunksUndone || 0) > 0 && (
+                            <span className="text-rose-600 font-semibold">
+                              Undid {m.hunksUndone}
+                            </span>
+                          )}
+                          {m.inputTokens + m.outputTokens > 0 &&
+                            `${m.inputTokens + m.outputTokens} tok`}
                         </span>
                       </div>
                       <div className="whitespace-pre-wrap text-slate-800 max-h-32 overflow-y-auto">
@@ -545,13 +718,16 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
             </div>
 
             <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-              <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
+              <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
                 <span className="font-semibold text-slate-800 flex items-center gap-1.5">
                   <Terminal className="h-4 w-4 text-emerald-600" />
                   Test Execution History ({session.runs.length})
                 </span>
               </div>
-              <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 text-xs" data-testid="console-runs-list">
+              <div
+                className="max-h-56 overflow-y-auto divide-y divide-slate-100 text-xs"
+                data-testid="console-runs-list"
+              >
                 {session.runs.length === 0 ? (
                   <div className="text-slate-400 text-center py-6">No test runs recorded yet.</div>
                 ) : (
@@ -624,7 +800,10 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
 
             <div className="space-y-2 pt-2" data-testid="interviewer-notes-list">
               {session.notes.map((n) => (
-                <div key={n.id} className="rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs space-y-1">
+                <div
+                  key={n.id}
+                  className="rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs space-y-1"
+                >
                   <div className="flex items-center justify-between text-[11px] text-slate-500">
                     <span className="font-semibold text-slate-700">{n.author.name}</span>
                     <span className="font-mono">+{n.elapsedSec}s</span>
@@ -651,7 +830,9 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                     <span className="font-mono text-[11px] text-slate-400 mr-2">#{evt.seq}</span>
                     <span
                       className={`font-semibold ${
-                        evt.type === "INTEGRITY_SIGNAL" ? "text-amber-700" : "text-slate-800"
+                        evt.type === "INTEGRITY_SIGNAL" || evt.type === "AI_ERROR"
+                          ? "text-amber-700"
+                          : "text-slate-800"
                       }`}
                     >
                       {evt.type}
@@ -671,15 +852,15 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
         </div>
       )}
 
-      {/* TAB 3: EVALUATION & DECISION */}
+      {/* TAB 3: EVALUATION & DECISION (Compact above-the-fold layout!) */}
       {activeTab === "evaluation" && (
-        <div className="space-y-5">
+        <div className="space-y-4">
           {!session.evaluation ? (
             <div className="bg-white rounded-xl border border-slate-200 p-10 text-center space-y-2">
               <Sparkles className="h-8 w-8 text-indigo-500 mx-auto" />
               <h2 className="font-semibold text-slate-900">Automated Evaluation Pending</h2>
               <p className="text-xs text-slate-500">
-                Once the candidate submits (or timer expires), hidden tests and grounded rubric evaluation run automatically.
+                Once the candidate submits (or you end the interview), hidden tests and grounded rubric evaluation run automatically.
               </p>
             </div>
           ) : session.evaluation.status === "FAILED" ? (
@@ -690,21 +871,23 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
               <p>{session.evaluation.errorMessage}</p>
               <button
                 type="button"
-                onClick={() => void handleControl({ action: "RERUN_EVALUATION" }, "Retrying evaluation...")}
+                onClick={() =>
+                  void handleControl({ action: "RERUN_EVALUATION" }, "Retrying evaluation...")
+                }
                 className="rounded-lg bg-rose-600 text-white px-3 py-1.5 font-medium cursor-pointer"
               >
                 Retry Evaluation
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-              {/* Left: Deterministic Signals + Grounded AI Report */}
-              <div className="lg:col-span-7 space-y-4">
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              {/* Left: Compact KPI strip + Rubric Dimensions immediately above the fold */}
+              <div className="lg:col-span-7 space-y-3">
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
                   {[
                     {
-                      label: "AI Weighted Score",
-                      value: `${session.evaluation.aiWeightedScore.toFixed(1)} / 100`,
+                      label: "AI Score",
+                      value: `${session.evaluation.aiWeightedScore.toFixed(1)}`,
                       testId: "eval-ai-score",
                     },
                     {
@@ -718,16 +901,21 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                       testId: "eval-visible-tests",
                     },
                     {
-                      label: "AI Applies / Edits",
-                      value: `${session.evaluation.deterministicMetrics.aiApplyCount ?? 0} / ${session.evaluation.deterministicMetrics.postApplyEditCount ?? 0}`,
+                      label: "Hunks Kept/Undid",
+                      value: `${session.evaluation.deterministicMetrics.hunksKept ?? 0}/${session.evaluation.deterministicMetrics.hunksUndone ?? 0}`,
+                      testId: "eval-hunk-review",
+                    },
+                    {
+                      label: "AI Applies",
+                      value: `${session.evaluation.deterministicMetrics.aiApplyCount ?? 0}`,
                       testId: "eval-ai-applies",
                     },
                   ].map((kpi) => (
-                    <div key={kpi.label} className="bg-white rounded-xl border border-slate-200 p-3.5">
-                      <div className="text-[11px] text-slate-500">{kpi.label}</div>
+                    <div key={kpi.label} className="bg-white rounded-xl border border-slate-200 px-3 py-2.5">
+                      <div className="text-[10px] text-slate-500 uppercase tracking-wide">{kpi.label}</div>
                       <div
                         data-testid={kpi.testId}
-                        className="text-lg font-semibold text-slate-900 tabular-nums mt-0.5"
+                        className="text-base font-semibold text-slate-900 tabular-nums mt-0.5"
                       >
                         {kpi.value}
                       </div>
@@ -735,49 +923,22 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                   ))}
                 </div>
 
-                <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-3 text-xs">
-                  <div className="flex items-center justify-between">
-                    <h3 className="font-semibold text-slate-900">AI Grounded Evaluation Summary</h3>
-                    <span className="text-[11px] text-slate-400">
-                      Evaluator: {session.evaluatorModel.name}
-                    </span>
-                  </div>
-                  <p className="text-slate-700 leading-relaxed" data-testid="eval-ai-summary">
-                    {session.evaluation.aiSummary}
-                  </p>
-                  <div className="grid grid-cols-2 gap-3 pt-2">
-                    <div className="rounded-lg bg-emerald-50/70 border border-emerald-200 p-3">
-                      <div className="font-semibold text-emerald-800 mb-1">Strengths</div>
-                      <ul className="list-disc list-inside space-y-1 text-emerald-900">
-                        {session.evaluation.aiStrengths.map((s, i) => (
-                          <li key={i}>{s}</li>
-                        ))}
-                      </ul>
-                    </div>
-                    <div className="rounded-lg bg-amber-50/70 border border-amber-200 p-3">
-                      <div className="font-semibold text-amber-800 mb-1">Risks / Follow-ups</div>
-                      <ul className="list-disc list-inside space-y-1 text-amber-900">
-                        {session.evaluation.aiRisks.map((r, i) => (
-                          <li key={i}>{r}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Per-Dimension Grounded Scores + Interviewer Override */}
-                <div className="space-y-3">
+                {/* Rubric Dimension Cards (visible immediately above the fold!) */}
+                <div className="space-y-2.5">
                   {session.rubricSnapshot.map((dim) => {
                     const aiDim = session.evaluation!.aiDimensionScores.find(
                       (d) => d.dimensionKey === dim.key
                     );
                     const currentVal = overrides[dim.key]?.score ?? aiDim?.score ?? 2;
                     return (
-                      <div key={dim.key} className="bg-white rounded-xl border border-slate-200 p-4 space-y-2 text-xs">
+                      <div
+                        key={dim.key}
+                        className="bg-white rounded-xl border border-slate-200 p-3.5 space-y-1.5 text-xs"
+                      >
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div>
                             <span className="font-semibold text-slate-900">{dim.name}</span>
-                            <span className="ml-2 text-slate-400">({dim.weight}%)</span>
+                            <span className="ml-1.5 text-slate-400">({dim.weight}%)</span>
                           </div>
                           <div className="flex items-center gap-3">
                             <span className="text-slate-500">
@@ -814,7 +975,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                             {aiDim.evidenceRefs.map((ref, idx) => (
                               <span
                                 key={idx}
-                                className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-[11px] text-slate-700"
+                                className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-[10px] text-slate-700"
                               >
                                 {ref}
                               </span>
@@ -824,6 +985,37 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                       </div>
                     );
                   })}
+                </div>
+
+                {/* Grounded AI Summary, Strengths & Risks */}
+                <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between">
+                    <h3 className="font-semibold text-slate-900">AI Grounded Summary</h3>
+                    <span className="text-[11px] text-slate-400">
+                      Evaluator: {session.evaluatorModel.name}
+                    </span>
+                  </div>
+                  <p className="text-slate-700 leading-relaxed" data-testid="eval-ai-summary">
+                    {session.evaluation.aiSummary}
+                  </p>
+                  <div className="grid grid-cols-2 gap-3 pt-1">
+                    <div className="rounded-lg bg-emerald-50/70 border border-emerald-200 p-2.5">
+                      <div className="font-semibold text-emerald-800 mb-1">Strengths</div>
+                      <ul className="list-disc list-inside space-y-0.5 text-emerald-900">
+                        {session.evaluation.aiStrengths.map((s, i) => (
+                          <li key={i}>{s}</li>
+                        ))}
+                      </ul>
+                    </div>
+                    <div className="rounded-lg bg-amber-50/70 border border-amber-200 p-2.5">
+                      <div className="font-semibold text-amber-800 mb-1">Risks / Gaps</div>
+                      <ul className="list-disc list-inside space-y-0.5 text-amber-900">
+                        {session.evaluation.aiRisks.map((r, i) => (
+                          <li key={i}>{r}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -875,7 +1067,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                       rows={3}
                       value={interviewerSummary}
                       onChange={(e) => setInterviewerSummary(e.target.value)}
-                      placeholder="Summarize candidate's engineering depth, AI collaboration judgment, and communication..."
+                      placeholder="Summarize engineering depth, AI verification discipline, and communication..."
                       className="w-full rounded-lg border border-slate-300 p-2.5 text-xs"
                     />
                   </div>
@@ -890,7 +1082,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                       rows={3}
                       value={decisionRationale}
                       onChange={(e) => setDecisionRationale(e.target.value)}
-                      placeholder="Key reasons supporting this hiring recommendation..."
+                      placeholder="Key evidence supporting this hiring recommendation..."
                       className="w-full rounded-lg border border-slate-300 p-2.5 text-xs"
                     />
                   </div>

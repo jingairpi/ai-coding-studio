@@ -79,11 +79,16 @@ export function toCandidateSessionDTO(
   const problemSnapshot = parseJsonWithSchema(session.problemSnapshotJson, ProblemSnapshotSchema);
   const aiPolicy = parseJsonWithSchema(session.aiPolicySnapshotJson, AiPolicySnapshotSchema);
   const followUps = parseJsonWithSchema(session.followUpPromptsJson, z.array(FollowUpPromptSchema));
+  const revealedPhaseIds = JSON.parse(session.revealedPhaseIdsJson || "[]") as string[];
+  const revealedPhases = (problemSnapshot.hiddenPhases ?? [])
+    .filter((ph) => revealedPhaseIds.includes(ph.id))
+    .map((ph) => ({ id: ph.id, title: ph.title, filePaths: ph.files.map((f) => f.path) }));
 
   return {
     sessionId: session.id,
     candidateName: session.candidateName,
     status: session.status as SessionStatus,
+    endedByInterviewer: session.endedByInterviewer,
     durationSec: session.durationSec,
     extraTimeSec: session.extraTimeSec,
     startedAt: session.startedAt?.toISOString() ?? null,
@@ -104,6 +109,7 @@ export function toCandidateSessionDTO(
       version: problemSnapshot.version,
       visibleTestPaths: problemSnapshot.visibleTests.map((t) => t.path),
     },
+    revealedPhases,
     aiBudget: {
       modelDisplayName: session.codingModel?.name ?? "AI Assistant",
       allowFileContext: aiPolicy.allowFileContext,
@@ -130,7 +136,10 @@ export function toCandidateSessionDTO(
         seq: m.seq,
         role: m.role,
         content: m.content,
+        planMode: m.planMode,
         appliedCount: m.appliedCount,
+        hunksKept: m.hunksKept,
+        hunksUndone: m.hunksUndone,
         createdAt: m.createdAt.toISOString(),
       })),
     visibleRuns: visibleRuns
@@ -382,6 +391,10 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
         ? Math.max(0, Math.round((session.submittedAt.getTime() - session.startedAt.getTime()) / 1000))
         : 0;
 
+    const hunksKept = session.aiMessages.reduce((acc, m) => acc + (m.hunksKept || 0), 0);
+    const hunksUndone = session.aiMessages.reduce((acc, m) => acc + (m.hunksUndone || 0), 0);
+    const planModeTurns = session.aiMessages.filter((m) => m.role === "USER" && m.planMode).length;
+
     const metrics: DeterministicMetrics = {
       visiblePassed: visibleEval.passedCount,
       visibleTotal: visibleEval.totalCount,
@@ -402,6 +415,9 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
       aiTokensUsed: session.aiTokensUsed,
       estimatedCodingCostUsd: session.estimatedCodingCostUsd,
       aiApplyCount,
+      hunksKept,
+      hunksUndone,
+      planModeTurns,
       postApplyEditCount,
       largePasteCount,
       tabBlurCount,
@@ -446,6 +462,7 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
         aiSummary: evalRes.output.summary,
         aiStrengthsJson: JSON.stringify(evalRes.output.strengths),
         aiRisksJson: JSON.stringify(evalRes.output.risks),
+        openQuestionsJson: JSON.stringify(evalRes.output.openQuestionsForDebrief ?? []),
         evaluatorInputTokens: evalRes.inputTokens,
         evaluatorOutputTokens: evalRes.outputTokens,
         evaluatorCostUsd: evalRes.estimatedCostUsd,
@@ -460,6 +477,7 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
         aiSummary: evalRes.output.summary,
         aiStrengthsJson: JSON.stringify(evalRes.output.strengths),
         aiRisksJson: JSON.stringify(evalRes.output.risks),
+        openQuestionsJson: JSON.stringify(evalRes.output.openQuestionsForDebrief ?? []),
         evaluatorInputTokens: evalRes.inputTokens,
         evaluatorOutputTokens: evalRes.outputTokens,
         evaluatorCostUsd: evalRes.estimatedCostUsd,

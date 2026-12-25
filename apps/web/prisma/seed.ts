@@ -1043,23 +1043,109 @@ async function main() {
     },
   });
 
+  await prisma.brandConfig.upsert({
+    where: { id: "default" },
+    update: {},
+    create: {
+      id: "default",
+      appName: "AI Interview Studio",
+      tagline: "Technical Assessment Platform",
+      logoUrl: null,
+      primaryColor: "#4f46e5",
+      accentColor: "#059669",
+      surfaceColor: "#f8fafc",
+      ideSurfaceColor: "#0f172a",
+    },
+  });
+
   const defaultSystemPrompt =
     "You are an AI pair-programming assistant in a Neocloud Backend & Infra coding interview. Help the candidate analyze cross-module invariants, edge cases, and failure modes concisely. When suggesting replacement code for the active file, wrap the complete updated file inside a single fenced code block.";
+
+  const pyHiddenPhases = [
+    {
+      id: "phase-2-flapping",
+      title: "Phase 2: InfiniBand Link-Flapping Suppression",
+      files: [
+        {
+          path: "phases/phase-2-flapping.md",
+          readOnly: true,
+          content: [
+            "# Phase 2 Extension: InfiniBand Link-Flapping Suppression",
+            "",
+            "Great job resolving the core incidents. We are now seeing intermittent `IB_LINK_FLAP` events degrading AllReduce jobs.",
+            "",
+            "## New Requirement",
+            "- Track `IB_LINK_FLAP` timestamps per `node_id` over a rolling 600-second window.",
+            "- When a node hits `>= 3` `IB_LINK_FLAP` events within 600s, drain/cordon it (respecting blast-radius guard) and open an idempotent ticket with incident key `ib-flap:<node_id>`.",
+            "- Discuss how you would persist rolling flap windows across controller restarts without unbounded memory growth.",
+          ].join("\n"),
+        },
+      ],
+    },
+  ];
+
+  const tsHiddenPhases = [
+    {
+      id: "phase-2-spot-billing",
+      title: "Phase 2: Spot Preemption Grace Window",
+      files: [
+        {
+          path: "phases/phase-2-spot-preemption.md",
+          readOnly: true,
+          content: [
+            "# Phase 2 Extension: Spot Preemption Grace Window",
+            "",
+            "Enterprise tenants are adopting preemptible H100 Spot instances with a 120-second grace rule.",
+            "",
+            "## New Requirement",
+            "- If a `SPOT` session is preempted within 120 seconds of start, waive charges completely (`grossMicroUsd = 0n`).",
+            "- Explain how to prevent double-crediting when a preempted session overlaps with a cluster-wide SLA outage window.",
+          ].join("\n"),
+        },
+      ],
+    },
+  ];
+
+  const goHiddenPhases = [
+    {
+      id: "phase-2-preemption",
+      title: "Phase 2: Priority Preemption & Checkpointing",
+      files: [
+        {
+          path: "phases/phase-2-preemption.md",
+          readOnly: true,
+          content: [
+            "# Phase 2 Extension: Priority Preemption & Gang Eviction",
+            "",
+            "A high-priority 16-GPU training job arrives while the cluster is full with low-priority inference workloads.",
+            "",
+            "## New Requirement",
+            "- Design gang preemption that evicts the minimum number of lower-priority jobs within a single NVLink domain while guaranteeing atomic rollback if insufficient capacity can be freed.",
+          ].join("\n"),
+        },
+      ],
+    },
+  ];
 
   await prisma.problem.upsert({
     where: { slug: "neocloud-gpu-node-health-controller" },
     update: {
       title: "GPU Node Health & Remediation Controller (Python)",
       descriptionMd: PY_NODE_HEALTH_STARTER[0].content,
+      assistantContext:
+        "A 6-file Python H100 GPU fleet health controller: events.py (TelemetryEvent dataclass), policy.py (XID severity classifier), state_store.py (ClusterStateStore & NodeRecord), blast_radius.py (can_isolate_node safety cap), controller.py (NodeHealthController orchestrator). Tests run with stdlib unittest.",
       starterFilesJson: JSON.stringify(PY_NODE_HEALTH_STARTER),
       visibleTestsJson: JSON.stringify(PY_NODE_HEALTH_VISIBLE_TESTS),
       hiddenTestsJson: JSON.stringify(PY_NODE_HEALTH_HIDDEN_TESTS),
+      hiddenPhasesJson: JSON.stringify(pyHiddenPhases),
       rubricJson: JSON.stringify(NEOCLOUD_RUBRIC),
     },
     create: {
       slug: "neocloud-gpu-node-health-controller",
       title: "GPU Node Health & Remediation Controller (Python)",
       descriptionMd: PY_NODE_HEALTH_STARTER[0].content,
+      assistantContext:
+        "A 6-file Python H100 GPU fleet health controller: events.py (TelemetryEvent dataclass), policy.py (XID severity classifier), state_store.py (ClusterStateStore & NodeRecord), blast_radius.py (can_isolate_node safety cap), controller.py (NodeHealthController orchestrator). Tests run with stdlib unittest.",
       language: "python",
       difficulty: "HARD",
       defaultDurationMin: 50,
@@ -1067,6 +1153,7 @@ async function main() {
       starterFilesJson: JSON.stringify(PY_NODE_HEALTH_STARTER),
       visibleTestsJson: JSON.stringify(PY_NODE_HEALTH_VISIBLE_TESTS),
       hiddenTestsJson: JSON.stringify(PY_NODE_HEALTH_HIDDEN_TESTS),
+      hiddenPhasesJson: JSON.stringify(pyHiddenPhases),
       rubricJson: JSON.stringify(NEOCLOUD_RUBRIC),
       defaultCodingModelId: mockCodingModel.id,
       defaultSystemPrompt,
@@ -1081,15 +1168,20 @@ async function main() {
     update: {
       title: "GPU Per-Second Metering & SLA Billing Engine (TypeScript)",
       descriptionMd: TS_GPU_BILLING_STARTER[0].content,
+      assistantContext:
+        "A multi-file TypeScript GPU billing engine using Node built-in node:test and BigInt micro-USD arithmetic: src/types.ts, src/pricing.ts, src/metering.ts, src/sla_credit.ts, src/billing_service.ts.",
       starterFilesJson: JSON.stringify(TS_GPU_BILLING_STARTER),
       visibleTestsJson: JSON.stringify(TS_GPU_BILLING_VISIBLE_TESTS),
       hiddenTestsJson: JSON.stringify(TS_GPU_BILLING_HIDDEN_TESTS),
+      hiddenPhasesJson: JSON.stringify(tsHiddenPhases),
       rubricJson: JSON.stringify(NEOCLOUD_RUBRIC),
     },
     create: {
       slug: "neocloud-gpu-billing-engine",
       title: "GPU Per-Second Metering & SLA Billing Engine (TypeScript)",
       descriptionMd: TS_GPU_BILLING_STARTER[0].content,
+      assistantContext:
+        "A multi-file TypeScript GPU billing engine using Node built-in node:test and BigInt micro-USD arithmetic: src/types.ts, src/pricing.ts, src/metering.ts, src/sla_credit.ts, src/billing_service.ts.",
       language: "typescript",
       difficulty: "HARD",
       defaultDurationMin: 50,
@@ -1097,6 +1189,7 @@ async function main() {
       starterFilesJson: JSON.stringify(TS_GPU_BILLING_STARTER),
       visibleTestsJson: JSON.stringify(TS_GPU_BILLING_VISIBLE_TESTS),
       hiddenTestsJson: JSON.stringify(TS_GPU_BILLING_HIDDEN_TESTS),
+      hiddenPhasesJson: JSON.stringify(tsHiddenPhases),
       rubricJson: JSON.stringify(NEOCLOUD_RUBRIC),
       defaultCodingModelId: mockCodingModel.id,
       defaultSystemPrompt,
@@ -1111,15 +1204,20 @@ async function main() {
     update: {
       title: "Topology-Aware GPU Gang Scheduler (Go)",
       descriptionMd: GO_GANG_SCHEDULER_STARTER[1].content,
+      assistantContext:
+        "A multi-file Go gang scheduler for NVLink GPU clusters: types.go, topology.go, reservation.go, scheduler.go. Tests run via go test -json ./...",
       starterFilesJson: JSON.stringify(GO_GANG_SCHEDULER_STARTER),
       visibleTestsJson: JSON.stringify(GO_GANG_SCHEDULER_VISIBLE_TESTS),
       hiddenTestsJson: JSON.stringify(GO_GANG_SCHEDULER_HIDDEN_TESTS),
+      hiddenPhasesJson: JSON.stringify(goHiddenPhases),
       rubricJson: JSON.stringify(NEOCLOUD_RUBRIC),
     },
     create: {
       slug: "neocloud-gpu-gang-scheduler",
       title: "Topology-Aware GPU Gang Scheduler (Go)",
       descriptionMd: GO_GANG_SCHEDULER_STARTER[1].content,
+      assistantContext:
+        "A multi-file Go gang scheduler for NVLink GPU clusters: types.go, topology.go, reservation.go, scheduler.go. Tests run via go test -json ./...",
       language: "go",
       difficulty: "HARD",
       defaultDurationMin: 50,
@@ -1127,6 +1225,7 @@ async function main() {
       starterFilesJson: JSON.stringify(GO_GANG_SCHEDULER_STARTER),
       visibleTestsJson: JSON.stringify(GO_GANG_SCHEDULER_VISIBLE_TESTS),
       hiddenTestsJson: JSON.stringify(GO_GANG_SCHEDULER_HIDDEN_TESTS),
+      hiddenPhasesJson: JSON.stringify(goHiddenPhases),
       rubricJson: JSON.stringify(NEOCLOUD_RUBRIC),
       defaultCodingModelId: mockCodingModel.id,
       defaultSystemPrompt,

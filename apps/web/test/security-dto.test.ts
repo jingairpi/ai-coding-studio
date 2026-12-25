@@ -53,6 +53,7 @@ describe("apps/web — zero-leakage security DTO projections", () => {
           title: "Rate Limiter",
           slug: "rate-limiter",
           descriptionMd: "Fix it",
+          assistantContext: "INTERNAL_ASSISTANT_CONTEXT",
           language: "python",
           difficulty: "MEDIUM",
           version: 1,
@@ -60,6 +61,13 @@ describe("apps/web — zero-leakage security DTO projections", () => {
           visibleTests: [{ path: "tests/test_vis.py", content: "assert 1==1", readOnly: true }],
           hiddenTests: [
             { path: "tests/test_hidden.py", content: "SECRET_HIDDEN_ASSERTION_42", readOnly: true },
+          ],
+          hiddenPhases: [
+            {
+              id: "phase-2-secret",
+              title: "SECRET_UNREVEALED_PHASE_TITLE",
+              files: [{ path: "phases/p2.md", content: "SECRET_PHASE_2_BODY", readOnly: true }],
+            },
           ],
         }),
         rubricSnapshotJson: JSON.stringify([
@@ -77,7 +85,13 @@ describe("apps/web — zero-leakage security DTO projections", () => {
           maxTokens: 20000,
           allowFileContext: true,
         }),
+        revealedPhaseIdsJson: "[]",
         followUpPromptsJson: "[]",
+        candidateActiveFile: "app.py",
+        candidateLastSeenAt: now,
+        endedByInterviewer: false,
+        preEndStatus: null,
+        pendingAiReviewNote: null,
         durationSec: 2700,
         extraTimeSec: 0,
         startedAt: now,
@@ -129,6 +143,9 @@ describe("apps/web — zero-leakage security DTO projections", () => {
     expect(serialized).not.toContain("SECRET_RUBRIC_NAME");
     expect(serialized).not.toContain("INTERNAL_CONFIDENTIAL_SYSTEM_PROMPT");
     expect(serialized).not.toContain("SECRET_HIDDEN_STDOUT");
+    expect(serialized).not.toContain("SECRET_UNREVEALED_PHASE_TITLE");
+    expect(serialized).not.toContain("SECRET_PHASE_2_BODY");
+    expect(serialized).not.toContain("INTERNAL_ASSISTANT_CONTEXT");
     expect(dto.visibleRuns).toHaveLength(0);
   });
 });

@@ -1,51 +1,25 @@
-# Stage 3: Design Verification & Red-Team Audit — AI Interview Studio
+# Design Verification & Red-Team Audit — AI Interview Studio
 
 - **Repository**: `github/ai-interview-studio`
-- **SDLC Stage**: Stage 3 (PRD -> Design -> `Design Verification` -> Implementation Plan -> Implementation -> Verification)
-- **Audited Artifact**: [02-design.md](./02-design.md)
+- **Audited Artifacts**: [01-prd.md](./01-prd.md), [02-design.md](./02-design.md)
 
 ---
 
-## 1. Verification Methodology
-Before writing any implementation plan or code, the Stage 2 Architecture Design was systematically audited across six threat and failure surfaces:
-1. **Sandbox & Filesystem Security** (path traversal, runner hijacking, secret leakage)
-2. **RBAC & Information Leakage** (hidden tests, rubric, interviewer notes, API keys)
-3. **Concurrency & State Consistency** (double-submit, timeline sequence races, AI budget races)
-4. **Runtime & Environment Portability** (SQLite <-> PostgreSQL, Next.js module isolation, Node/Python/Go versions)
-5. **UX & Real-Time Completeness** (candidate reception of live follow-ups & timer extensions)
-6. **Evaluation Pipeline Resilience** (LLM malformed JSON, timeout/crash recovery)
+## 1. Threat & Failure Surface Verification
+
+| Area | Threat / Failure Mode | Mandatory Control Implemented | Verification Method |
+| :--- | :--- | :--- | :--- |
+| **Sandbox / Path Traversal** | Candidate submits `../`, absolute paths, hidden test paths, read-only files, or `_ais_runner.*`. | `sanitizeWorkspacePath()` & `assertCandidateCanWritePath()` reject traversal, reserved names, read-only and hidden paths. Sandbox materializes candidate files before overwriting immutable test suites and runners. | `@ais/shared` & `@ais/sandbox` unit tests |
+| **Single-Test Filter Injection** | Candidate sends shell metacharacters or regex DoS in `testNameFilter` (`; rm -rf /`, `$(...)`, malformed regex). | Strictly validate `testNameFilter` against `/^[A-Za-z0-9_.:/\- ]{1,160}$/`; pass via env var (`AIS_TEST_FILTER`) or `spawn()` argv array with literal/escaped matching (never shell interpolation). | `@ais/sandbox` unit test |
+| **Hidden Phase Leakage** | Unrevealed `hiddenPhases` leaked via `/api/candidate/session`, `/api/candidate/files`, or Coding AI prompt. | Unrevealed phases remain strictly inside `problemSnapshotJson`; `toCandidateSessionDTO()` and `buildCodingPrompt()` omit unrevealed phase files until `phaseId` is recorded in `revealedPhaseIdsJson`. | `@ais/web` DTO security test + Playwright E2E |
+| **Branding Logo / Color XSS** | Malicious `javascript:` URL, inline `<script>` inside uploaded SVG, or CSS injection via `primaryColor`. | Validate hex colors strictly against `/^#[0-9a-fA-F]{6}$/`; validate `logoUrl` as `https://`, `http://`, `/...`, or `data:image/(png|jpeg|webp);base64,...` (reject `javascript:` and raw `<script>` SVG payloads) and cap data URI size to 256 KB. | `@ais/shared` branding validation test |
+| **Streaming Chat & Reconnect** | Page refresh during streaming LLM response drops tokens or leaks another session's stream. | `activeTurnStore` is keyed by `sessionId` and gated by `requireCandidateSession()`. `GET /api/candidate/chat?replay=1` only serves the authenticated candidate's own active turn. | Unit + E2E verification |
+| **Upstream AI Error Leakage** | Provider error message containing internal URLs, quotas, or account hints displayed to candidate. | Candidate receives a sanitized availability message; raw diagnostic details are persisted exclusively in an `INTERVIEWER_ONLY` `AI_ERROR` timeline event and displayed in Interviewer Console. | API & E2E verification |
+| **DB Concurrency & SSE** | Concurrent writes colliding on `(sessionId, seq)` or Next.js route bundle splitting EventEmitter singletons. | Atomic `lastSeq: { increment: 1 }` reservation, SQLite WAL + `busy_timeout=5000`, `globalThis` singletons, and 1.5s SSE DB catch-up poll. | Unit + multi-context E2E |
+| **AI Budget Race** | Rapid concurrent chat requests bypassing turn/token caps. | Atomic conditional `updateMany` reserves 1 turn *before* upstream LLM call and refunds on pre-stream provider error. | Code audit + API verification |
+| **End / Resume Race** | Candidate continuing edits/runs after interviewer clicks End Interview. | `END_INTERVIEW` atomically transitions status out of `ACTIVE`; all candidate mutations enforce `status === "ACTIVE"` server-side. `RESUME_INTERVIEW` is rejected once `status === "DECIDED"`. | State machine unit tests + E2E |
 
 ---
 
-## 2. Findings & Required Design Revisions (Backtrack to Stage 2)
-
-| ID | Severity | Area | Finding / Failure Mode | Mandatory Remediation (Applied to `02-design.md`) | Status |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **DV-01** | **HIGH** | Sandbox / Path Traversal | Candidate could submit paths like `../secret.txt`, `/etc/passwd`, `tests/test_hidden.py`, or `_ais_runner.py` via `PUT /api/candidate/files` to escape the temp dir, overwrite hidden tests, or hijack the test harness. | Enforce strict `sanitizeWorkspacePath()` in `packages/shared` (reject `..`, absolute paths, null bytes, control chars, reserved `_ais_runner.*`, and any path marked `readOnly` or belonging to `hiddenTests`). In `packages/sandbox`, always write candidate files *first*, then overwrite with immutable test files and `_ais_runner.*`. | **Resolved** |
-| **DV-02** | **HIGH** | DB Concurrency | Concurrent writes (e.g., candidate file autosave + interviewer adding note) reading `lastSeq` separately would collide on unique `(sessionId, seq)` in `TimelineEvent`. | Use atomic `interviewSession.update({ data: { lastSeq: { increment: 1 } }, select: { lastSeq: true } })` to reserve a unique monotonic `seq` before inserting `TimelineEvent`. Enable SQLite `WAL` mode + `busy_timeout=5000` on init for smooth local concurrency. | **Resolved** |
-| **DV-03** | **HIGH** | Next.js SSE Delivery | In Next.js App Router, module-scoped EventEmitters can be instantiated separately across route bundles/HMR, causing live SSE pushes from `/api/candidate/*` to miss listeners on `/api/sessions/[id]/stream`. | Attach both `prisma` and `sessionEventBus` to `globalThis` (`__aisPrisma`, `__aisEventBus`). Additionally, include a lightweight 1.5s DB catch-up check (`seq > lastSentSeq`) inside the SSE stream loop so live updates remain reliable even across worker boundaries. | **Resolved** |
-| **DV-04** | **MEDIUM** | AI Budget Race | Rapid parallel calls to `POST /api/candidate/chat` when 1 turn remains could bypass a non-atomic read-then-increment check. | Reserve 1 turn atomically *before* invoking the LLM via conditional `updateMany({ where: { id, status: 'ACTIVE', aiTurnsUsed: { lt: maxTurns }, aiTokensUsed: { lt: maxTokens } }, data: { aiTurnsUsed: { increment: 1 } } })`. Refund 1 turn if the upstream provider call errors before streaming starts. | **Resolved** |
-| **DV-05** | **MEDIUM** | Candidate Live Sync | Stage 2 defined SSE for Interviewer Console, but omitted live delivery of `TIME_EXTENDED` and `FOLLOWUP_SENT` to the Candidate Workspace without manual page refresh. | Add `GET /api/candidate/stream` (authenticated via candidate cookie) strictly filtered to `visibility === 'ALL'` events (`TIME_EXTENDED`, `FOLLOWUP_SENT`, `STATUS_CHANGED`) with zero interviewer/evaluation data exposed. | **Resolved** |
-| **DV-06** | **MEDIUM** | Node TS Sandbox Portability | Node 22 requires `--experimental-strip-types` for `.ts` files whereas Node 26 strips types natively; arbitrary `tsconfig` features (like `enum`/`namespace`) fail under type stripping. | Detect Node major version in `packages/sandbox` (pass `--experimental-strip-types` when major === 22, native on >=24) and author TS starter problems using clean erasable TypeScript syntax + `node:test` / `node:assert/strict` (zero external deps inside offline sandbox). | **Resolved** |
-| **DV-07** | **MEDIUM** | Evaluation Non-Blocking & Recovery | Blocking `POST /api/candidate/submit` until LLM evaluation finishes risks HTTP timeouts with slow real LLMs; conversely, unhandled background errors could strand a session in `EVALUATING`. | `POST /api/candidate/submit` atomically transitions `ACTIVE -> SUBMITTED`, kicks off `triggerEvaluation(sessionId)` asynchronously with top-level `try/catch` (transitioning to `EVALUATION_FAILED` on unrecoverable error), and emits `EVALUATION_COMPLETED` via SSE. Interviewer Console also provides a "Retry Evaluation" action. | **Resolved** |
-
----
-
-## 3. Security & Privacy Verification Matrix
-
-| Attack Vector | Defense Layer | Verification Test Planned (Stage 6) |
-| :--- | :--- | :--- |
-| Candidate requests `/api/sessions/[id]` or `/api/admin/*` | Staff cookie guard rejects missing/candidate cookies with `401`/`403`. | Unit + Playwright negative auth test |
-| Candidate reads hidden tests via `/api/candidate/session` or `/api/candidate/join` | `toCandidateSessionDTO()` allowlist projection strips `hiddenTests`, `rubricSnapshot`, `systemPrompt`, `notes`, `evaluation`. | Unit + API response assertion test |
-| Candidate prompt-injects Coding AI to reveal hidden tests / rubric | Hidden tests and rubric are never passed into `buildCodingPrompt()` at all (structural isolation, not prompt-only). | Unit test asserting prompt payload never contains hidden test tokens |
-| Second user opens an already-claimed invite link `/i/<token>` | `candidateBindingHash` cookie check returns `403` until Interviewer explicitly resets binding. | Playwright dual-context test |
-| Candidate code prints `process.env` / `os.environ` inside sandbox | Docker `--network=none` + no host env passed; Local fallback passes minimal sanitized env (`PATH`, `HOME`, `TMPDIR`). | Sandbox unit test asserting secret env vars are absent |
-| Candidate submits infinite loop (`while True: pass`) | Hard wall-clock timeout kills Docker container or detached local process group (`SIGKILL`) and returns `TIMEOUT`. | Sandbox unit test |
-| Admin model API keys leaked via `/api/admin/models` GET | Serializer omits `encryptedApiKey` and returns only `hasApiKey: boolean` + `maskedKeyPreview`. | Unit + API test |
-
----
-
-## 4. Stage 3 Verdict & Backtrack Confirmation
-- **Result**: **PASS (with 7 revisions backtracked into `docs/02-design.md`)**.
-- All High and Medium architectural risks have concrete, testable mitigations.
-- Ready to apply revisions to `docs/02-design.md` and proceed to **Stage 4: Implementation Plan**.
+## 2. Verification Verdict
+- **Status**: **PASS** — Every identified security, isolation, concurrency, and UX risk has an explicit structural defense and planned automated test.

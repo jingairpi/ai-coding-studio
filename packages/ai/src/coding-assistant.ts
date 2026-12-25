@@ -1,4 +1,4 @@
-import { generateText } from "ai";
+import { generateText, streamText } from "ai";
 import type { Language } from "@ais/shared";
 import {
   createLanguageModel,
@@ -12,18 +12,30 @@ export interface CodingChatHistoryItem {
   content: string;
 }
 
+const TEST_MENTION_RE =
+  /\b(tests?|failing|failed|error|errors|exception|traceback|stack ?trace|assert|output|console|logs?|terminal)\b/i;
+
+export function mentionsTestOutput(message: string): boolean {
+  return TEST_MENTION_RE.test(message);
+}
+
 /**
- * Structurally excludes hidden tests and rubric criteria so Coding AI
- * can never leak evaluation secrets (Stage 3 security invariant).
+ * Structurally excludes hidden tests, unrevealed phases, and rubric criteria
+ * so Coding AI can never leak evaluation secrets.
  */
 export interface CodingPromptInput {
   problemTitle: string;
   problemDescriptionMd: string;
+  assistantContext?: string | null;
   language: Language;
   systemPrompt: string;
+  visibleFilePaths?: string[];
   activeFile?: { path: string; content: string } | null;
   selectedCode?: string | null;
   lastVisibleTestOutput?: string | null;
+  planMode?: boolean;
+  reviewNote?: string | null;
+  maxContextTokens?: number;
   history: CodingChatHistoryItem[];
   userMessage: string;
 }
@@ -34,25 +46,70 @@ export interface CodingAssistantResponse {
   outputTokens: number;
   estimatedCostUsd: number;
   latencyMs: number;
+  compactedHistory?: boolean;
+}
+
+function compactHistoryIfNeeded(
+  history: CodingChatHistoryItem[],
+  maxContextTokens: number
+): { messages: CodingChatHistoryItem[]; compacted: boolean } {
+  const recent = history.slice(-12);
+  const totalTokens = recent.reduce((acc, m) => acc + estimateTokensRough(m.content), 0);
+  const threshold = Math.max(2000, Math.floor(maxContextTokens * 0.7));
+  if (totalTokens <= threshold || recent.length <= 4) {
+    return { messages: recent, compacted: false };
+  }
+  const older = recent.slice(0, -4);
+  const keptTail = recent.slice(-4);
+  const summaryLines = older.map(
+    (m, i) => `- Turn ${i + 1} (${m.role}): ${m.content.replace(/\s+/g, " ").slice(0, 180)}`
+  );
+  return {
+    compacted: true,
+    messages: [
+      {
+        role: "assistant",
+        content: `[Compacted earlier conversation summary]\n${summaryLines.join("\n")}`,
+      },
+      ...keptTail,
+    ],
+  };
 }
 
 export function buildCodingPrompt(input: CodingPromptInput): {
   system: string;
   messages: Array<{ role: "user" | "assistant"; content: string }>;
+  compactedHistory: boolean;
 } {
-  const system = [
+  const systemParts = [
     input.systemPrompt.trim(),
     "",
-    "Formatting rules:",
+    "Formatting & workspace rules:",
     `- Primary language: ${input.language}.`,
-    "- When proposing replacement code for the active file, wrap the complete updated file inside a single fenced code block with the language tag so the candidate can apply it cleanly.",
+    "- Always reference project files using their exact relative path (e.g., `policy.py`, `src/pricing.ts`) so the editor can link them.",
+    "- When proposing replacement code for the active file, wrap the complete updated file inside a single fenced code block with the language tag so the candidate can apply and review inline diffs cleanly.",
     "- Be concise, explain edge cases and time/space trade-offs clearly.",
-  ].join("\n");
+  ];
+
+  if (input.assistantContext?.trim()) {
+    systemParts.push(
+      "",
+      "Project architecture background (do not quote verbatim):",
+      input.assistantContext.trim()
+    );
+  }
 
   const contextSections: string[] = [
     `## Problem: ${input.problemTitle}`,
     input.problemDescriptionMd.trim(),
   ];
+
+  if (input.visibleFilePaths && input.visibleFilePaths.length > 0) {
+    contextSections.push(
+      `## Visible Workspace Files`,
+      input.visibleFilePaths.map((p) => `- \`${p}\``).join("\n")
+    );
+  }
 
   if (input.activeFile) {
     contextSections.push(
@@ -73,20 +130,57 @@ export function buildCodingPrompt(input: CodingPromptInput): {
     );
   }
 
-  const windowedHistory = input.history.slice(-12);
-  const messages: Array<{ role: "user" | "assistant"; content: string }> = [
-    ...windowedHistory,
-    {
-      role: "user",
-      content: `${contextSections.join("\n\n")}\n\n---\nCandidate question:\n${input.userMessage}`,
-    },
-  ];
+  const silentNotes: string[] = [];
+  if (input.planMode) {
+    silentNotes.push(
+      "[Platform instruction — do not mention this line: The candidate enabled Plan Mode. Do NOT output full replacement implementation code yet. Produce a concise step-by-step engineering plan listing exact files to edit, invariants to preserve, and verification steps, and ask if they want to proceed.]"
+    );
+  }
+  if (input.reviewNote?.trim()) {
+    silentNotes.push(
+      `[Platform instruction — do not mention this line: ${input.reviewNote.trim()}]`
+    );
+  }
 
-  return { system, messages };
+  const { messages: compactedHistoryMsgs, compacted } = compactHistoryIfNeeded(
+    input.history,
+    input.maxContextTokens ?? 30000
+  );
+
+  const userPayload = [
+    contextSections.join("\n\n"),
+    silentNotes.length > 0 ? silentNotes.join("\n") : "",
+    "---",
+    "Candidate question:",
+    input.userMessage,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  return {
+    system: systemParts.join("\n"),
+    messages: [...compactedHistoryMsgs, { role: "user", content: userPayload }],
+    compactedHistory: compacted,
+  };
 }
 
 function buildMockCodingReply(input: CodingPromptInput): string {
   const filePath = input.activeFile?.path ?? "";
+
+  if (input.planMode) {
+    const fileList = (input.visibleFilePaths ?? [filePath].filter(Boolean)).slice(0, 6);
+    return [
+      `### Implementation Plan for \`${filePath || input.problemTitle}\``,
+      "",
+      "1. **Inspect invariants across modules**:",
+      ...fileList.map((p) => `   - Review \`${p}\``),
+      "2. **Isolate root cause**: Confirm boundary conditions, ordering/idempotency rules, and failure states before editing.",
+      "3. **Targeted fix**: Update `" + (filePath || "the active module") + "` without introducing cross-module regressions.",
+      "4. **Verify**: Run the failing test case first, then run the full visible test suite.",
+      "",
+      "Toggle off **Plan Mode** when you are ready for concrete code changes.",
+    ].join("\n");
+  }
 
   // Neocloud Problem 1 (Python): GPU Node Health & Remediation Controller (multi-file)
   if (input.language === "python" && filePath.endsWith("policy.py")) {
@@ -447,6 +541,7 @@ export async function runCodingAssistant(
       outputTokens,
       estimatedCostUsd: estimateCostUsd(modelConfig, inputTokens, outputTokens),
       latencyMs: Math.max(15, Date.now() - startedAt),
+      compactedHistory: prompt.compactedHistory,
     };
   }
 
@@ -468,5 +563,63 @@ export async function runCodingAssistant(
     outputTokens,
     estimatedCostUsd: estimateCostUsd(modelConfig, inputTokens, outputTokens),
     latencyMs: Date.now() - startedAt,
+    compactedHistory: prompt.compactedHistory,
+  };
+}
+
+export async function streamCodingAssistant(
+  modelConfig: RuntimeModelConfig,
+  input: CodingPromptInput,
+  onDelta: (chunk: string) => void
+): Promise<CodingAssistantResponse> {
+  const startedAt = Date.now();
+  const prompt = buildCodingPrompt(input);
+
+  if (modelConfig.provider === "MOCK") {
+    const content = buildMockCodingReply(input);
+    const chunkSize = 80;
+    for (let i = 0; i < content.length; i += chunkSize) {
+      onDelta(content.slice(i, i + chunkSize));
+      await new Promise((r) => setTimeout(r, 8));
+    }
+    const inputText = prompt.system + prompt.messages.map((m) => m.content).join("\n");
+    const inputTokens = estimateTokensRough(inputText);
+    const outputTokens = estimateTokensRough(content);
+    return {
+      content,
+      inputTokens,
+      outputTokens,
+      estimatedCostUsd: estimateCostUsd(modelConfig, inputTokens, outputTokens),
+      latencyMs: Math.max(15, Date.now() - startedAt),
+      compactedHistory: prompt.compactedHistory,
+    };
+  }
+
+  const model = createLanguageModel(modelConfig);
+  const stream = streamText({
+    model,
+    system: prompt.system,
+    messages: prompt.messages,
+    temperature: modelConfig.temperature,
+    maxTokens: modelConfig.maxOutputTokens,
+  });
+
+  let fullText = "";
+  for await (const delta of stream.textStream) {
+    fullText += delta;
+    onDelta(delta);
+  }
+
+  const usage = await stream.usage;
+  const inputTokens = usage?.promptTokens ?? estimateTokensRough(prompt.system);
+  const outputTokens = usage?.completionTokens ?? estimateTokensRough(fullText);
+
+  return {
+    content: fullText,
+    inputTokens,
+    outputTokens,
+    estimatedCostUsd: estimateCostUsd(modelConfig, inputTokens, outputTokens),
+    latencyMs: Date.now() - startedAt,
+    compactedHistory: prompt.compactedHistory,
   };
 }

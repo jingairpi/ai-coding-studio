@@ -6,6 +6,7 @@ import {
   Bot,
   CheckCircle2,
   Clock,
+  Compass,
   FileCode2,
   Loader2,
   Play,
@@ -17,6 +18,7 @@ import {
   Undo2,
   XCircle,
 } from "lucide-react";
+import { BrandMark, useBrand } from "./BrandProvider";
 import { CodeEditor } from "./CodeEditor";
 
 interface CandidateFile {
@@ -31,7 +33,10 @@ interface CandidateChatMsg {
   seq: number;
   role: "USER" | "ASSISTANT";
   content: string;
+  planMode?: boolean;
   appliedCount: number;
+  hunksKept?: number;
+  hunksUndone?: number;
   createdAt: string;
 }
 
@@ -46,6 +51,7 @@ interface CandidateRun {
   durationMs: number;
   stdout: string;
   stderr: string;
+  testNameFilter?: string | null;
   testCases: Array<{ name: string; passed: boolean; durationMs?: number; error?: string }>;
   createdAt: string;
 }
@@ -54,6 +60,7 @@ interface CandidateSessionDTO {
   sessionId: string;
   candidateName: string;
   status: string;
+  endedByInterviewer?: boolean;
   durationSec: number;
   extraTimeSec: number;
   expiresAt: string | null;
@@ -67,6 +74,7 @@ interface CandidateSessionDTO {
     difficulty: string;
     version: number;
   };
+  revealedPhases?: Array<{ id: string; title: string; filePaths: string[] }>;
   aiBudget: {
     modelDisplayName: string;
     allowFileContext: boolean;
@@ -108,7 +116,38 @@ function parseCodeBlocks(content: string): Array<{ type: "text" | "code"; text: 
   return parts;
 }
 
+function renderTextWithFileLinks(
+  text: string,
+  knownPaths: string[],
+  onOpenFile: (path: string) => void
+) {
+  if (knownPaths.length === 0) return text;
+  const escaped = knownPaths
+    .slice()
+    .sort((a, b) => b.length - a.length)
+    .map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const re = new RegExp(`(\`?(?:${escaped.join("|")})\`?)`, "g");
+  const segments = text.split(re);
+  return segments.map((seg, i) => {
+    const bare = seg.replace(/^`|`$/g, "");
+    if (knownPaths.includes(bare)) {
+      return (
+        <button
+          key={i}
+          type="button"
+          onClick={() => onOpenFile(bare)}
+          className="inline font-mono text-indigo-300 hover:text-indigo-200 underline decoration-indigo-400/50 cursor-pointer"
+        >
+          {bare}
+        </button>
+      );
+    }
+    return <span key={i}>{seg}</span>;
+  });
+}
+
 export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
+  const { brand } = useBrand();
   const [session, setSession] = useState<CandidateSessionDTO | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -124,13 +163,22 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   const [addingFile, setAddingFile] = useState(false);
 
   const [running, setRunning] = useState(false);
+  const [runningFilter, setRunningFilter] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [remainingSec, setRemainingSec] = useState(0);
 
   const [chatInput, setChatInput] = useState("");
+  const [planMode, setPlanMode] = useState(false);
   const [includeLastError, setIncludeLastError] = useState(true);
   const [chatSending, setChatSending] = useState(false);
+  const [streamingText, setStreamingText] = useState<string | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
+  const [compactedBanner, setCompactedBanner] = useState(false);
+
+  // Track active AI diff baseline per file for inline Keep/Undo hunk review
+  const [diffBaselines, setDiffBaselines] = useState<
+    Record<string, { baseline: string; messageId: string }>
+  >({});
   const [undoApply, setUndoApply] = useState<{ path: string; previousContent: string } | null>(null);
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -178,6 +226,34 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     };
   }, [inviteToken, hydrate]);
 
+  // Replay any in-flight AI stream after a reload
+  useEffect(() => {
+    if (!session || session.status !== "ACTIVE") return;
+    let active = true;
+    async function checkReplay() {
+      try {
+        const res = await fetch("/api/candidate/chat?replay=1", {
+          headers: { Accept: "text/event-stream" },
+        });
+        if (!active || res.status === 204 || !res.ok || !res.body) return;
+        setChatSending(true);
+        await consumeSseChatStream(res.body);
+      } catch {
+        // ignore if no active turn
+      } finally {
+        if (active) {
+          setChatSending(false);
+          setStreamingText(null);
+        }
+      }
+    }
+    void checkReplay();
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session?.sessionId, session?.status]);
+
   // Countdown tick while ACTIVE
   useEffect(() => {
     if (!session || session.status !== "ACTIVE" || !session.expiresAt) return;
@@ -191,17 +267,27 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     return () => clearInterval(timer);
   }, [session?.status, session?.expiresAt]);
 
-  // Candidate-safe SSE stream (Stage 3 DV-05): live follow-ups & timer extensions
+  // Candidate-safe SSE stream: follow-ups, revealed phases, time extensions, end/resume
   useEffect(() => {
-    if (!session || (session.status !== "ACTIVE" && session.status !== "LOBBY")) return;
+    if (!session || session.status === "DECIDED") return;
     const es = new EventSource("/api/candidate/stream");
     const onUpdate = async () => {
       try {
         const res = await fetch("/api/candidate/session");
         if (res.ok) {
           const data = await res.json();
-          setSession(data.session);
-          setRemainingSec(data.session.remainingSec);
+          const dto: CandidateSessionDTO = data.session;
+          setSession(dto);
+          setRemainingSec(dto.remainingSec);
+          setFilesMap((prev) => {
+            const merged = { ...prev };
+            for (const f of dto.files) {
+              if (!merged[f.path] || f.readOnly) {
+                merged[f.path] = f;
+              }
+            }
+            return merged;
+          });
         }
       } catch {
         // ignore transient refresh failure
@@ -213,6 +299,21 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       es.close();
     };
   }, [session?.sessionId, session?.status]);
+
+  // Lightweight presence heartbeat + active file sync for Interviewer Follow mode
+  useEffect(() => {
+    if (!session || session.status !== "ACTIVE") return;
+    const sendPresence = () => {
+      void fetch("/api/candidate/presence", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ activeFilePath: activePath || null }),
+      }).catch(() => undefined);
+    };
+    sendPresence();
+    const timer = setInterval(sendPresence, 10_000);
+    return () => clearInterval(timer);
+  }, [session?.sessionId, session?.status, activePath]);
 
   // Neutral tab-blur integrity telemetry
   useEffect(() => {
@@ -231,6 +332,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   }, [session?.status]);
 
   const activeFile = filesMap[activePath] ?? null;
+  const knownFilePaths = useMemo(() => Object.keys(filesMap).sort(), [filesMap]);
 
   const persistFile = useCallback(async (path: string, content: string, createSnapshot = false) => {
     setSaveState("saving");
@@ -259,7 +361,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(() => {
       void persistFile(targetPath, newContent, false);
-    }, 600);
+    }, 500);
   }
 
   async function handleStartInterview() {
@@ -282,15 +384,20 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     }
   }
 
-  async function handleRunTests() {
+  async function handleRunTests(testNameFilter?: string) {
     if (running) return;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     if (activeFile && !activeFile.readOnly) {
       await persistFile(activeFile.path, activeFile.content, false);
     }
     setRunning(true);
+    setRunningFilter(testNameFilter ?? null);
     try {
-      const res = await fetch("/api/candidate/run", { method: "POST" });
+      const res = await fetch("/api/candidate/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(testNameFilter ? { testNameFilter } : {}),
+      });
       const data = await res.json();
       if (res.ok && data.run) {
         setSession((prev) =>
@@ -301,7 +408,73 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       }
     } finally {
       setRunning(false);
+      setRunningFilter(null);
     }
+  }
+
+  async function consumeSseChatStream(body: ReadableStream<Uint8Array>) {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    const processFrame = (frame: string) => {
+      const lines = frame.split("\n");
+      let eventName = "message";
+      let dataStr = "";
+      for (const line of lines) {
+        if (line.startsWith("event:")) eventName = line.slice(6).trim();
+        else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+      }
+      if (!dataStr) return;
+      const parsed = JSON.parse(dataStr);
+
+      if (eventName === "user" && parsed.userMessage) {
+        setSession((prev) => {
+          if (!prev) return prev;
+          if (prev.aiMessages.some((m) => m.id === parsed.userMessage.id)) return prev;
+          return { ...prev, aiMessages: [...prev.aiMessages, parsed.userMessage] };
+        });
+      } else if (eventName === "delta" && typeof parsed.text === "string") {
+        setStreamingText((prev) => (prev ?? "") + parsed.text);
+      } else if (eventName === "done" && parsed.assistantMessage) {
+        setStreamingText(null);
+        if (parsed.compactedHistory) setCompactedBanner(true);
+        setSession((prev) => {
+          if (!prev) return prev;
+          const exists = prev.aiMessages.some((m) => m.id === parsed.assistantMessage.id);
+          return {
+            ...prev,
+            aiMessages: exists
+              ? prev.aiMessages
+              : [...prev.aiMessages, parsed.assistantMessage],
+            aiBudget: parsed.budget
+              ? {
+                  ...prev.aiBudget,
+                  turnsUsed: parsed.budget.turnsUsed,
+                  turnsRemaining: parsed.budget.turnsRemaining,
+                  tokensUsed: parsed.budget.tokensUsed,
+                  tokensRemaining: parsed.budget.tokensRemaining,
+                }
+              : prev.aiBudget,
+          };
+        });
+      } else if (eventName === "error") {
+        setStreamingText(null);
+        setChatError(parsed.message || "AI assistant is temporarily unavailable.");
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop() ?? "";
+      for (const frame of parts) {
+        if (frame.trim()) processFrame(frame);
+      }
+    }
+    if (buffer.trim()) processFrame(buffer);
   }
 
   async function handleSendChat(e: React.FormEvent) {
@@ -313,49 +486,47 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     }
     setChatSending(true);
     setChatError(null);
+    setStreamingText("");
     const msgText = chatInput.trim();
     setChatInput("");
     try {
-      const res = await fetch("/api/candidate/chat", {
+      const res = await fetch("/api/candidate/chat?stream=1", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+        },
         body: JSON.stringify({
           message: msgText,
           activeFilePath: activeFile?.path ?? null,
           selectedCode: selectedCode || null,
           includeLastTestOutput: includeLastError,
+          planMode,
         }),
       });
-      const data = await res.json();
       if (!res.ok) {
-        setChatError(data.error || "AI request failed");
+        const data = await res.json().catch(() => ({}));
+        setChatError(data.error || "AI assistant is temporarily unavailable.");
         setChatInput(msgText);
+        setStreamingText(null);
         return;
       }
-      setSession((prev) =>
-        prev
-          ? {
-              ...prev,
-              aiMessages: [...prev.aiMessages, data.userMessage, data.assistantMessage],
-              aiBudget: {
-                ...prev.aiBudget,
-                turnsUsed: data.budget.turnsUsed,
-                turnsRemaining: data.budget.turnsRemaining,
-                tokensUsed: data.budget.tokensUsed,
-                tokensRemaining: data.budget.tokensRemaining,
-              },
-            }
-          : prev
-      );
+      if (res.body) {
+        await consumeSseChatStream(res.body);
+      }
+    } catch {
+      setChatError("Connection interrupted while streaming AI response.");
+      setStreamingText(null);
     } finally {
       setChatSending(false);
     }
   }
 
   async function handleApplyCodeBlock(messageId: string, code: string) {
-    const target = activeFile && !activeFile.readOnly
-      ? activeFile
-      : Object.values(filesMap).find((f) => !f.readOnly);
+    const target =
+      activeFile && !activeFile.readOnly
+        ? activeFile
+        : Object.values(filesMap).find((f) => !f.readOnly);
     if (!target) return;
 
     const previousContent = target.content;
@@ -363,6 +534,10 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     setFilesMap((prev) => ({
       ...prev,
       [target.path]: { ...target, content: code },
+    }));
+    setDiffBaselines((prev) => ({
+      ...prev,
+      [target.path]: { baseline: previousContent, messageId },
     }));
     setUndoApply({ path: target.path, previousContent });
 
@@ -390,15 +565,38 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     );
   }
 
+  async function logHunkReview(filePath: string, messageId: string, action: "KEEP" | "UNDO", count = 1) {
+    await fetch("/api/candidate/events", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: "AI_HUNK_REVIEWED",
+        messageId,
+        filePath,
+        action,
+        count,
+      }),
+    });
+  }
+
   async function handleUndoApply() {
     if (!undoApply) return;
     const { path, previousContent } = undoApply;
+    const activeDiff = diffBaselines[path];
     setFilesMap((prev) => ({
       ...prev,
       [path]: { ...prev[path], content: previousContent },
     }));
     setUndoApply(null);
+    setDiffBaselines((prev) => {
+      const next = { ...prev };
+      delete next[path];
+      return next;
+    });
     await persistFile(path, previousContent, false);
+    if (activeDiff) {
+      await logHunkReview(path, activeDiff.messageId, "UNDO", 1);
+    }
   }
 
   async function handleCreateFile(e: React.FormEvent) {
@@ -450,12 +648,16 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   }
 
   const latestRun = useMemo(() => session?.visibleRuns[0] ?? null, [session]);
+  const activeDiffEntry = activeFile ? diffBaselines[activeFile.path] ?? null : null;
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-200 flex items-center justify-center">
+      <div
+        className="min-h-screen text-slate-200 flex items-center justify-center"
+        style={{ backgroundColor: brand.ideSurfaceColor }}
+      >
         <div className="flex items-center gap-3 text-sm">
-          <Loader2 className="h-5 w-5 animate-spin text-indigo-400" />
+          <Loader2 className="h-5 w-5 animate-spin" style={{ color: brand.primaryColor }} />
           Preparing your interview workspace...
         </div>
       </div>
@@ -464,7 +666,10 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
 
   if (error && !session) {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
+      <div
+        className="min-h-screen text-slate-100 flex items-center justify-center p-6"
+        style={{ backgroundColor: brand.ideSurfaceColor }}
+      >
         <div className="max-w-md w-full bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center space-y-4">
           <AlertTriangle className="h-10 w-10 text-rose-400 mx-auto" />
           <h1 className="text-lg font-semibold">Unable to Access Interview</h1>
@@ -481,13 +686,16 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   // LOBBY SCREEN
   if (session.status === "LOBBY" || session.status === "SCHEDULED") {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
+      <div
+        className="min-h-screen text-slate-100 flex items-center justify-center p-6"
+        style={{ backgroundColor: brand.ideSurfaceColor }}
+      >
         <div className="max-w-xl w-full bg-slate-900 border border-slate-800 rounded-2xl p-8 space-y-6 shadow-2xl">
           <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-500/15 text-indigo-300 text-xs font-medium">
-              <Sparkles className="h-3.5 w-3.5" />
-              AI-Assisted Coding Interview
-            </span>
+            <div className="flex items-center gap-2.5">
+              <BrandMark size="sm" />
+              <span className="text-xs font-semibold text-slate-200">{brand.appName}</span>
+            </div>
             <span className="text-xs text-slate-400 font-mono">
               {session.problem.language.toUpperCase()} • {Math.round(session.durationSec / 60)} min
             </span>
@@ -507,15 +715,16 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             </div>
             <ul className="space-y-1.5 list-disc list-inside text-slate-400">
               <li>
-                You have access to an embedded AI assistant ({session.aiBudget.modelDisplayName})
-                with a budget of <strong className="text-slate-200">{session.aiBudget.maxTurns} turns</strong>.
+                You have access to a streaming AI assistant ({session.aiBudget.modelDisplayName})
+                with <strong className="text-slate-200">{session.aiBudget.maxTurns} turns</strong>,
+                Plan Mode, and inline diff review (Keep / Undo).
               </li>
               <li>
-                All code edits, test runs, and AI chat interactions are persisted as interview
-                artifacts for both automated rubric evaluation and interviewer review.
+                Code snapshots, test executions, AI prompts, and diff review choices are recorded as
+                interview artifacts for automated evaluation and interviewer review.
               </li>
               <li>
-                Your work auto-saves continuously; if you reload this browser tab, your session will resume.
+                Your workspace auto-saves continuously; reloading this tab resumes your session.
               </li>
             </ul>
           </div>
@@ -526,7 +735,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
               data-testid="consent-checkbox"
               checked={consentChecked}
               onChange={(e) => setConsentChecked(e.target.checked)}
-              className="mt-1 h-4 w-4 rounded border-slate-600 bg-slate-800 text-indigo-500"
+              className="mt-1 h-4 w-4 rounded border-slate-600 bg-slate-800"
             />
             <span>
               I understand the interview rules and consent to code snapshots, test outputs, and AI
@@ -539,7 +748,8 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             data-testid="start-interview-btn"
             disabled={!consentChecked || starting}
             onClick={handleStartInterview}
-            className="w-full rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-medium py-3 px-4 text-sm transition cursor-pointer"
+            style={{ backgroundColor: brand.primaryColor }}
+            className="w-full rounded-xl hover:opacity-95 disabled:opacity-40 text-white font-medium py-3 px-4 text-sm transition cursor-pointer"
           >
             {starting ? "Starting Workspace..." : "Start Interview & Timer"}
           </button>
@@ -548,18 +758,23 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     );
   }
 
-  // SUBMITTED / COMPLETED SCREEN
+  // SUBMITTED / ENDED SCREEN
   if (session.status !== "ACTIVE") {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
+      <div
+        className="min-h-screen text-slate-100 flex items-center justify-center p-6"
+        style={{ backgroundColor: brand.ideSurfaceColor }}
+      >
         <div
           data-testid="candidate-submitted-view"
           className="max-w-lg w-full bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center space-y-4"
         >
           <CheckCircle2 className="h-12 w-12 text-emerald-400 mx-auto" />
-          <h1 className="text-2xl font-semibold text-white">Interview Submitted</h1>
+          <h1 className="text-2xl font-semibold text-white">
+            {session.endedByInterviewer ? "Interview Ended by Interviewer" : "Interview Submitted"}
+          </h1>
           <p className="text-sm text-slate-400">
-            Thank you, {session.candidateName}. Your final workspace, test runs, and AI collaboration
+            Thank you, {session.candidateName}. Your workspace, test runs, and AI collaboration
             transcript have been securely recorded for evaluation.
           </p>
           <div className="inline-flex items-center gap-2 rounded-lg bg-slate-950 border border-slate-800 px-3 py-1.5 text-xs text-slate-300 font-mono">
@@ -574,10 +789,14 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   const sortedFiles = Object.values(filesMap).sort((a, b) => a.path.localeCompare(b.path));
 
   return (
-    <div className="h-screen flex flex-col bg-slate-950 text-slate-100 overflow-hidden">
+    <div
+      className="h-screen flex flex-col text-slate-100 overflow-hidden"
+      style={{ backgroundColor: brand.ideSurfaceColor }}
+    >
       {/* Top IDE Bar */}
       <header className="h-12 shrink-0 bg-slate-900 border-b border-slate-800 px-4 flex items-center justify-between">
         <div className="flex items-center gap-3 min-w-0">
+          <BrandMark size="sm" />
           <span className="font-semibold text-sm text-white truncate">{session.problem.title}</span>
           <span className="px-2 py-0.5 rounded bg-slate-800 text-[11px] font-mono text-indigo-300">
             {session.problem.language}
@@ -587,7 +806,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           </span>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5">
           <div
             data-testid="candidate-timer"
             className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-mono text-xs tabular-nums ${
@@ -604,10 +823,15 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             type="button"
             data-testid="run-tests-btn"
             disabled={running}
-            onClick={handleRunTests}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white px-3 py-1.5 text-xs font-medium transition cursor-pointer"
+            onClick={() => void handleRunTests()}
+            style={{ backgroundColor: brand.accentColor }}
+            className="inline-flex items-center gap-1.5 rounded-lg hover:opacity-95 disabled:opacity-50 text-white px-3 py-1.5 text-xs font-medium transition cursor-pointer"
           >
-            {running ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+            {running && !runningFilter ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Play className="h-3.5 w-3.5" />
+            )}
             Run Visible Tests
           </button>
 
@@ -616,20 +840,47 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             data-testid="submit-interview-btn"
             disabled={submitting}
             onClick={handleSubmitInterview}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white px-3 py-1.5 text-xs font-medium transition cursor-pointer"
+            style={{ backgroundColor: brand.primaryColor }}
+            className="inline-flex items-center gap-1.5 rounded-lg hover:opacity-95 disabled:opacity-50 text-white px-3 py-1.5 text-xs font-medium transition cursor-pointer"
           >
             {submitting ? "Submitting..." : "Submit Interview"}
           </button>
         </div>
       </header>
 
-      {/* Live Interviewer Follow-Up Banner */}
+      {/* Live Revealed Phase / Follow-Up Banners */}
+      {session.revealedPhases && session.revealedPhases.length > 0 && (
+        <div
+          data-testid="revealed-phase-banner"
+          className="bg-emerald-500/15 border-b border-emerald-500/30 px-4 py-1.5 text-xs text-emerald-200 flex items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-2 truncate">
+            <Sparkles className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+            <span>
+              <strong className="text-emerald-100">New Phase Unlocked:</strong>{" "}
+              {session.revealedPhases[session.revealedPhases.length - 1].title}
+            </span>
+          </div>
+          <button
+            type="button"
+            data-testid="open-revealed-phase-btn"
+            onClick={() => {
+              const latestPhase = session.revealedPhases![session.revealedPhases!.length - 1];
+              if (latestPhase.filePaths[0]) setActivePath(latestPhase.filePaths[0]);
+            }}
+            className="rounded bg-emerald-600 hover:bg-emerald-500 text-white px-2 py-0.5 text-[11px] font-medium cursor-pointer shrink-0"
+          >
+            Open Brief
+          </button>
+        </div>
+      )}
+
       {session.followUpPrompts.length > 0 && (
         <div
           data-testid="followup-banner"
-          className="bg-amber-500/15 border-b border-amber-500/30 px-4 py-2 text-xs text-amber-200 flex items-center gap-2"
+          className="bg-amber-500/15 border-b border-amber-500/30 px-4 py-1.5 text-xs text-amber-200 flex items-center gap-2"
         >
-          <Sparkles className="h-4 w-4 text-amber-400 shrink-0" />
+          <Sparkles className="h-3.5 w-3.5 text-amber-400 shrink-0" />
           <div className="truncate">
             <strong className="text-amber-100">Interviewer Follow-Up:</strong>{" "}
             {session.followUpPrompts[session.followUpPrompts.length - 1].text}
@@ -673,7 +924,10 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                 <div className="mt-4 pt-3 border-t border-slate-800 space-y-2">
                   <div className="font-semibold text-amber-300">Follow-up Requirements</div>
                   {session.followUpPrompts.map((f) => (
-                    <div key={f.id} className="rounded bg-amber-500/10 border border-amber-500/20 p-2 text-amber-100">
+                    <div
+                      key={f.id}
+                      className="rounded bg-amber-500/10 border border-amber-500/20 p-2 text-amber-100"
+                    >
                       {f.text}
                     </div>
                   ))}
@@ -698,7 +952,12 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                     <FileCode2 className="h-3.5 w-3.5 shrink-0" />
                     {f.path}
                   </span>
-                  {f.readOnly && <span className="text-[10px] text-slate-500">RO</span>}
+                  <span className="flex items-center gap-1">
+                    {diffBaselines[f.path] && (
+                      <Sparkles className="h-3 w-3 text-indigo-400" />
+                    )}
+                    {f.readOnly && <span className="text-[10px] text-slate-500">RO</span>}
+                  </span>
                 </button>
               ))}
 
@@ -738,13 +997,16 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                 key={f.path}
                 type="button"
                 onClick={() => setActivePath(f.path)}
-                className={`px-3 py-1 rounded text-xs font-mono transition cursor-pointer ${
+                className={`px-3 py-1 rounded text-xs font-mono transition cursor-pointer flex items-center gap-1.5 ${
                   activePath === f.path
                     ? "bg-slate-800 text-white"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
                 {f.path}
+                {diffBaselines[f.path] && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-indigo-400" />
+                )}
               </button>
             ))}
           </div>
@@ -769,8 +1031,43 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                 value={activeFile.content}
                 language={activeFile.path.endsWith(".md") ? "markdown" : session.problem.language}
                 readOnly={activeFile.readOnly}
+                diffBaseline={activeDiffEntry?.baseline ?? null}
                 onChange={handleCodeChange}
                 onSelectionChange={setSelectedCode}
+                onKeepHunk={() => {
+                  if (activeDiffEntry) {
+                    void logHunkReview(activeFile.path, activeDiffEntry.messageId, "KEEP", 1);
+                  }
+                }}
+                onUndoHunk={(nextContent) => {
+                  handleCodeChange(nextContent);
+                  void persistFile(activeFile.path, nextContent, false);
+                  if (activeDiffEntry) {
+                    void logHunkReview(activeFile.path, activeDiffEntry.messageId, "UNDO", 1);
+                  }
+                }}
+                onKeepAllHunks={(count) => {
+                  if (activeDiffEntry) {
+                    void logHunkReview(activeFile.path, activeDiffEntry.messageId, "KEEP", count);
+                  }
+                  setDiffBaselines((prev) => {
+                    const next = { ...prev };
+                    delete next[activeFile.path];
+                    return next;
+                  });
+                }}
+                onUndoAllHunks={(restored, count) => {
+                  handleCodeChange(restored);
+                  void persistFile(activeFile.path, restored, false);
+                  if (activeDiffEntry) {
+                    void logHunkReview(activeFile.path, activeDiffEntry.messageId, "UNDO", count);
+                  }
+                  setDiffBaselines((prev) => {
+                    const next = { ...prev };
+                    delete next[activeFile.path];
+                    return next;
+                  });
+                }}
                 onLargePaste={(chars) => {
                   void fetch("/api/candidate/events", {
                     method: "POST",
@@ -786,12 +1083,17 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             )}
           </div>
 
-          {/* Bottom Test Output Drawer */}
+          {/* Bottom Test Output Drawer (with Per-Test Single Run!) */}
           <div className="h-52 shrink-0 border-t border-slate-800 bg-slate-950 flex flex-col">
             <div className="h-8 px-3 border-b border-slate-800 flex items-center justify-between text-xs bg-slate-900/80">
               <span className="flex items-center gap-1.5 font-medium text-slate-300">
                 <Terminal className="h-3.5 w-3.5 text-emerald-400" />
                 Visible Test Runner
+                {latestRun?.testNameFilter && (
+                  <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 font-mono text-[10px]">
+                    filter: {latestRun.testNameFilter}
+                  </span>
+                )}
               </span>
               {latestRun && (
                 <div className="flex items-center gap-2 font-mono text-[11px]" data-testid="test-run-summary">
@@ -813,32 +1115,51 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             <div className="flex-1 overflow-y-auto p-3 font-mono text-xs space-y-2">
               {!latestRun ? (
                 <div className="text-slate-500">
-                  Click &quot;Run Visible Tests&quot; to execute the visible test suite in the sandbox.
+                  Click &quot;Run Visible Tests&quot; to run the visible test suite, or click Run next to any individual test case.
                 </div>
               ) : (
                 <>
                   {latestRun.testCases.length > 0 && (
                     <div className="grid grid-cols-1 gap-1">
-                      {latestRun.testCases.map((tc, idx) => (
-                        <div
-                          key={idx}
-                          className="flex items-start gap-2 rounded bg-slate-900 px-2.5 py-1.5 border border-slate-800"
-                        >
-                          {tc.passed ? (
-                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 mt-0.5 shrink-0" />
-                          ) : (
-                            <XCircle className="h-3.5 w-3.5 text-rose-400 mt-0.5 shrink-0" />
-                          )}
-                          <div className="min-w-0">
-                            <div className="text-slate-200">{tc.name}</div>
-                            {tc.error && (
-                              <pre className="text-[11px] text-rose-300 whitespace-pre-wrap mt-1">
-                                {tc.error}
-                              </pre>
-                            )}
+                      {latestRun.testCases.map((tc, idx) => {
+                        const shortName = tc.name.split(".").pop() || tc.name;
+                        return (
+                          <div
+                            key={idx}
+                            className="flex items-start justify-between gap-2 rounded bg-slate-900 px-2.5 py-1.5 border border-slate-800"
+                          >
+                            <div className="flex items-start gap-2 min-w-0">
+                              {tc.passed ? (
+                                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 mt-0.5 shrink-0" />
+                              ) : (
+                                <XCircle className="h-3.5 w-3.5 text-rose-400 mt-0.5 shrink-0" />
+                              )}
+                              <div className="min-w-0">
+                                <div className="text-slate-200 truncate">{tc.name}</div>
+                                {tc.error && (
+                                  <pre className="text-[11px] text-rose-300 whitespace-pre-wrap mt-1">
+                                    {tc.error}
+                                  </pre>
+                                )}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              data-testid={`run-single-test-${idx}`}
+                              disabled={running}
+                              onClick={() => void handleRunTests(shortName)}
+                              className="shrink-0 inline-flex items-center gap-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2 py-0.5 text-[10px] font-sans text-slate-200 cursor-pointer"
+                            >
+                              {running && runningFilter === shortName ? (
+                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                              ) : (
+                                <Play className="h-2.5 w-2.5" />
+                              )}
+                              Run
+                            </button>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                   {latestRun.stderr && (
@@ -852,7 +1173,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           </div>
         </section>
 
-        {/* Right Pane: AI Assistant Sidebar */}
+        {/* Right Pane: Streaming AI Assistant Sidebar */}
         <aside className="w-96 shrink-0 border-l border-slate-800 bg-slate-900/80 flex flex-col min-h-0">
           <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -870,14 +1191,21 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             </div>
           </div>
 
+          {compactedBanner && (
+            <div className="px-3 py-1.5 bg-sky-500/15 border-b border-sky-500/30 text-[11px] text-sky-200">
+              Earlier conversation history was automatically compacted to stay within context budget.
+            </div>
+          )}
+
           <div className="flex-1 overflow-y-auto p-3 space-y-3" data-testid="ai-chat-feed">
-            {session.aiMessages.length === 0 && (
+            {session.aiMessages.length === 0 && streamingText === null && (
               <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-xs text-slate-400 space-y-1.5">
                 <div className="font-medium text-slate-200">Collaborate with AI</div>
                 <p>
-                  Ask questions about bugs, edge cases, or design trade-offs. Your active file (
-                  <code className="text-indigo-300">{activeFile?.path || "none"}</code>) is
-                  automatically included as context.
+                  AI sees your visible file tree and active file (
+                  <code className="text-indigo-300">{activeFile?.path || "none"}</code>). Toggle{" "}
+                  <strong className="text-slate-200">Plan Mode</strong> to outline architecture
+                  before editing code.
                 </p>
               </div>
             )}
@@ -892,7 +1220,14 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                 }`}
               >
                 <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-slate-400 mb-1.5">
-                  <span>{msg.role === "USER" ? "You" : "AI Assistant"}</span>
+                  <span className="flex items-center gap-1.5">
+                    {msg.role === "USER" ? "You" : "AI Assistant"}
+                    {msg.planMode && (
+                      <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 normal-case">
+                        Plan
+                      </span>
+                    )}
+                  </span>
                   {msg.appliedCount > 0 && (
                     <span className="text-emerald-400">Applied ×{msg.appliedCount}</span>
                   )}
@@ -905,7 +1240,9 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                     {parseCodeBlocks(msg.content).map((part, idx) =>
                       part.type === "text" ? (
                         <div key={idx} className="whitespace-pre-wrap">
-                          {part.text.trim()}
+                          {renderTextWithFileLinks(part.text.trim(), knownFilePaths, (p) =>
+                            setActivePath(p)
+                          )}
                         </div>
                       ) : (
                         <div
@@ -918,7 +1255,8 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                               type="button"
                               data-testid={`apply-code-btn-${msg.id}-${idx}`}
                               onClick={() => handleApplyCodeBlock(msg.id, part.text)}
-                              className="inline-flex items-center gap-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white px-2 py-0.5 font-medium transition cursor-pointer"
+                              style={{ backgroundColor: brand.primaryColor }}
+                              className="inline-flex items-center gap-1 rounded hover:opacity-95 text-white px-2 py-0.5 font-medium transition cursor-pointer"
                             >
                               <Sparkles className="h-3 w-3" />
                               Apply to {activeFile && !activeFile.readOnly ? activeFile.path : "File"}
@@ -934,37 +1272,73 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                 )}
               </div>
             ))}
+
+            {streamingText !== null && (
+              <div
+                data-testid="ai-streaming-bubble"
+                className="rounded-xl p-3 text-xs leading-relaxed bg-slate-950 border border-indigo-500/40 text-slate-200 mr-2"
+              >
+                <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-indigo-300 mb-1.5">
+                  <Loader2 className="h-3 w-3 animate-spin" /> AI Streaming...
+                </div>
+                <div className="whitespace-pre-wrap">{streamingText || "Thinking..."}</div>
+              </div>
+            )}
           </div>
 
           <form onSubmit={handleSendChat} className="p-3 border-t border-slate-800 bg-slate-900 space-y-2">
             {chatError && (
-              <div className="text-[11px] text-rose-300 bg-rose-950/60 border border-rose-800 rounded p-2">
+              <div
+                data-testid="ai-chat-error"
+                className="text-[11px] text-amber-200 bg-amber-950/60 border border-amber-800 rounded p-2"
+              >
                 {chatError}
               </div>
             )}
-            <label className="flex items-center gap-2 text-[11px] text-slate-400 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={includeLastError}
-                onChange={(e) => setIncludeLastError(e.target.checked)}
-                className="rounded border-slate-600 bg-slate-800"
-              />
-              Attach active file ({activeFile?.path || "none"}) &amp; latest test output
-            </label>
+            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+              <label className="flex items-center gap-1.5 cursor-pointer truncate">
+                <input
+                  type="checkbox"
+                  checked={includeLastError}
+                  onChange={(e) => setIncludeLastError(e.target.checked)}
+                  className="rounded border-slate-600 bg-slate-800"
+                />
+                <span className="truncate">File ({activeFile?.path || "none"}) + tests</span>
+              </label>
+
+              <button
+                type="button"
+                data-testid="plan-mode-toggle"
+                onClick={() => setPlanMode((p) => !p)}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition cursor-pointer shrink-0 ${
+                  planMode
+                    ? "bg-sky-500/20 border-sky-400 text-sky-200"
+                    : "bg-slate-800 border-slate-700 text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Compass className="h-3 w-3" />
+                {planMode ? "Plan Mode: ON" : "Plan Mode"}
+              </button>
+            </div>
             <div className="flex gap-2">
               <input
                 data-testid="ai-chat-input"
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
                 disabled={chatSending || session.aiBudget.turnsRemaining <= 0}
-                placeholder="Ask AI to help debug or design..."
+                placeholder={
+                  planMode
+                    ? "Ask AI to outline a plan before editing code..."
+                    : "Ask AI to help debug or design..."
+                }
                 className="flex-1 rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
               />
               <button
                 type="submit"
                 data-testid="ai-chat-send"
                 disabled={chatSending || !chatInput.trim() || session.aiBudget.turnsRemaining <= 0}
-                className="rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white px-3 py-2 transition cursor-pointer"
+                style={{ backgroundColor: brand.primaryColor }}
+                className="rounded-lg hover:opacity-95 disabled:opacity-40 text-white px-3 py-2 transition cursor-pointer"
               >
                 {chatSending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
               </button>

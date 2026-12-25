@@ -53,12 +53,18 @@ export const TimelineEventTypeSchema = z.enum([
   "AI_PROMPT",
   "AI_RESPONSE",
   "AI_CODE_APPLIED",
+  "AI_HUNK_REVIEWED",
+  "AI_ERROR",
   "RUN_STARTED",
   "RUN_COMPLETED",
   "INTEGRITY_SIGNAL",
   "NOTE_ADDED",
   "TIME_EXTENDED",
   "FOLLOWUP_SENT",
+  "PHASE_REVEALED",
+  "CANDIDATE_PRESENCE",
+  "INTERVIEW_ENDED",
+  "INTERVIEW_RESUMED",
   "EVALUATION_COMPLETED",
   "EVALUATION_FAILED",
   "DECISION_SUBMITTED",
@@ -110,16 +116,36 @@ export const AiPolicySnapshotSchema = z.object({
 });
 export type AiPolicySnapshot = z.infer<typeof AiPolicySnapshotSchema>;
 
+export const HiddenPhaseSchema = z.object({
+  id: z.string().min(1).max(64),
+  title: z.string().min(1).max(160),
+  files: z.array(CodeFileSchema).min(1),
+});
+export type HiddenPhase = z.infer<typeof HiddenPhaseSchema>;
+
+export const BrandConfigSchema = z.object({
+  appName: z.string().min(1).max(80).default("AI Interview Studio"),
+  tagline: z.string().min(1).max(160).default("Technical Assessment Platform"),
+  logoUrl: z.string().max(262_144).nullable().optional(),
+  primaryColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).default("#4f46e5"),
+  accentColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).default("#059669"),
+  surfaceColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).default("#f8fafc"),
+  ideSurfaceColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).default("#0f172a"),
+});
+export type BrandConfig = z.infer<typeof BrandConfigSchema>;
+
 export const ProblemSnapshotSchema = z.object({
   title: z.string(),
   slug: z.string(),
   descriptionMd: z.string(),
+  assistantContext: z.string().default(""),
   language: LanguageSchema,
   difficulty: DifficultySchema,
   version: z.number().int().min(1),
   starterFiles: z.array(CodeFileSchema),
   visibleTests: z.array(CodeFileSchema),
   hiddenTests: z.array(CodeFileSchema),
+  hiddenPhases: z.array(HiddenPhaseSchema).default([]),
 });
 export type ProblemSnapshot = z.infer<typeof ProblemSnapshotSchema>;
 
@@ -148,6 +174,9 @@ export const DeterministicMetricsSchema = z.object({
   aiTokensUsed: z.number().int().min(0),
   estimatedCodingCostUsd: z.number().min(0),
   aiApplyCount: z.number().int().min(0),
+  hunksKept: z.number().int().min(0).default(0),
+  hunksUndone: z.number().int().min(0).default(0),
+  planModeTurns: z.number().int().min(0).default(0),
   postApplyEditCount: z.number().int().min(0),
   largePasteCount: z.number().int().min(0),
   tabBlurCount: z.number().int().min(0),
@@ -167,6 +196,7 @@ export const AiEvaluationOutputSchema = z.object({
   summary: z.string().min(1),
   strengths: z.array(z.string().min(1)),
   risks: z.array(z.string().min(1)),
+  openQuestionsForDebrief: z.array(z.string().min(1)).default([]),
 });
 export type AiEvaluationOutput = z.infer<typeof AiEvaluationOutputSchema>;
 
@@ -204,12 +234,14 @@ export const CreateProblemSchema = z.object({
   slug: z.string().min(2).max(80).regex(/^[a-z0-9-]+$/),
   title: z.string().min(3).max(160),
   descriptionMd: z.string().min(10),
+  assistantContext: z.string().max(4000).default(""),
   language: LanguageSchema,
   difficulty: DifficultySchema.default("MEDIUM"),
   defaultDurationMin: z.number().int().min(5).max(180).default(45),
   starterFiles: z.array(CodeFileSchema).min(1),
   visibleTests: z.array(CodeFileSchema).min(1),
   hiddenTests: z.array(CodeFileSchema).min(1),
+  hiddenPhases: z.array(HiddenPhaseSchema).default([]),
   rubric: RubricSchema,
   defaultCodingModelId: z.string().optional().nullable(),
   defaultSystemPrompt: z.string().min(10).default(

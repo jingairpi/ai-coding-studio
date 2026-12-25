@@ -68,6 +68,9 @@ function buildEvaluatorPrompt(input: EvaluationPipelineInput): {
       summary: "2-3 sentence executive synthesis",
       strengths: ["concrete strength"],
       risks: ["concrete risk or gap"],
+      openQuestionsForDebrief: [
+        "Targeted follow-up question probing candidate reasoning or unverified AI edits",
+      ],
     }),
   ].join("\n");
 
@@ -233,11 +236,31 @@ function buildMockEvaluation(input: EvaluationPipelineInput): AiEvaluationOutput
     risks.push("No major behavioral or functional risks flagged by automated checks.");
   }
 
+  const openQuestionsForDebrief: string[] = [];
+  if (metrics.hunksUndone > 0) {
+    openQuestionsForDebrief.push(
+      `Walk through why you reverted ${metrics.hunksUndone} AI-suggested diff hunk(s) and what flaw you spotted.`
+    );
+  } else if (metrics.aiApplyCount > 0 && metrics.postApplyEditCount === 0) {
+    openQuestionsForDebrief.push(
+      "Explain the exact invariants enforced by the AI-generated code you applied and how you would harden it under production concurrency."
+    );
+  }
+  if (metrics.hiddenPassRate < 1) {
+    openQuestionsForDebrief.push(
+      `Hidden edge cases achieved ${metrics.hiddenPassed}/${metrics.hiddenTotal}; what boundary conditions would you test next?`
+    );
+  }
+  openQuestionsForDebrief.push(
+    `How would you evolve ${input.problemTitle} for horizontal scale and crash recovery in production?`
+  );
+
   return {
     dimensions,
     summary: `Candidate completed ${input.problemTitle} in ${metrics.timeSpentSec}s with ${Math.round(metrics.visiblePassRate * 100)}% visible and ${Math.round(metrics.hiddenPassRate * 100)}% hidden test pass rates, using ${metrics.aiTurnsUsed} AI prompt(s).`,
     strengths,
     risks,
+    openQuestionsForDebrief,
   };
 }
 

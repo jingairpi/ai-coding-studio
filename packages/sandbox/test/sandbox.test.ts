@@ -135,4 +135,39 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(parsed.total).toBe(2);
     expect(parsed.cases[1].error).toContain("expected false");
   });
+
+  it("executes a single filtered Python test case and rejects unsafe filter characters", async () => {
+    const res = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      testNameFilter: "test_ok",
+      workspaceFiles: [{ path: "calc.py", content: "def add(a, b): return a + b\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/test_calc.py",
+          content: [
+            "import unittest",
+            "from calc import add",
+            "class TestCalc(unittest.TestCase):",
+            "    def test_ok(self): self.assertEqual(add(2, 3), 5)",
+            "    def test_fail(self): self.assertEqual(add(2, 2), 5)",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(res.status).toBe("PASSED");
+    expect(res.passedCount).toBe(1);
+    expect(res.totalCount).toBe(1);
+
+    await expect(
+      executeInSandbox({
+        language: "python",
+        mode: "local-fallback",
+        testNameFilter: "test_ok; cat /etc/passwd",
+        workspaceFiles: [],
+        testFiles: [],
+      })
+    ).rejects.toThrow(/Invalid test name filter/);
+  });
 });

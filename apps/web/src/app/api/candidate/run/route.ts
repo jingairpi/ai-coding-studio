@@ -1,4 +1,9 @@
-import { parseJsonWithSchema, ProblemSnapshotSchema, type CodeFile } from "@ais/shared";
+import {
+  parseJsonWithSchema,
+  ProblemSnapshotSchema,
+  sanitizeTestNameFilter,
+  type CodeFile,
+} from "@ais/shared";
 import { executeInSandbox } from "@ais/sandbox";
 import { appendTimelineEvent } from "@/lib/event-bus";
 import { prisma } from "@/lib/prisma";
@@ -8,7 +13,7 @@ import {
   requireCandidateSession,
 } from "@/lib/session-service";
 
-export async function POST() {
+export async function POST(req: Request) {
   const auth = await requireCandidateSession();
   if ("error" in auth) return auth.error;
 
@@ -17,6 +22,20 @@ export async function POST() {
     return Response.json(
       { error: "Interview session is not active." },
       { status: 409 }
+    );
+  }
+
+  let testNameFilter: string | undefined;
+  try {
+    const raw = await req.text();
+    if (raw.trim()) {
+      const parsed = JSON.parse(raw) as { testNameFilter?: string };
+      testNameFilter = sanitizeTestNameFilter(parsed.testNameFilter);
+    }
+  } catch (err) {
+    return Response.json(
+      { error: err instanceof Error ? err.message : "Invalid test run request" },
+      { status: 400 }
     );
   }
 
@@ -34,7 +53,11 @@ export async function POST() {
     type: "RUN_STARTED",
     actorRole: "CANDIDATE",
     visibility: "INTERVIEWER_ONLY",
-    payload: { kind: "VISIBLE", language: problemSnapshot.language },
+    payload: {
+      kind: "VISIBLE",
+      language: problemSnapshot.language,
+      ...(testNameFilter ? { testNameFilter } : {}),
+    },
   });
 
   // Only visible tests are mounted during candidate runs (never hiddenTests)
@@ -42,6 +65,7 @@ export async function POST() {
     language: problemSnapshot.language,
     workspaceFiles,
     testFiles: problemSnapshot.visibleTests,
+    testNameFilter,
   });
 
   const evt = await appendTimelineEvent({
@@ -56,6 +80,7 @@ export async function POST() {
       totalCount: result.totalCount,
       durationMs: result.durationMs,
       sandboxMode: result.sandboxMode,
+      ...(testNameFilter ? { testNameFilter } : {}),
     },
   });
 
@@ -90,6 +115,7 @@ export async function POST() {
       stdout: runRecord.stdout,
       stderr: runRecord.stderr,
       testCases: result.testCases,
+      testNameFilter: testNameFilter ?? null,
       createdAt: runRecord.createdAt.toISOString(),
     },
   });

@@ -8,6 +8,7 @@ export interface SandboxExecutionRequest {
   language: Language;
   workspaceFiles: CodeFile[];
   testFiles: CodeFile[];
+  testNameFilter?: string;
   mode?: SandboxModeOption;
   timeoutMs?: number;
 }

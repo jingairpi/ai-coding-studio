@@ -2,10 +2,12 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { Code2, ShieldCheck, ArrowRight, AlertCircle } from "lucide-react";
+import { ShieldCheck, ArrowRight, AlertCircle } from "lucide-react";
+import { BrandMark, useBrand } from "@/components/BrandProvider";
 
 export default function LoginPage() {
   const router = useRouter();
+  const { brand } = useBrand();
   const [email, setEmail] = useState("interviewer@studio.local");
   const [password, setPassword] = useState("interviewer123!");
   const [error, setError] = useState<string | null>(null);
@@ -40,20 +42,22 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-950 flex items-center justify-center p-6">
+    <div
+      className="min-h-screen flex items-center justify-center p-6"
+      style={{ backgroundColor: brand.ideSurfaceColor }}
+    >
       <div className="w-full max-w-md bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden">
         <div className="px-8 pt-8 pb-6 border-b border-slate-100 bg-slate-50/70">
-          <div className="flex items-center gap-3 mb-3">
-            <div className="h-10 w-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-sm">
-              <Code2 className="h-5 w-5" />
-            </div>
+          <div className="flex items-center gap-3 mb-2">
+            <BrandMark size="lg" />
             <div>
-              <h1 className="text-lg font-semibold text-slate-900 leading-tight">
-                AI Interview Studio
+              <h1
+                data-testid="login-brand-name"
+                className="text-lg font-semibold text-slate-900 leading-tight"
+              >
+                {brand.appName}
               </h1>
-              <p className="text-xs text-slate-500">
-                Staff Console — Interviewers &amp; Administrators
-              </p>
+              <p className="text-xs text-slate-500">{brand.tagline}</p>
             </div>
           </div>
         </div>
@@ -80,7 +84,7 @@ export default function LoginPage() {
               required
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+              className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2"
             />
           </div>
 
@@ -95,7 +99,7 @@ export default function LoginPage() {
               required
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+              className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2"
             />
           </div>
 
@@ -103,7 +107,8 @@ export default function LoginPage() {
             type="submit"
             data-testid="login-submit"
             disabled={loading}
-            className="w-full flex items-center justify-center gap-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-medium py-2.5 px-4 text-sm transition cursor-pointer"
+            style={{ backgroundColor: brand.primaryColor }}
+            className="w-full flex items-center justify-center gap-2 rounded-lg hover:opacity-95 disabled:opacity-50 text-white font-medium py-2.5 px-4 text-sm transition cursor-pointer"
           >
             {loading ? "Signing in..." : "Sign in to Studio"}
             <ArrowRight className="h-4 w-4" />
@@ -111,7 +116,7 @@ export default function LoginPage() {
 
           <div className="pt-4 border-t border-slate-100">
             <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500 mb-2">
-              <ShieldCheck className="h-3.5 w-3.5 text-indigo-500" />
+              <ShieldCheck className="h-3.5 w-3.5" style={{ color: brand.primaryColor }} />
               Seeded Local Dev Accounts (Quick Fill)
             </div>
             <div className="grid grid-cols-2 gap-2">
@@ -122,7 +127,7 @@ export default function LoginPage() {
                   setEmail("admin@studio.local");
                   setPassword("admin123!");
                 }}
-                className="text-left rounded-lg border border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/40 px-3 py-2 text-xs transition cursor-pointer"
+                className="text-left rounded-lg border border-slate-200 hover:bg-slate-50 px-3 py-2 text-xs transition cursor-pointer"
               >
                 <div className="font-semibold text-slate-800">Admin</div>
                 <div className="text-slate-500 truncate">admin@studio.local</div>
@@ -134,7 +139,7 @@ export default function LoginPage() {
                   setEmail("interviewer@studio.local");
                   setPassword("interviewer123!");
                 }}
-                className="text-left rounded-lg border border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/40 px-3 py-2 text-xs transition cursor-pointer"
+                className="text-left rounded-lg border border-slate-200 hover:bg-slate-50 px-3 py-2 text-xs transition cursor-pointer"
               >
                 <div className="font-semibold text-slate-800">Interviewer</div>
                 <div className="text-slate-500 truncate">interviewer@studio.local</div>

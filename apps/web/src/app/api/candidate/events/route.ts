@@ -16,6 +16,13 @@ const CandidateEventSchema = z.discriminatedUnion("kind", [
     mode: z.enum(["REPLACE_FILE", "REPLACE_SELECTION"]).default("REPLACE_FILE"),
   }),
   z.object({
+    kind: z.literal("AI_HUNK_REVIEWED"),
+    messageId: z.string().min(1),
+    filePath: z.string().min(1).max(200),
+    action: z.enum(["KEEP", "UNDO"]),
+    count: z.number().int().min(1).max(200).default(1),
+  }),
+  z.object({
     kind: z.literal("INTEGRITY_SIGNAL"),
     signal: z.enum(["LARGE_PASTE", "TAB_BLUR"]),
     detail: z.string().max(300).optional(),
@@ -51,6 +58,40 @@ export async function POST(req: Request) {
         },
       });
       await createWorkspaceSnapshot(latest.id, "AI_APPLY");
+      return Response.json({ ok: true });
+    }
+
+    if (evt.kind === "AI_HUNK_REVIEWED") {
+      await prisma.aiMessage.updateMany({
+        where: { id: evt.messageId, sessionId: latest.id },
+        data:
+          evt.action === "KEEP"
+            ? { hunksKept: { increment: evt.count } }
+            : { hunksUndone: { increment: evt.count } },
+      });
+
+      if (evt.action === "UNDO") {
+        // Silently inform Coding AI on the candidate's next prompt that hunks were reverted
+        await prisma.interviewSession.update({
+          where: { id: latest.id },
+          data: {
+            pendingAiReviewNote: `The candidate reverted ${evt.count} AI-suggested diff hunk(s) in ${evt.filePath}. Respect their current file contents and do not re-introduce rejected edits without explaining why.`,
+          },
+        });
+      }
+
+      await appendTimelineEvent({
+        sessionId: latest.id,
+        type: "AI_HUNK_REVIEWED",
+        actorRole: "CANDIDATE",
+        visibility: "INTERVIEWER_ONLY",
+        payload: {
+          messageId: evt.messageId,
+          filePath: evt.filePath,
+          action: evt.action,
+          count: evt.count,
+        },
+      });
       return Response.json({ ok: true });
     }
 

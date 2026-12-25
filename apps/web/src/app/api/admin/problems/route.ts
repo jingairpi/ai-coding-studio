@@ -7,6 +7,7 @@ function serializeProblem(p: {
   slug: string;
   title: string;
   descriptionMd: string;
+  assistantContext: string;
   language: string;
   difficulty: string;
   defaultDurationMin: number;
@@ -14,6 +15,7 @@ function serializeProblem(p: {
   starterFilesJson: string;
   visibleTestsJson: string;
   hiddenTestsJson: string;
+  hiddenPhasesJson: string;
   rubricJson: string;
   defaultCodingModelId: string | null;
   defaultSystemPrompt: string;
@@ -28,6 +30,7 @@ function serializeProblem(p: {
     slug: p.slug,
     title: p.title,
     descriptionMd: p.descriptionMd,
+    assistantContext: p.assistantContext,
     language: p.language,
     difficulty: p.difficulty,
     defaultDurationMin: p.defaultDurationMin,
@@ -35,6 +38,7 @@ function serializeProblem(p: {
     starterFiles: JSON.parse(p.starterFilesJson),
     visibleTests: JSON.parse(p.visibleTestsJson),
     hiddenTests: JSON.parse(p.hiddenTestsJson),
+    hiddenPhases: JSON.parse(p.hiddenPhasesJson || "[]"),
     rubric: JSON.parse(p.rubricJson),
     defaultCodingModelId: p.defaultCodingModelId,
     defaultSystemPrompt: p.defaultSystemPrompt,
@@ -80,11 +84,20 @@ export async function POST(req: Request) {
       readOnly: true,
     }));
 
+    const hiddenPhases = (data.hiddenPhases ?? []).map((ph) => ({
+      ...ph,
+      files: ph.files.map((f) => ({
+        ...f,
+        path: sanitizeWorkspacePath(f.path),
+      })),
+    }));
+
     const created = await prisma.problem.create({
       data: {
         slug: data.slug,
         title: data.title,
         descriptionMd: data.descriptionMd,
+        assistantContext: data.assistantContext || "",
         language: data.language,
         difficulty: data.difficulty,
         defaultDurationMin: data.defaultDurationMin,
@@ -92,6 +105,7 @@ export async function POST(req: Request) {
         starterFilesJson: JSON.stringify(starterFiles),
         visibleTestsJson: JSON.stringify(visibleTests),
         hiddenTestsJson: JSON.stringify(hiddenTests),
+        hiddenPhasesJson: JSON.stringify(hiddenPhases),
         rubricJson: JSON.stringify(data.rubric),
         defaultCodingModelId: data.defaultCodingModelId || null,
         defaultSystemPrompt: data.defaultSystemPrompt,

@@ -7,9 +7,14 @@ const RESERVED_FILENAMES = new Set([
   "_ais_runner.go",
 ]);
 
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const TEST_FILTER_RE = /^[A-Za-z0-9_.:/\- ]{1,160}$/;
+const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
+const MAX_LOGO_DATA_URI_BYTES = 262_144;
+
 /**
  * Validates and normalizes workspace file paths to prevent path traversal,
- * hidden test clobbering, and sandbox runner hijacking (Stage 3 DV-01).
+ * hidden test clobbering, and sandbox runner hijacking.
  */
 export function sanitizeWorkspacePath(rawPath: string): string {
   const trimmed = rawPath.trim().replace(/\\/g, "/");
@@ -48,11 +53,15 @@ export function sanitizeWorkspacePath(rawPath: string): string {
 export function assertCandidateCanWritePath(
   rawPath: string,
   starterFiles: ReadonlyArray<CodeFile>,
-  hiddenTestFiles: ReadonlyArray<CodeFile>
+  hiddenTestFiles: ReadonlyArray<CodeFile>,
+  unrevealedPhaseFiles: ReadonlyArray<CodeFile> = []
 ): string {
   const normalized = sanitizeWorkspacePath(rawPath);
-  const hiddenSet = new Set(hiddenTestFiles.map((f) => sanitizeWorkspacePath(f.path)));
-  if (hiddenSet.has(normalized)) {
+  const protectedSet = new Set([
+    ...hiddenTestFiles.map((f) => sanitizeWorkspacePath(f.path)),
+    ...unrevealedPhaseFiles.map((f) => sanitizeWorkspacePath(f.path)),
+  ]);
+  if (protectedSet.has(normalized)) {
     throw new Error(`Cannot write to protected evaluation path: ${normalized}`);
   }
   const matchingStarter = starterFiles.find(
@@ -62,6 +71,53 @@ export function assertCandidateCanWritePath(
     throw new Error(`Cannot modify read-only file: ${normalized}`);
   }
   return normalized;
+}
+
+export function sanitizeTestNameFilter(rawFilter: string | null | undefined): string | undefined {
+  if (!rawFilter) return undefined;
+  const trimmed = rawFilter.trim();
+  if (!trimmed) return undefined;
+  if (!TEST_FILTER_RE.test(trimmed)) {
+    throw new Error("Invalid test name filter characters");
+  }
+  return trimmed;
+}
+
+export function validateHexColor(raw: string): string {
+  const trimmed = raw.trim();
+  if (!HEX_COLOR_RE.test(trimmed)) {
+    throw new Error(`Invalid hex color: ${raw}`);
+  }
+  return trimmed.toLowerCase();
+}
+
+export function validateLogoUrl(raw: string | null | undefined): string | null {
+  if (!raw || !raw.trim()) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length > MAX_LOGO_DATA_URI_BYTES) {
+    throw new Error("Logo image exceeds 256 KB maximum size");
+  }
+  if (trimmed.startsWith("/")) {
+    if (trimmed.includes("..") || /[\x00-\x1f]/.test(trimmed)) {
+      throw new Error("Invalid relative logo path");
+    }
+    return trimmed;
+  }
+  if (trimmed.startsWith("data:")) {
+    if (!SAFE_DATA_IMAGE_RE.test(trimmed)) {
+      throw new Error("Uploaded logo must be a valid base64 PNG, JPEG, or WebP image");
+    }
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new Error("Logo URL must use http:// or https://");
+    }
+    return parsed.toString();
+  } catch {
+    throw new Error("Invalid logo URL format");
+  }
 }
 
 export function maskSecret(secret: string | null | undefined): string | null {

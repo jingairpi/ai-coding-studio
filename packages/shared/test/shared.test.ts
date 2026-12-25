@@ -2,13 +2,18 @@ import { describe, expect, it } from "vitest";
 import {
   assertCandidateCanWritePath,
   assertValidSessionTransition,
+  BrandConfigSchema,
   canTransitionSessionStatus,
   computeFinalScoreWithOverrides,
+  computeLineDiffHunks,
   computeWeightedScore,
   computeWorkspaceDiff,
   isSessionExpired,
+  revertDiffHunk,
   RubricSchema,
+  sanitizeTestNameFilter,
   sanitizeWorkspacePath,
+  validateLogoUrl,
 } from "../src/index.ts";
 
 describe("packages/shared — state machine", () => {
@@ -145,5 +150,26 @@ describe("packages/shared — workspace diff", () => {
     expect(summary).toEqual({ filesChanged: 1, linesAdded: 2, linesRemoved: 1 });
     expect(unifiedDiff).toContain("--- a/app.py");
     expect(unifiedDiff).toContain("+3: c = 4");
+  });
+
+  it("computes line diff hunks and cleanly reverts a single hunk", () => {
+    const before = "line1\nold2\nline3\nold4\nline5";
+    const after = "line1\nnew2a\nnew2b\nline3\nnew4\nline5";
+    const hunks = computeLineDiffHunks(before, after);
+    expect(hunks).toHaveLength(2);
+    expect(hunks[0].removedLines).toEqual(["old2"]);
+    expect(hunks[0].addedLines).toEqual(["new2a", "new2b"]);
+
+    const revertedFirst = revertDiffHunk(before, after, 0);
+    expect(revertedFirst).toBe("line1\nold2\nline3\nnew4\nline5");
+  });
+
+  it("validates test filters and branding config safely", () => {
+    expect(sanitizeTestNameFilter("test_inc401_xid31")).toBe("test_inc401_xid31");
+    expect(() => sanitizeTestNameFilter("test; rm -rf /")).toThrow();
+    expect(validateLogoUrl("https://example.com/logo.png")).toBe("https://example.com/logo.png");
+    expect(() => validateLogoUrl("javascript:alert(1)")).toThrow();
+    expect(() => validateLogoUrl("data:image/svg+xml;base64,PHNjcmlwdD4=")).toThrow();
+    expect(BrandConfigSchema.parse({ appName: "Acme Hire", primaryColor: "#1d4ed8" }).primaryColor).toBe("#1d4ed8");
   });
 });

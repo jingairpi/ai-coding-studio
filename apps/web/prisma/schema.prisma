@@ -9,6 +9,18 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+model BrandConfig {
+  id              String   @id @default("default")
+  appName         String   @default("AI Interview Studio")
+  tagline         String   @default("Technical Assessment Platform")
+  logoUrl         String?
+  primaryColor    String   @default("#4f46e5")
+  accentColor     String   @default("#059669")
+  surfaceColor    String   @default("#f8fafc")
+  ideSurfaceColor String   @default("#0f172a")
+  updatedAt       DateTime @updatedAt
+}
+
 model User {
   id           String   @id @default(cuid())
   email        String   @unique
@@ -53,6 +65,7 @@ model Problem {
   slug                 String   @unique
   title                String
   descriptionMd        String
+  assistantContext     String   @default("")
   language             String   // python | typescript | go
   difficulty           String   @default("MEDIUM") // EASY | MEDIUM | HARD
   defaultDurationMin   Int      @default(45)
@@ -60,6 +73,7 @@ model Problem {
   starterFilesJson     String
   visibleTestsJson     String
   hiddenTestsJson      String
+  hiddenPhasesJson     String   @default("[]")
   rubricJson           String
   defaultCodingModelId String?
   defaultSystemPrompt  String
@@ -90,7 +104,13 @@ model InterviewSession {
   problemSnapshotJson    String
   rubricSnapshotJson     String
   aiPolicySnapshotJson   String
+  revealedPhaseIdsJson   String    @default("[]")
   followUpPromptsJson    String    @default("[]")
+  candidateActiveFile    String?
+  candidateLastSeenAt    DateTime?
+  endedByInterviewer     Boolean   @default(false)
+  preEndStatus           String?
+  pendingAiReviewNote    String?
   durationSec            Int
   extraTimeSec           Int       @default(0)
   startedAt              DateTime?
@@ -160,7 +180,10 @@ model AiMessage {
   outputTokens     Int      @default(0)
   latencyMs        Int      @default(0)
   estimatedCostUsd Float    @default(0)
+  planMode         Boolean  @default(false)
   appliedCount     Int      @default(0)
+  hunksKept        Int      @default(0)
+  hunksUndone      Int      @default(0)
   createdAt        DateTime @default(now())
 
   session InterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
@@ -233,6 +256,7 @@ model EvaluationReport {
   aiSummary                String    @default("")
   aiStrengthsJson          String    @default("[]")
   aiRisksJson              String    @default("[]")
+  openQuestionsJson        String    @default("[]")
   evaluatorInputTokens     Int       @default(0)
   evaluatorOutputTokens    Int       @default(0)
   evaluatorCostUsd         Float     @default(0)

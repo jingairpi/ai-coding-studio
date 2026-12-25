@@ -2,14 +2,23 @@
 
 :root {
   color-scheme: light;
+  --brand-primary: #4f46e5;
+  --brand-accent: #059669;
+  --brand-surface: #f8fafc;
+  --brand-ide-surface: #0f172a;
 }
 
 body {
   font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
-  background-color: #f8fafc;
+  background-color: var(--brand-surface);
   color: #0f172a;
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.ais-hunk-added-line {
+  background: rgba(16, 185, 129, 0.16) !important;
+  border-left: 3px solid #10b981;
 }

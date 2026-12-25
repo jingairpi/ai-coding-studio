@@ -37,11 +37,16 @@ export async function PUT(req: Request) {
       ProblemSnapshotSchema
     );
 
-    // Stage 3 DV-01: enforce strict path sanitization + protect hidden tests & read-only files
+    const revealedIds = new Set(JSON.parse(latest.revealedPhaseIdsJson || "[]") as string[]);
+    const unrevealedPhaseFiles = (problemSnapshot.hiddenPhases ?? [])
+      .filter((ph) => !revealedIds.has(ph.id))
+      .flatMap((ph) => ph.files);
+
     const safePath = assertCandidateCanWritePath(
       body.path,
       problemSnapshot.starterFiles,
-      problemSnapshot.hiddenTests
+      problemSnapshot.hiddenTests,
+      unrevealedPhaseFiles
     );
 
     const saved = await prisma.workspaceFile.upsert({

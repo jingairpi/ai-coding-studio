@@ -2,7 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { sanitizeWorkspacePath, type Language } from "@ais/shared";
+import { sanitizeTestNameFilter, sanitizeWorkspacePath, type Language } from "@ais/shared";
 import {
   NODE_RUNNER_SCRIPT,
   parseGoTestJsonOutput,
@@ -45,7 +45,7 @@ function getNodeMajorVersion(): number {
   return match ? Number(match[1]) : 22;
 }
 
-function buildSanitizedEnv(workDir: string): Record<string, string> {
+function buildSanitizedEnv(workDir: string, testNameFilter?: string): Record<string, string> {
   return {
     PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin",
     HOME: workDir,
@@ -54,6 +54,7 @@ function buildSanitizedEnv(workDir: string): Record<string, string> {
     GOPATH: path.join(workDir, ".gopath"),
     PYTHONDONTWRITEBYTECODE: "1",
     NODE_NO_WARNINGS: "1",
+    ...(testNameFilter ? { AIS_TEST_FILTER: testNameFilter } : {}),
   };
 }
 
@@ -183,6 +184,7 @@ export async function executeInSandbox(
 ): Promise<SandboxExecutionResult> {
   const startedAt = Date.now();
   const timeoutMs = request.timeoutMs ?? (Number(process.env.SANDBOX_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS);
+  const safeFilter = sanitizeTestNameFilter(request.testNameFilter);
   const sandboxMode = resolveMode(request.language, request.mode);
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "ais-sandbox-"));
 
@@ -211,12 +213,15 @@ export async function executeInSandbox(
 
     if (sandboxMode === "DOCKER") {
       const image = DOCKER_IMAGES[request.language];
+      const goRegex = safeFilter ? safeFilter.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "";
       const innerCmd =
         request.language === "python"
           ? ["python3", "_ais_runner.py"]
           : request.language === "typescript"
             ? ["node", "--experimental-strip-types", "_ais_runner.mjs"]
-            : ["go", "test", "-json", "./..."];
+            : safeFilter
+              ? ["go", "test", "-json", "-run", goRegex, "./..."]
+              : ["go", "test", "-json", "./..."];
 
       command = "docker";
       args = [
@@ -229,6 +234,7 @@ export async function executeInSandbox(
         "--pids-limit=64",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
+        ...(safeFilter ? ["-e", `AIS_TEST_FILTER=${safeFilter}`] : []),
         "-v",
         `${workDir}:/work:rw`,
         "-w",
@@ -288,11 +294,14 @@ export async function executeInSandbox(
           };
         }
         command = "go";
-        args = ["test", "-json", "./..."];
+        const goRegex = safeFilter ? safeFilter.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "";
+        args = safeFilter
+          ? ["test", "-json", "-run", goRegex, "./..."]
+          : ["test", "-json", "./..."];
       }
     }
 
-    const env = sandboxMode === "DOCKER" ? process.env : buildSanitizedEnv(workDir);
+    const env = sandboxMode === "DOCKER" ? process.env : buildSanitizedEnv(workDir, safeFilter);
     const runResult = await runSubprocess(command, args, {
       cwd: workDir,
       env,

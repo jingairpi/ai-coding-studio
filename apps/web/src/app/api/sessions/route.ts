@@ -119,12 +119,14 @@ export async function POST(req: Request) {
       title: problem.title,
       slug: problem.slug,
       descriptionMd: problem.descriptionMd,
+      assistantContext: problem.assistantContext || "",
       language: problem.language,
       difficulty: problem.difficulty,
       version: problem.version,
       starterFiles,
       visibleTests,
       hiddenTests,
+      hiddenPhases: JSON.parse(problem.hiddenPhasesJson || "[]"),
     };
 
     const aiPolicySnapshot = {
