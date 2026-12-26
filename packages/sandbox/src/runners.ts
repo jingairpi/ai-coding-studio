@@ -206,13 +206,11 @@ def main():
                 suffix = [
                     t for t in all_tests
                     if getattr(t, "_testMethodName", "") == test_filter
-                    and not _wire_id(t.id()).startswith("ais-u:")
                 ]
             else:
                 suffix = [
                     t for t in all_tests
                     if f"{t.__class__.__qualname__}.{getattr(t, '_testMethodName', '')}" == test_filter
-                    and not _wire_id(t.id()).startswith("ais-u:")
                 ]
             if len(suffix) > 1:
                 load_errors.append({
@@ -220,6 +218,14 @@ def main():
                     "passed": False,
                     "durationMs": 0,
                     "error": f"Ambiguous shorthand filter matched {len(suffix)} tests.",
+                })
+                matched = []
+            elif len(suffix) == 1 and _wire_id(suffix[0].id()).startswith("ais-u:"):
+                load_errors.append({
+                    "name": "filter",
+                    "passed": False,
+                    "durationMs": 0,
+                    "error": "Shorthand filter matched an encoded test identifier; use the exact full wire identifier.",
                 })
                 matched = []
             else:

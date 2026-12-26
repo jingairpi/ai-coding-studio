@@ -2004,6 +2004,59 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(pyNestedRes.passedCount).toBe(1);
     expect(pyNestedRes.totalCount).toBe(1);
 
+    // Encoded (`ais-u:`) sibling tests MUST STILL count toward shorthand ambiguity for both `method` and `Class.method` -> ERROR
+    const pyEncodedAmbigTests = [
+      {
+        path: "tests/test_enc_ambig.py",
+        content: [
+          "import unittest",
+          "class A(unittest.TestCase):",
+          "    def test_ok(self): pass",
+          "class B(unittest.TestCase):",
+          '    def test_ok(self): self.fail("B failed")',
+          'B.__module__ = "ais-u:generated"',
+          'B.__qualname__ = "A"',
+        ].join("\n"),
+        readOnly: true,
+      },
+    ];
+    for (const shorthand of ["test_ok", "A.test_ok"]) {
+      const ambigRes = await executeInSandbox({
+        language: "python",
+        mode: "local-fallback",
+        workspaceFiles: pyCollisionFiles,
+        testFiles: pyEncodedAmbigTests,
+        testNameFilter: shorthand,
+      });
+      expect(ambigRes.status).toBe("ERROR");
+      expect(ambigRes.passedCount).toBe(0);
+      expect(ambigRes.stderr).toContain("Ambiguous shorthand filter");
+    }
+    const pyEncodedSurrAmbigTests = [
+      {
+        path: "tests/test_enc_surr_ambig.py",
+        content: [
+          "import unittest",
+          "class A(unittest.TestCase):",
+          "    def test_ok(self): pass",
+          "class B(unittest.TestCase):",
+          '    def test_ok(self): self.fail("B failed")',
+          'B.__qualname__ = "B\\ud800"',
+        ].join("\n"),
+        readOnly: true,
+      },
+    ];
+    const surrAmbigRes = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: pyCollisionFiles,
+      testFiles: pyEncodedSurrAmbigTests,
+      testNameFilter: "test_ok",
+    });
+    expect(surrAmbigRes.status).toBe("ERROR");
+    expect(surrAmbigRes.passedCount).toBe(0);
+    expect(surrAmbigRes.stderr).toContain("Ambiguous shorthand filter");
+
     // Python dynamically disappearing full ID MUST NOT suffix-match another method containing the full ID -> ERROR
     const pyDynSpoofTests = [
       {

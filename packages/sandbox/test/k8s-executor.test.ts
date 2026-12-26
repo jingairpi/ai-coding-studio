@@ -1098,5 +1098,79 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
         await spoofIdMock.close();
       }
     }
+
+    // K8s executor end-to-end with real Python runner fails closed on shorthand ambiguity involving encoded (`ais-u:`) siblings
+    const { execFileSync } = await import("node:child_process");
+    const fsMod = await import("node:fs");
+    const osMod = await import("node:os");
+    const pathMod = await import("node:path");
+    const pyAmbigSrc = [
+      "import unittest",
+      "class A(unittest.TestCase):",
+      "    def test_ok(self): pass",
+      "class B(unittest.TestCase):",
+      '    def test_ok(self): self.fail("B failed")',
+      'B.__module__ = "ais-u:generated"',
+      'B.__qualname__ = "A"',
+    ].join("\n");
+    for (const shorthand of ["test_ok", "A.test_ok"]) {
+      let realExit = 1;
+      let realOut = "";
+      const k8sAmbigMock = await startMockK8sServer({
+        onPodGet: () => ({
+          body: {
+            status: {
+              phase: "Failed",
+              containerStatuses: [{ state: { terminated: { exitCode: realExit } } }],
+            },
+          },
+        }),
+        onPodLogs: (_podName, marker) => {
+          const td = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), "ais-k8s-ambig-"));
+          try {
+            fsMod.mkdirSync(pathMod.join(td, "tests"), { recursive: true });
+            fsMod.writeFileSync(pathMod.join(td, "tests/test_a.py"), pyAmbigSrc);
+            fsMod.writeFileSync(
+              pathMod.join(td, "_ais_runner.py"),
+              buildPythonRunnerScript(marker!, ["tests/test_a.py"])
+            );
+            const podEnv = (
+              k8sAmbigMock.createdPods[0].spec.containers as Array<{ env: Array<{ name: string; value: string }> }>
+            )[0].env;
+            const fj = podEnv.find((e) => e.name === "AIS_TEST_FILTER_JSON")?.value;
+            try {
+              realOut = execFileSync("python3", ["-I", "_ais_runner.py"], {
+                cwd: td,
+                encoding: "utf8",
+                env: { PATH: process.env.PATH, AIS_TEST_FILTER_JSON: fj },
+              });
+              realExit = 0;
+            } catch (err: unknown) {
+              const e = err as { status?: number; stdout?: string };
+              realExit = e.status ?? 1;
+              realOut = e.stdout ?? "";
+            }
+          } finally {
+            fsMod.rmSync(td, { recursive: true, force: true });
+          }
+          return { body: realOut };
+        },
+      });
+      try {
+        process.env.K8S_API_URL = k8sAmbigMock.apiUrl;
+        const kr = await executeInSandbox({
+          language: "python",
+          mode: "k8s",
+          testNameFilter: shorthand,
+          workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
+          testFiles: [{ path: "tests/test_a.py", content: pyAmbigSrc, readOnly: true }],
+        });
+        expect(kr.status).toBe("ERROR");
+        expect(kr.passedCount).toBe(0);
+        expect(kr.stderr).toContain("Ambiguous shorthand filter");
+      } finally {
+        await k8sAmbigMock.close();
+      }
+    }
   });
 });
