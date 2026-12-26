@@ -6,7 +6,11 @@ import {
   ProblemSnapshotSchema,
 } from "@ais/shared";
 import { requireStaff } from "@/lib/auth";
-import { appendTimelineEvent, emitEphemeralSessionEvent } from "@/lib/event-bus";
+import {
+  appendTimelineEvent,
+  broadcastTimelineEvent,
+  emitEphemeralSessionEvent,
+} from "@/lib/event-bus";
 import { ensureDbReady, prisma } from "@/lib/prisma";
 import {
   createWorkspaceSnapshot,
@@ -234,11 +238,31 @@ export async function POST(
             skippedFiles.push(f.path);
           }
         }
-        await tx.interviewSession.update({
+        const updatedSession = await tx.interviewSession.update({
           where: { id },
-          data: { revealedPhaseIdsJson: JSON.stringify(nextRevealed) },
+          data: {
+            revealedPhaseIdsJson: JSON.stringify(nextRevealed),
+            lastSeq: { increment: 1 },
+          },
+          select: { lastSeq: true },
         });
-        return { notActive: false, applied: true, skippedFiles };
+        const phasePayload = {
+          phaseId: phase.id,
+          title: phase.title,
+          files: phase.files.map((f) => f.path),
+          skippedFiles,
+        };
+        const evtRecord = await tx.timelineEvent.create({
+          data: {
+            sessionId: id,
+            seq: updatedSession.lastSeq,
+            type: "PHASE_REVEALED",
+            actorRole: auth.staff.role,
+            visibility: "ALL",
+            payloadJson: JSON.stringify(phasePayload),
+          },
+        });
+        return { notActive: false, applied: true, skippedFiles, evtRecord, phasePayload };
       });
 
       if (revealResult.notActive) {
@@ -248,20 +272,20 @@ export async function POST(
         );
       }
 
-      if (revealResult.applied) {
-        await createWorkspaceSnapshot(id, "PERIODIC");
-        await appendTimelineEvent({
-          sessionId: id,
+      if (revealResult.applied && revealResult.evtRecord && revealResult.phasePayload) {
+        broadcastTimelineEvent({
+          id: revealResult.evtRecord.id,
+          sessionId: revealResult.evtRecord.sessionId,
+          seq: revealResult.evtRecord.seq,
           type: "PHASE_REVEALED",
           actorRole: auth.staff.role,
           visibility: "ALL",
-          payload: {
-            phaseId: phase.id,
-            title: phase.title,
-            files: phase.files.map((f) => f.path),
-            skippedFiles: revealResult.skippedFiles,
-          },
+          payload: revealResult.phasePayload,
+          createdAt: revealResult.evtRecord.createdAt.toISOString(),
         });
+        // Snapshot creation runs after the atomic reveal+event commit so a transient snapshot
+        // hiccup can never suppress or desynchronize PHASE_REVEALED delivery.
+        await createWorkspaceSnapshot(id, "PERIODIC").catch(() => undefined);
       }
       return Response.json({ ok: true, phaseId: phase.id, skippedFiles: revealResult.skippedFiles });
     }

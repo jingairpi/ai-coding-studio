@@ -69,48 +69,80 @@ export async function GET(req: Request) {
   const rawAfterSeq = url.searchParams.get("afterSeq");
   const parsedAfterSeq =
     rawAfterSeq !== null && /^\d+$/.test(rawAfterSeq) ? Number.parseInt(rawAfterSeq, 10) : null;
+  const requestedClientReqId = url.searchParams.get("clientRequestId")?.trim() || null;
   const snapshotTxOpts = { isolationLevel: "Serializable" as const };
 
   // Read authoritative session/lease FIRST, then latest messages inside a Serializable snapshot
   // (supported identically on SQLite and PostgreSQL). Monotonic ordering ALSO guarantees even under
   // READ COMMITTED: if activeLeaseValid is false, commit finished BEFORE reading latestAssistant & counters.
-  const { latestSession, latestUser, latestAssistant, pairedUserForAssistant } =
-    await prisma.$transaction(async (tx) => {
-      const s = await tx.interviewSession.findUnique({
-        where: { id: auth.session.id },
-        select: {
-          activeChatTurnToken: true,
-          activeChatTurnExpiresAt: true,
-          aiPolicySnapshotJson: true,
-          aiTurnsUsed: true,
-          aiTokensUsed: true,
-        },
-      });
-      const u = await tx.aiMessage.findFirst({
+  const {
+    latestSession,
+    latestUser,
+    latestAssistant,
+    pairedUserForAssistant,
+    requestedUser,
+    requestedAssistant,
+  } = await prisma.$transaction(async (tx) => {
+    const s = await tx.interviewSession.findUnique({
+      where: { id: auth.session.id },
+      select: {
+        activeChatTurnToken: true,
+        activeChatTurnExpiresAt: true,
+        aiPolicySnapshotJson: true,
+        aiTurnsUsed: true,
+        aiTokensUsed: true,
+      },
+    });
+    const u = await tx.aiMessage.findFirst({
+      where: { sessionId: auth.session.id, role: "USER" },
+      orderBy: { seq: "desc" },
+    });
+    const a = await tx.aiMessage.findFirst({
+      where: { sessionId: auth.session.id, role: "ASSISTANT" },
+      orderBy: { seq: "desc" },
+    });
+    const pairedU = a
+      ? await tx.aiMessage.findFirst({
+          where: {
+            sessionId: auth.session.id,
+            role: "USER",
+            seq: { lt: a.seq },
+          },
+          orderBy: { seq: "desc" },
+        })
+      : null;
+    let reqU: typeof u = null;
+    let reqA: typeof a = null;
+    if (requestedClientReqId) {
+      const recentUsers = await tx.aiMessage.findMany({
         where: { sessionId: auth.session.id, role: "USER" },
         orderBy: { seq: "desc" },
+        take: 15,
       });
-      const a = await tx.aiMessage.findFirst({
-        where: { sessionId: auth.session.id, role: "ASSISTANT" },
-        orderBy: { seq: "desc" },
-      });
-      const pairedU = a
-        ? await tx.aiMessage.findFirst({
-            where: {
-              sessionId: auth.session.id,
-              role: "USER",
-              seq: { lt: a.seq },
-            },
-            orderBy: { seq: "desc" },
-          })
-        : null;
-      return {
-        latestSession: s,
-        latestUser: u,
-        latestAssistant: a,
-        pairedUserForAssistant: pairedU,
-      };
-    }, snapshotTxOpts);
+      reqU =
+        recentUsers.find(
+          (row) => extractClientRequestId(row.contextMetaJson) === requestedClientReqId
+        ) ?? null;
+      if (reqU) {
+        reqA = await tx.aiMessage.findFirst({
+          where: {
+            sessionId: auth.session.id,
+            role: "ASSISTANT",
+            seq: { gt: reqU.seq },
+          },
+          orderBy: { seq: "asc" },
+        });
+      }
+    }
+    return {
+      latestSession: s,
+      latestUser: u,
+      latestAssistant: a,
+      pairedUserForAssistant: pairedU,
+      requestedUser: reqU,
+      requestedAssistant: reqA,
+    };
+  }, snapshotTxOpts);
 
   const activeLeaseValid = Boolean(
     latestSession?.activeChatTurnToken &&
@@ -118,12 +150,15 @@ export async function GET(req: Request) {
       latestSession.activeChatTurnExpiresAt.getTime() > Date.now()
   );
 
-  // Only serve the local in-memory turn if it matches the authoritative DB lease (when active),
-  // OR if completed AND strictly fresher than parsedAfterSeq so a stale cached turn can never
-  // falsely confirm a subsequent un-admitted prompt or overwrite updated appliedCount on reload.
+  // Only serve the local in-memory turn if it matches the authoritative DB lease (when active)
+  // AND requestedClientReqId (when supplied), OR if completed AND strictly fresher than parsedAfterSeq.
   const candidateLocalTurn = getActiveTurn(auth.session.id);
+  const localMatchesReqId =
+    !requestedClientReqId ||
+    candidateLocalTurn?.userMessage?.clientRequestId === requestedClientReqId;
   const localCompletedIsFresh = Boolean(
     candidateLocalTurn?.done &&
+      localMatchesReqId &&
       (!latestUser || candidateLocalTurn.userMessageId === latestUser.id) &&
       (parsedAfterSeq === null ||
         (candidateLocalTurn.assistantMessage
@@ -136,6 +171,7 @@ export async function GET(req: Request) {
   );
   const turn =
     candidateLocalTurn &&
+    localMatchesReqId &&
     (activeLeaseValid
       ? candidateLocalTurn.turnToken === latestSession!.activeChatTurnToken
       : localCompletedIsFresh)
@@ -143,48 +179,49 @@ export async function GET(req: Request) {
       : undefined;
 
   if (!turn) {
-    // Reconcile any ASSISTANT reply that committed between client hydration (afterSeq) and replay,
+    // Reconcile a committed ASSISTANT reply that landed between client hydration and replay,
     // even when the lease has already cleared on another replica.
-    if (
-      !activeLeaseValid &&
-      latestSession &&
-      parsedAfterSeq !== null &&
-      latestAssistant &&
-      latestAssistant.seq > parsedAfterSeq
-    ) {
+    const oneShotAssistant = requestedClientReqId
+      ? requestedAssistant
+      : parsedAfterSeq !== null && latestAssistant && latestAssistant.seq > parsedAfterSeq
+        ? latestAssistant
+        : null;
+    const oneShotUser = requestedClientReqId ? requestedUser : pairedUserForAssistant;
+
+    if (!activeLeaseValid && latestSession && oneShotAssistant) {
       const aiPolicy = parseJsonWithSchema(
         latestSession.aiPolicySnapshotJson,
         AiPolicySnapshotSchema
       );
       const encoder = new TextEncoder();
-      const pairedClientReqId = extractClientRequestId(pairedUserForAssistant?.contextMetaJson);
+      const pairedClientReqId = extractClientRequestId(oneShotUser?.contextMetaJson);
       const payload = {
-        ...(pairedUserForAssistant
+        ...(oneShotUser
           ? {
               userMessage: {
-                id: pairedUserForAssistant.id,
-                seq: pairedUserForAssistant.seq,
-                role: pairedUserForAssistant.role,
-                content: pairedUserForAssistant.content,
-                planMode: pairedUserForAssistant.planMode,
+                id: oneShotUser.id,
+                seq: oneShotUser.seq,
+                role: oneShotUser.role,
+                content: oneShotUser.content,
+                planMode: oneShotUser.planMode,
                 ...(pairedClientReqId ? { clientRequestId: pairedClientReqId } : {}),
-                appliedCount: pairedUserForAssistant.appliedCount,
-                hunksKept: pairedUserForAssistant.hunksKept,
-                hunksUndone: pairedUserForAssistant.hunksUndone,
-                createdAt: pairedUserForAssistant.createdAt.toISOString(),
+                appliedCount: oneShotUser.appliedCount,
+                hunksKept: oneShotUser.hunksKept,
+                hunksUndone: oneShotUser.hunksUndone,
+                createdAt: oneShotUser.createdAt.toISOString(),
               },
             }
           : {}),
         assistantMessage: {
-          id: latestAssistant.id,
-          seq: latestAssistant.seq,
-          role: latestAssistant.role,
-          content: latestAssistant.content,
-          planMode: latestAssistant.planMode,
-          appliedCount: latestAssistant.appliedCount,
-          hunksKept: latestAssistant.hunksKept,
-          hunksUndone: latestAssistant.hunksUndone,
-          createdAt: latestAssistant.createdAt.toISOString(),
+          id: oneShotAssistant.id,
+          seq: oneShotAssistant.seq,
+          role: oneShotAssistant.role,
+          content: oneShotAssistant.content,
+          planMode: oneShotAssistant.planMode,
+          appliedCount: oneShotAssistant.appliedCount,
+          hunksKept: oneShotAssistant.hunksKept,
+          hunksUndone: oneShotAssistant.hunksUndone,
+          createdAt: oneShotAssistant.createdAt.toISOString(),
         },
         budget: {
           turnsUsed: latestSession.aiTurnsUsed,
@@ -211,13 +248,19 @@ export async function GET(req: Request) {
     }
 
     // Cross-replica recovery: if another replica holds an active DB chat lease for this session,
-    // wait for the committed ASSISTANT message (seq > baselineSeq) or lease release.
+    // wait for the committed ASSISTANT message (for requestedUser or seq > baselineSeq) or lease release.
     if (!activeLeaseValid) {
       return new Response(null, { status: 204 });
     }
+    // If the caller explicitly targeted a clientRequestId that was NOT admitted while another turn
+    // holds the lease, do not stream the unrelated turn's error/completion as confirmation.
+    if (requestedClientReqId && !requestedUser) {
+      return new Response(null, { status: 204 });
+    }
 
-    const baselineSeq =
-      parsedAfterSeq !== null
+    const baselineSeq = requestedUser
+      ? requestedUser.seq
+      : parsedAfterSeq !== null
         ? parsedAfterSeq
         : Math.max(latestUser?.seq ?? 0, latestAssistant?.seq ?? 0);
     const aiPolicy = parseJsonWithSchema(
@@ -386,7 +429,16 @@ export async function GET(req: Request) {
                   },
                 });
               } else {
+                const errUser =
+                  requestedUser ??
+                  (await prisma.aiMessage.findFirst({
+                    where: { sessionId: auth.session.id, role: "USER" },
+                    orderBy: { seq: "desc" },
+                    select: { contextMetaJson: true },
+                  }));
+                const errReqId = extractClientRequestId(errUser?.contextMetaJson);
                 send("error", {
+                  ...(errReqId ? { clientRequestId: errReqId } : {}),
                   message:
                     "The previous AI assistant turn did not complete. Your turn budget was preserved; you may retry.",
                 });
@@ -435,6 +487,7 @@ export async function GET(req: Request) {
         }
       };
 
+      const localReqId = turn.userMessage?.clientRequestId;
       if (turn.userMessage) {
         send("user", { userMessage: turn.userMessage });
       }
@@ -443,7 +496,10 @@ export async function GET(req: Request) {
       }
       if (turn.done) {
         if (turn.error) {
-          send("error", { message: turn.error });
+          send("error", {
+            ...(localReqId ? { clientRequestId: localReqId } : {}),
+            message: turn.error,
+          });
         } else {
           send("done", {
             ...(turn.userMessage ? { userMessage: turn.userMessage } : {}),
@@ -459,9 +515,15 @@ export async function GET(req: Request) {
       onDelta = (text) => send("delta", { text });
       onDone = (payload) => {
         if (payload.error) {
-          send("error", { message: payload.error });
+          send("error", {
+            ...(localReqId ? { clientRequestId: localReqId } : {}),
+            message: payload.error,
+          });
         } else {
-          send("done", payload);
+          send("done", {
+            ...(turn.userMessage ? { userMessage: turn.userMessage } : {}),
+            ...payload,
+          });
         }
         closed = true;
         try {
@@ -947,19 +1009,7 @@ export async function POST(req: Request) {
           }
         };
 
-        send("user", {
-          userMessage: {
-            id: userMessageRecord.id,
-            seq: userMessageRecord.seq,
-            role: userMessageRecord.role,
-            content: userMessageRecord.content,
-            planMode: userMessageRecord.planMode,
-            appliedCount: 0,
-            hunksKept: 0,
-            hunksUndone: 0,
-            createdAt: userMessageRecord.createdAt.toISOString(),
-          },
-        });
+        send("user", { userMessage: userMessageDto });
 
         let turnFinished = false;
         try {
@@ -986,7 +1036,10 @@ export async function POST(req: Request) {
           );
           turnFinished = true;
           finishActiveTurn(latest.id, { error: safeMsg });
-          send("error", { message: safeMsg });
+          send("error", {
+            ...(body.clientRequestId ? { clientRequestId: body.clientRequestId } : {}),
+            message: safeMsg,
+          });
         } finally {
           if (!turnFinished) {
             finishActiveTurn(latest.id, {

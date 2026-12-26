@@ -230,6 +230,8 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   const dirtyContentsRef = useRef<Map<string, { content: string; rev: number }>>(new Map());
   const saveChainsRef = useRef<Map<string, Promise<boolean>>>(new Map());
   const lastPeriodicSnapshotAtRef = useRef<number>(Date.now());
+  const pendingReconcileRef = useRef<boolean>(false);
+  const reconcileSessionRef = useRef<(() => Promise<void>) | null>(null);
 
   const hydrate = useCallback((dto: CandidateSessionDTO) => {
     setSession(dto);
@@ -391,7 +393,8 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     if (!session || session.status === "DECIDED") return;
     let disposed = false;
     let refreshToken = 0;
-    const es = new EventSource("/api/candidate/stream");
+    let es: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
     const reconcileSessionWithRetry = async () => {
       const myToken = ++refreshToken;
@@ -402,7 +405,8 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           const res = await fetch("/api/candidate/session");
           if (disposed || myToken !== refreshToken) return;
           if (res.status === 401 || res.status === 403) {
-            es.close();
+            pendingReconcileRef.current = false;
+            es?.close();
             setSession(null);
             setError(
               "Your browser session is no longer bound to this interview. Please request a fresh link or reload if the interviewer reset access."
@@ -413,6 +417,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             const data = await res.json();
             if (disposed || myToken !== refreshToken) return;
             const dto: CandidateSessionDTO = data.session;
+            pendingReconcileRef.current = false;
             setSession((prev) => mergeSessionMonotonic(prev, dto));
             setRemainingSec(dto.remainingSec);
             setFilesMap((prev) => {
@@ -433,7 +438,12 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           await new Promise((r) => setTimeout(r, backoffs[attempt]));
         }
       }
+      // Keep pending reconciliation active so the periodic heartbeat retries until the phase arrives
+      if (!disposed && myToken === refreshToken) {
+        pendingReconcileRef.current = true;
+      }
     };
+    reconcileSessionRef.current = reconcileSessionWithRetry;
 
     const onUpdate = async (ev: MessageEvent) => {
       try {
@@ -442,7 +452,8 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           payload?: { title?: string; skippedFiles?: string[] };
         };
         if (evtData.type === "BINDING_RESET") {
-          es.close();
+          pendingReconcileRef.current = false;
+          es?.close();
           setSession(null);
           setError(
             "Your browser session binding was reset by the interviewer. Reload or open the invite link on your authorized browser to continue."
@@ -461,26 +472,45 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       } catch {
         // ignore non-JSON frame
       }
+      pendingReconcileRef.current = true;
       await reconcileSessionWithRetry();
     };
 
-    const onOpen = () => {
-      // Reconcile state after EventSource reconnects to ensure no revealed phase or prompt was missed
-      if (refreshToken > 0) void reconcileSessionWithRetry();
+    const connectStream = () => {
+      if (disposed) return;
+      es = new EventSource("/api/candidate/stream");
+      const currentEs = es;
+      const onOpen = () => {
+        if (refreshToken > 0 || pendingReconcileRef.current) {
+          void reconcileSessionWithRetry();
+        }
+      };
+      const onErr = () => {
+        pendingReconcileRef.current = true;
+        if (currentEs.readyState === EventSource.CLOSED && !disposed) {
+          if (reconnectTimer) clearTimeout(reconnectTimer);
+          reconnectTimer = setTimeout(() => {
+            connectStream();
+            void reconcileSessionWithRetry();
+          }, 3000);
+        }
+      };
+      currentEs.addEventListener("candidate_update", onUpdate);
+      currentEs.addEventListener("open", onOpen);
+      currentEs.addEventListener("error", onErr);
     };
 
-    es.addEventListener("candidate_update", onUpdate);
-    es.addEventListener("open", onOpen);
+    connectStream();
     return () => {
       disposed = true;
       refreshToken += 1;
-      es.removeEventListener("candidate_update", onUpdate);
-      es.removeEventListener("open", onOpen);
-      es.close();
+      reconcileSessionRef.current = null;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      es?.close();
     };
   }, [session?.sessionId, session?.status, mergeSessionMonotonic]);
 
-  // Lightweight presence heartbeat + active file sync for Interviewer Follow mode
+  // Lightweight presence heartbeat + active file sync (plus pending phase reconciliation fallback)
   useEffect(() => {
     if (!session || session.status !== "ACTIVE") return;
     const sendPresence = () => {
@@ -489,6 +519,9 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ activeFilePath: activePath || null }),
       }).catch(() => undefined);
+      if (pendingReconcileRef.current && reconcileSessionRef.current) {
+        void reconcileSessionRef.current();
+      }
     };
     sendPresence();
     const timer = setInterval(sendPresence, 10_000);
@@ -658,7 +691,11 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   async function consumeSseChatStream(
     body: ReadableStream<Uint8Array>,
     minAssistantSeq?: number,
-    expectedClientRequestId?: string
+    expectedClientRequestId?: string,
+    callbacks?: {
+      onUserAdmitted?: () => void;
+      onObservedSeq?: (seq: number) => void;
+    }
   ): Promise<{ receivedTerminal: boolean; sawAdmittedUser: boolean }> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
@@ -678,11 +715,15 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       const parsed = JSON.parse(dataStr);
 
       if (eventName === "user" && parsed.userMessage) {
+        if (typeof parsed.userMessage.seq === "number") {
+          callbacks?.onObservedSeq?.(parsed.userMessage.seq);
+        }
         if (
           !expectedClientRequestId ||
           parsed.userMessage.clientRequestId === expectedClientRequestId
         ) {
           sawAdmittedUser = true;
+          callbacks?.onUserAdmitted?.();
         }
         setSession((prev) => {
           if (!prev) return prev;
@@ -695,6 +736,9 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       } else if (eventName === "delta" && typeof parsed.text === "string") {
         setStreamingText((prev) => (prev ?? "") + parsed.text);
       } else if (eventName === "done" && parsed.assistantMessage) {
+        if (typeof parsed.assistantMessage.seq === "number") {
+          callbacks?.onObservedSeq?.(parsed.assistantMessage.seq);
+        }
         const matchesRequest =
           !expectedClientRequestId ||
           parsed.userMessage?.clientRequestId === expectedClientRequestId;
@@ -704,6 +748,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         if (isFreshDone) {
           receivedTerminal = true;
           sawAdmittedUser = true;
+          callbacks?.onUserAdmitted?.();
         }
         setStreamingText(null);
         if (parsed.compactedHistory) setCompactedBanner(true);
@@ -748,9 +793,15 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           };
         });
       } else if (eventName === "error") {
-        receivedTerminal = true;
-        setStreamingText(null);
-        setChatError(parsed.message || "AI assistant is temporarily unavailable.");
+        // Only treat an error frame as terminal for this send if it matches expectedClientRequestId
+        // (when supplied); an older turn's cached error must not discard a newer unsent draft.
+        const matchesErrorReq =
+          !expectedClientRequestId || parsed.clientRequestId === expectedClientRequestId;
+        if (matchesErrorReq) {
+          receivedTerminal = true;
+          setStreamingText(null);
+          setChatError(parsed.message || "AI assistant is temporarily unavailable.");
+        }
       }
     };
 
@@ -778,11 +829,14 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   ): Promise<{ recovered: boolean; userAdmitted: boolean }> {
     const delays = [300, 800, 1500];
     let userAdmitted = Boolean(options?.alreadyAdmitted);
+    let currentCursor = afterSeq;
     const reqId = options?.expectedClientRequestId;
     for (const delayMs of delays) {
       let gotIdle204 = false;
       try {
-        const replayRes = await fetch(`/api/candidate/chat?replay=1&afterSeq=${afterSeq}`, {
+        const qs = new URLSearchParams({ replay: "1", afterSeq: String(currentCursor) });
+        if (reqId) qs.set("clientRequestId", reqId);
+        const replayRes = await fetch(`/api/candidate/chat?${qs.toString()}`, {
           headers: { Accept: "text/event-stream" },
         });
         if (replayRes.status === 204) {
@@ -791,8 +845,16 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           setStreamingText("");
           const { receivedTerminal, sawAdmittedUser } = await consumeSseChatStream(
             replayRes.body,
-            afterSeq,
-            reqId
+            currentCursor,
+            reqId,
+            {
+              onUserAdmitted: () => {
+                userAdmitted = true;
+              },
+              onObservedSeq: (seq) => {
+                if (seq > currentCursor) currentCursor = seq;
+              },
+            }
           );
           if (sawAdmittedUser) userAdmitted = true;
           if (receivedTerminal) return { recovered: true, userAdmitted };
@@ -806,6 +868,8 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           const data = await sessRes.json();
           const dto: CandidateSessionDTO = data.session;
           setSession((prev) => mergeSessionMonotonic(prev, dto));
+          const maxObserved = dto.aiMessages.reduce((m, x) => Math.max(m, x.seq), currentCursor);
+          if (maxObserved > currentCursor) currentCursor = maxObserved;
           if (reqId) {
             const matchedUser = dto.aiMessages.find(
               (m) => m.role === "USER" && m.clientRequestId === reqId
@@ -819,7 +883,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                 setStreamingText(null);
                 return { recovered: true, userAdmitted: true };
               }
-            } else if (gotIdle204) {
+            } else if (gotIdle204 && !userAdmitted) {
               // Server has no active lease AND our prompt was never admitted (even if an older
               // turn just finished); stop immediately so caller restores the unsent draft.
               return { recovered: false, userAdmitted: false };
@@ -906,7 +970,11 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       if (!res.body) {
         throw new Error("Empty response stream");
       }
-      const streamRes = await consumeSseChatStream(res.body, baselineSeq, clientRequestId);
+      const streamRes = await consumeSseChatStream(res.body, baselineSeq, clientRequestId, {
+        onUserAdmitted: () => {
+          sawAdmittedUser = true;
+        },
+      });
       if (streamRes.sawAdmittedUser) sawAdmittedUser = true;
       if (!streamRes.receivedTerminal) {
         const { recovered, userAdmitted } = await recoverInterruptedChatTurn(baselineSeq, {
