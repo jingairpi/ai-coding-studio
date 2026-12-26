@@ -25,7 +25,11 @@ import unittest
 EXPLICIT_TEST_FILES = ${serializedFiles}
 
 def _wire_id(raw_id):
-    if raw_id.startswith("ais-u:") or any(0xD800 <= ord(c) <= 0xDFFF for c in raw_id):
+    if (
+        raw_id.startswith("ais-u:")
+        or raw_id.count(".") < 2
+        or any(0xD800 <= ord(c) <= 0xDFFF for c in raw_id)
+    ):
         return "ais-u:" + "".join(
             "~~" if c == "~" else (f"~{ord(c):04x}" if 0xD800 <= ord(c) <= 0xDFFF else c)
             for c in raw_id
@@ -188,19 +192,20 @@ def main():
             or test_filter.count(".") >= 2
         )
         all_tests = list(_flatten_tests(discovered))
-        exact_full = [t for t in all_tests if _wire_id(t.id()) == test_filter]
-        if len(exact_full) == 1:
-            matched = exact_full
-        elif len(exact_full) > 1:
-            load_errors.append({
-                "name": "filter",
-                "passed": False,
-                "durationMs": 0,
-                "error": f"Ambiguous exact filter matched {len(exact_full)} tests.",
-            })
-            matched = []
-        elif is_full_id:
-            matched = []
+        if is_full_id:
+            exact_full = [t for t in all_tests if _wire_id(t.id()) == test_filter]
+            if len(exact_full) == 1:
+                matched = exact_full
+            elif len(exact_full) > 1:
+                load_errors.append({
+                    "name": "filter",
+                    "passed": False,
+                    "durationMs": 0,
+                    "error": f"Ambiguous exact filter matched {len(exact_full)} tests.",
+                })
+                matched = []
+            else:
+                matched = []
         else:
             if "." not in test_filter:
                 suffix = [

@@ -2057,6 +2057,71 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(surrAmbigRes.passedCount).toBe(0);
     expect(surrAmbigRes.stderr).toContain("Ambiguous shorthand filter");
 
+    // Custom short `id()` (< 2 dots) is injectively encoded (`ais-u:`) so it never bypasses shorthand ambiguity or triggers false PASSED on disappearance
+    for (const customId of ["test_ok", "A.test_ok"]) {
+      const shortIdAmbigTests = [
+        {
+          path: "tests/test_short_id.py",
+          content: [
+            "import unittest",
+            "class A(unittest.TestCase):",
+            `    def id(self): return ${JSON.stringify(customId)}`,
+            "    def test_ok(self): pass",
+            "class B(unittest.TestCase):",
+            '    def test_ok(self): self.fail("B failed")',
+            'B.__module__ = "ais-u:generated"',
+            'B.__qualname__ = "A"',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ];
+      const ambig = await executeInSandbox({
+        language: "python",
+        mode: "local-fallback",
+        workspaceFiles: pyCollisionFiles,
+        testFiles: shortIdAmbigTests,
+        testNameFilter: customId,
+      });
+      expect(ambig.status).toBe("ERROR");
+      expect(ambig.passedCount).toBe(0);
+      expect(ambig.stderr).toContain("Ambiguous shorthand filter");
+
+      // Disappearing failing test with custom short ID MUST return ERROR on rerun, never run surviving A.test_ok -> PASSED 1/1
+      const disappTests = [
+        {
+          path: "tests/test_short_disapp.py",
+          content: [
+            "import unittest, os",
+            "class A(unittest.TestCase):",
+            "    def test_ok(self): pass",
+            'if not os.getenv("AIS_TEST_FILTER_JSON"):',
+            "    class F(unittest.TestCase):",
+            `        def id(self): return ${JSON.stringify(customId)}`,
+            '        def test_other(self): self.fail("F failed")',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ];
+      const df = await executeInSandbox({
+        language: "python",
+        mode: "local-fallback",
+        workspaceFiles: pyCollisionFiles,
+        testFiles: disappTests,
+      });
+      expect(df.status).toBe("FAILED");
+      const failedShortWireId = df.testCases.find((c) => !c.passed)!.name;
+      expect(failedShortWireId).toBe(`ais-u:${customId}`);
+      const dr = await executeInSandbox({
+        language: "python",
+        mode: "local-fallback",
+        workspaceFiles: pyCollisionFiles,
+        testFiles: disappTests,
+        testNameFilter: failedShortWireId,
+      });
+      expect(dr.status).toBe("ERROR");
+      expect(dr.passedCount).toBe(0);
+    }
+
     // Python dynamically disappearing full ID MUST NOT suffix-match another method containing the full ID -> ERROR
     const pyDynSpoofTests = [
       {

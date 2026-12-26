@@ -1107,6 +1107,7 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
     const pyAmbigSrc = [
       "import unittest",
       "class A(unittest.TestCase):",
+      '    def id(self): return "test_ok"',
       "    def test_ok(self): pass",
       "class B(unittest.TestCase):",
       '    def test_ok(self): self.fail("B failed")',
