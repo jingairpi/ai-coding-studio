@@ -81,6 +81,10 @@ export async function appendTimelineEvent(params: {
   return event;
 }
 
+export function broadcastTimelineEvent(event: EmittedTimelineEvent): void {
+  getEventBus().emit(`session:${event.sessionId}`, event);
+}
+
 export function subscribeSessionEvents(
   sessionId: string,
   listener: (event: EmittedTimelineEvent) => void

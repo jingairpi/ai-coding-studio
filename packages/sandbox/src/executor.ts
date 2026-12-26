@@ -537,13 +537,24 @@ export async function executeInSandbox(
     if (request.language === "go") {
       const parsed = parseGoTestJsonOutput(runResult.stdout);
       const exactGoHit = !safeFilter || parsed.cases.some((c) => c.name === safeFilter);
+      const matchedGoPkg = safeFilter ? parsed.casePackages[safeFilter] : undefined;
       const effectiveGoLoadErrors =
-        safeFilter && parsed.total > 0 && exactGoHit ? [] : parsed.loadErrors;
+        safeFilter && parsed.total > 0 && exactGoHit
+          ? parsed.loadErrorItems
+              .filter((e) => !e.pkg || !matchedGoPkg || e.pkg === matchedGoPkg)
+              .map((e) => e.message)
+          : parsed.loadErrors;
       const hasGoLoadErrors = effectiveGoLoadErrors.length > 0;
+      const unrelatedPkgBuildFailure =
+        Boolean(safeFilter) &&
+        exactGoHit &&
+        !hasGoLoadErrors &&
+        parsed.loadErrorItems.length > 0;
       const status =
         parsed.total === 0 || !exactGoHit || hasGoLoadErrors
           ? "ERROR"
-          : parsed.passed === parsed.total && runResult.exitCode === 0
+          : parsed.passed === parsed.total &&
+              (runResult.exitCode === 0 || unrelatedPkgBuildFailure)
             ? "PASSED"
             : "FAILED";
       const zeroMatchNote =

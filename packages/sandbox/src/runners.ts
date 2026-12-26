@@ -238,8 +238,8 @@ const escapedFilter = rawFilter.replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&");
 
 async function executeRun(pattern) {
   const localCases = [];
-  const loadErrors = [];
-  const executedFiles = new Set();
+  const loadErrorItems = [];
+  const matchedFiles = new Set();
   const runOpts = pattern ? { files, testNamePatterns: [pattern] } : { files };
   const stream = run(runOpts);
   for await (const event of stream) {
@@ -253,7 +253,7 @@ async function executeRun(pattern) {
         !event.data.todo &&
         !isFileLevel
       ) {
-        if (event.data.file) executedFiles.add(event.data.file);
+        if (event.data.file) matchedFiles.add(event.data.file);
         localCases.push({
           name: event.data.name,
           passed: true,
@@ -270,16 +270,16 @@ async function executeRun(pattern) {
           || rawErr?.message
           || String(rawErr ?? "Test failed");
         if (isFileLevel) {
-          // A top-level file failure without any executed test inside that file is a syntax/import load failure
-          if (!event.data.file || !executedFiles.has(event.data.file)) {
-            const label = path.relative(process.cwd(), event.data.file || event.data.name);
-            const loadMsg = \`import:\${label}: \${errMsg}\`;
-            loadErrors.push(loadMsg);
-            console.log(\`[LOAD_ERROR] \${loadMsg}\`);
-          }
+          // Record EVERY file-level failure (syntax/import error, late uncaught async exception,
+          // process.exit, or SIGKILL mid-suite) — never suppress even if earlier tests passed.
+          const fileKey = event.data.file || (fs.existsSync(event.data.name) ? event.data.name : "");
+          const label = path.relative(process.cwd(), fileKey || event.data.name);
+          const loadMsg = \`file:\${label}: \${errMsg}\`;
+          loadErrorItems.push({ file: fileKey, message: loadMsg });
+          console.log(\`[LOAD_ERROR] \${loadMsg}\`);
           continue;
         }
-        if (event.data.file) executedFiles.add(event.data.file);
+        if (event.data.file) matchedFiles.add(event.data.file);
         localCases.push({
           name: event.data.name,
           passed: false,
@@ -290,16 +290,22 @@ async function executeRun(pattern) {
       }
     }
   }
-  return { localCases, loadErrors };
+  return { localCases, loadErrorItems, matchedFiles };
 }
 
-const { localCases: cases, loadErrors } = await executeRun(
+const { localCases: cases, loadErrorItems, matchedFiles } = await executeRun(
   escapedFilter ? new RegExp("^" + escapedFilter + "$") : null
 );
 
 const passed = cases.filter((c) => c.passed).length;
 const total = cases.length;
-const effectiveLoadErrors = rawFilter && total > 0 ? [] : loadErrors;
+// When filtering to a single matched test, ignore load errors only from OTHER unrelated files;
+// never ignore a crash in the file containing the matched test itself.
+const effectiveLoadErrors = (
+  rawFilter && total > 0
+    ? loadErrorItems.filter((item) => !item.file || matchedFiles.has(item.file))
+    : loadErrorItems
+).map((item) => item.message);
 console.log("${marker}" + JSON.stringify({ passed, total, cases, loadErrors: effectiveLoadErrors }));
 process.exitCode = total > 0 && passed === total && effectiveLoadErrors.length === 0 ? 0 : 1;
 `.trimStart();
@@ -356,14 +362,17 @@ export function parseGoTestJsonOutput(stdout: string): {
   passed: number;
   total: number;
   cases: TestCaseResult[];
+  casePackages: Record<string, string>;
   loadErrors: string[];
+  loadErrorItems: Array<{ pkg: string; message: string }>;
   cleanedStdout: string;
 } {
   const outputByTest = new Map<string, string[]>();
   const packageBuildOutput = new Map<string, string[]>();
   const failedTestsByPackage = new Map<string, number>();
+  const casePackages: Record<string, string> = {};
   const rawCases: TestCaseResult[] = [];
-  const loadErrors: string[] = [];
+  const loadErrorItems: Array<{ pkg: string; message: string }> = [];
   const prettyLines: string[] = [];
 
   for (const rawLine of stdout.split(/\r?\n/)) {
@@ -385,7 +394,8 @@ export function parseGoTestJsonOutput(stdout: string): {
         packageBuildOutput.set(pkgKey, arr);
       } else if (evt.Action === "build-fail") {
         const detail = packageBuildOutput.get(pkgKey)?.join("\n") || "build failed";
-        loadErrors.push(`build:${pkgKey || "package"}: ${detail}`);
+        const msg = `build:${pkgKey || "package"}: ${detail}`;
+        loadErrorItems.push({ pkg: pkgKey, message: msg });
         prettyLines.push(`[BUILD_ERROR] ${pkgKey || "package"}: ${detail}`);
       } else if (!evt.Test && evt.Action === "output" && evt.Output && pkgKey) {
         const arr = packageBuildOutput.get(pkgKey) ?? [];
@@ -394,15 +404,12 @@ export function parseGoTestJsonOutput(stdout: string): {
       } else if (!evt.Test && evt.Action === "fail" && pkgKey) {
         const pkgFailedTests = failedTestsByPackage.get(pkgKey) ?? 0;
         const pkgLogs = (packageBuildOutput.get(pkgKey) ?? []).join("\n");
-        // Package failed without any individual test failing -> compile/setup/build failure
-        if (
-          pkgFailedTests === 0 &&
-          (/\[build failed\]|\[setup failed\]|build failed|undefined:|syntax error/i.test(pkgLogs) ||
-            rawCases.length === 0)
-        ) {
-          const msg = `build:${pkgKey}: ${pkgLogs || "package build/setup failed"}`;
-          if (!loadErrors.some((e) => e.startsWith(`build:${pkgKey}:`))) {
-            loadErrors.push(msg);
+        // Package failed without any individual test failing -> build/setup failure or uncaught
+        // runtime crash/panic/fatal error in a goroutine or TestMain.
+        if (pkgFailedTests === 0) {
+          const msg = `pkg:${pkgKey}: ${pkgLogs || "package build, setup, or runtime crash"}`;
+          if (!loadErrorItems.some((e) => e.pkg === pkgKey)) {
+            loadErrorItems.push({ pkg: pkgKey, message: msg });
             prettyLines.push(`[BUILD_ERROR] ${msg}`);
           }
         }
@@ -412,6 +419,7 @@ export function parseGoTestJsonOutput(stdout: string): {
         outputByTest.set(evt.Test, arr);
       } else if (evt.Test && (evt.Action === "pass" || evt.Action === "fail")) {
         const passed = evt.Action === "pass";
+        if (pkgKey) casePackages[evt.Test] = pkgKey;
         if (!passed && pkgKey) {
           failedTestsByPackage.set(pkgKey, (failedTestsByPackage.get(pkgKey) ?? 0) + 1);
         }
@@ -448,7 +456,9 @@ export function parseGoTestJsonOutput(stdout: string): {
     passed,
     total: cases.length,
     cases,
-    loadErrors,
+    casePackages,
+    loadErrors: loadErrorItems.map((e) => e.message),
+    loadErrorItems,
     cleanedStdout: prettyLines.join("\n") || stdout.trim(),
   };
 }

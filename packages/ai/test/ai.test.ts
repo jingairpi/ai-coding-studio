@@ -415,4 +415,102 @@ describe("packages/ai — crypto, zero-leakage prompt, streaming errors, and gro
       else process.env.AIS_ALLOW_TRUSTED_LOCAL_FALLBACK = prevLocal;
     }
   });
+
+  it("reports evaluator token and cost usage via onUsage even when all schema-validation attempts fail", async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "chatcmpl-bad",
+          object: "chat.completion",
+          created: 1700000000,
+          model: "test-eval",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "not valid json at all" },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 500, completion_tokens: 100, total_tokens: 600 },
+        })
+      );
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+
+    try {
+      const badEvalModel: RuntimeModelConfig = {
+        id: "eval-local",
+        name: "Invalid JSON Evaluator",
+        provider: "OPENAI_COMPATIBLE",
+        modelId: "test-eval",
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        encryptedApiKey: encryptSecret("dummy-key"),
+        temperature: 0,
+        maxOutputTokens: 256,
+        inputCostPer1k: 0.01,
+        outputCostPer1k: 0.02,
+      };
+      const rubric = RubricSchema.parse([
+        {
+          key: "correctness",
+          name: "Correctness",
+          description: "Passes tests",
+          weight: 100,
+          anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+        },
+      ]);
+      const recorded: Array<{ inputTokens: number; outputTokens: number; estimatedCostUsd: number }> = [];
+      await expect(
+        evaluateInterviewWithRubric(badEvalModel, {
+          problemTitle: "Test",
+          problemDescriptionMd: "Desc",
+          rubric,
+          metrics: {
+            visiblePassed: 1,
+            visibleTotal: 1,
+            visiblePassRate: 1,
+            visibleStatus: "PASSED",
+            hiddenApplicable: false,
+            hiddenStatus: "NOT_APPLICABLE",
+            hiddenPassed: 0,
+            hiddenTotal: 0,
+            hiddenPassRate: 0,
+            sandboxUnavailable: false,
+            totalRuns: 1,
+            timeSpentSec: 60,
+            filesModified: 1,
+            linesAdded: 5,
+            linesRemoved: 0,
+            aiTurnsUsed: 0,
+            aiTokensUsed: 0,
+            estimatedCodingCostUsd: 0,
+            aiApplyCount: 0,
+            hunksKept: 0,
+            hunksUndone: 0,
+            planModeTurns: 0,
+            postApplyEditCount: 0,
+            largePasteCount: 0,
+            tabBlurCount: 0,
+          },
+          unifiedDiff: "--- a/a.py\n+++ b/a.py\n+1: x",
+          finalFilePaths: ["a.py"],
+          chatTranscript: [],
+          runs: [{ id: "r1", kind: "VISIBLE", status: "PASSED", passedCount: 1, totalCount: 1 }],
+          onUsage: (u) => {
+            recorded.push(u);
+          },
+        })
+      ).rejects.toThrow(/schema validation/);
+
+      expect(recorded).toHaveLength(2);
+      expect(recorded.reduce((a, b) => a + b.inputTokens, 0)).toBe(1000);
+      expect(recorded.reduce((a, b) => a + b.outputTokens, 0)).toBe(200);
+      expect(recorded.reduce((a, b) => a + b.estimatedCostUsd, 0)).toBeGreaterThan(0);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

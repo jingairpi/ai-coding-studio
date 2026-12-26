@@ -577,10 +577,53 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(res.status).toBe("ERROR");
     expect(res.passedCount).toBe(0);
     expect(res.totalCount).toBe(0);
-    expect(res.stderr).toContain("import:");
+    expect(res.stderr).toContain("file:");
   });
 
-  it("detects Go multi-package build failures as loadErrors even when another package passes", () => {
+  it("reports TypeScript mid-suite crash (process.exit / late uncaught async throw) as ERROR, never false PASSED", async () => {
+    // Mid-suite process.exit(1) after test 1 passes
+    const exitRes = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "app.ts", content: "export const ok = true;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/crash.test.ts",
+          content: [
+            'import test from "node:test";',
+            'import assert from "node:assert/strict";',
+            'test("t1", async () => { assert.equal(1, 1); });',
+            'test("t2", async () => { process.exit(1); });',
+            'test("t3", async () => { assert.equal(1, 2); });',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(exitRes.status).toBe("ERROR");
+
+    // Late uncaught async error after test passes
+    const uncaughtRes = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "app.ts", content: "export const ok = true;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/late.test.ts",
+          content: [
+            'import test from "node:test";',
+            'import assert from "node:assert/strict";',
+            'test("t1", async () => { setTimeout(() => { throw new Error("late boom"); }, 20); assert.equal(1, 1); });',
+            'test("t2", async () => { await new Promise((r) => setTimeout(r, 80)); assert.equal(1, 1); });',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(uncaughtRes.status).toBe("ERROR");
+  });
+
+  it("detects Go multi-package build failures and goroutine crashes as loadErrors even when another test passes", () => {
     const sample = [
       '{"Action":"run","Package":"example/good","Test":"TestOk"}',
       '{"Action":"pass","Package":"example/good","Test":"TestOk","Elapsed":0.01}',
@@ -594,5 +637,19 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(parsed.total).toBe(1);
     expect(parsed.loadErrors.length).toBeGreaterThan(0);
     expect(parsed.loadErrors[0]).toContain("undefined: MissingFunc");
+
+    // Package crash / goroutine panic after TestA passed (0 failed test cases, package Action=fail)
+    const panicSample = [
+      '{"Action":"run","Package":"example/app","Test":"TestA"}',
+      '{"Action":"pass","Package":"example/app","Test":"TestA","Elapsed":0.01}',
+      '{"Action":"run","Package":"example/app","Test":"TestB"}',
+      '{"Action":"output","Package":"example/app","Output":"panic: runtime error\\n"}',
+      '{"Action":"fail","Package":"example/app","Elapsed":0.02}',
+    ].join("\n");
+    const panicParsed = parseGoTestJsonOutput(panicSample);
+    expect(panicParsed.passed).toBe(1);
+    expect(panicParsed.total).toBe(1);
+    expect(panicParsed.loadErrors.length).toBe(1);
+    expect(panicParsed.loadErrors[0]).toContain("panic: runtime error");
   });
 });

@@ -529,6 +529,21 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       expect(res.passedCount).toBe(1);
       expect(res.totalCount).toBe(1);
       expect(res.stderr).toContain("syntax error");
+
+      // Filtered single test in the healthy package MUST still pass despite unrelated package build failure
+      const filteredRes = await executeInSandbox({
+        language: "go",
+        mode: "k8s",
+        testNameFilter: "TestOk",
+        workspaceFiles: [
+          { path: "go.mod", content: "module example/multi\n\ngo 1.22\n", readOnly: true },
+          { path: "main.go", content: "package multi\n", readOnly: false },
+        ],
+        testFiles: [{ path: "main_test.go", content: "package multi\n", readOnly: true }],
+      });
+      expect(filteredRes.status).toBe("PASSED");
+      expect(filteredRes.passedCount).toBe(1);
+      expect(filteredRes.totalCount).toBe(1);
     } finally {
       await mock.close();
     }

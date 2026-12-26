@@ -328,6 +328,42 @@ export async function POST(
           },
         });
         if (resumed.count > 0) {
+          // Preserve legacy pre-backfill evaluator usage before deleting the pre-decision report
+          const existingSession = await tx.interviewSession.findUnique({
+            where: { id },
+            select: {
+              totalEvaluatorInputTokens: true,
+              totalEvaluatorOutputTokens: true,
+              totalEvaluatorCostUsd: true,
+              evaluation: {
+                select: {
+                  decidedAt: true,
+                  evaluatorInputTokens: true,
+                  evaluatorOutputTokens: true,
+                  evaluatorCostUsd: true,
+                },
+              },
+            },
+          });
+          if (
+            existingSession?.evaluation &&
+            !existingSession.evaluation.decidedAt &&
+            existingSession.totalEvaluatorInputTokens === 0 &&
+            existingSession.totalEvaluatorOutputTokens === 0 &&
+            existingSession.totalEvaluatorCostUsd === 0 &&
+            (existingSession.evaluation.evaluatorInputTokens > 0 ||
+              existingSession.evaluation.evaluatorOutputTokens > 0 ||
+              existingSession.evaluation.evaluatorCostUsd > 0)
+          ) {
+            await tx.interviewSession.update({
+              where: { id },
+              data: {
+                totalEvaluatorInputTokens: existingSession.evaluation.evaluatorInputTokens,
+                totalEvaluatorOutputTokens: existingSession.evaluation.evaluatorOutputTokens,
+                totalEvaluatorCostUsd: existingSession.evaluation.evaluatorCostUsd,
+              },
+            });
+          }
           // Clear any pre-decision EvaluationReport so stale scores from the prior attempt
           // can never bleed into the next submission's review or manual fallback.
           await tx.evaluationReport.deleteMany({

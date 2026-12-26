@@ -673,13 +673,24 @@ export async function executeInK8sPod(params: {
     if (params.language === "go") {
       const parsed = parseGoTestJsonOutput(rawLogs);
       const exactGoHit = !params.safeFilter || parsed.cases.some((c) => c.name === params.safeFilter);
+      const matchedGoPkg = params.safeFilter ? parsed.casePackages[params.safeFilter] : undefined;
       const effectiveGoLoadErrors =
-        params.safeFilter && parsed.total > 0 && exactGoHit ? [] : parsed.loadErrors;
+        params.safeFilter && parsed.total > 0 && exactGoHit
+          ? parsed.loadErrorItems
+              .filter((e) => !e.pkg || !matchedGoPkg || e.pkg === matchedGoPkg)
+              .map((e) => e.message)
+          : parsed.loadErrors;
       const hasGoLoadErrors = effectiveGoLoadErrors.length > 0;
+      const unrelatedPkgBuildFailure =
+        Boolean(params.safeFilter) &&
+        exactGoHit &&
+        !hasGoLoadErrors &&
+        parsed.loadErrorItems.length > 0;
       const status =
         parsed.total === 0 || !exactGoHit || hasGoLoadErrors
           ? "ERROR"
-          : parsed.passed === parsed.total && terminatedExitCode === 0
+          : parsed.passed === parsed.total &&
+              (terminatedExitCode === 0 || unrelatedPkgBuildFailure)
             ? "PASSED"
             : "FAILED";
       const zeroMatchNote =

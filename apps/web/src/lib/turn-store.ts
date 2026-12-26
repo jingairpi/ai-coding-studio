@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 
 export interface ActiveTurnState {
   turnId: string;
+  turnToken: string;
   sessionId: string;
   userMessageId: string;
   accumulated: string;
@@ -74,9 +75,14 @@ export function hasInFlightTurn(sessionId: string): boolean {
   return Boolean(current && !current.done);
 }
 
-export function startActiveTurn(sessionId: string, userMessageId: string): ActiveTurnState {
+export function startActiveTurn(
+  sessionId: string,
+  userMessageId: string,
+  turnToken: string = ""
+): ActiveTurnState {
   const state: ActiveTurnState = {
     turnId: crypto.randomUUID(),
+    turnToken,
     sessionId,
     userMessageId,
     accumulated: "",

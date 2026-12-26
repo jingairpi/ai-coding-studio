@@ -635,9 +635,42 @@ export async function runEvaluationPipeline(
     if (claimed.count === 0) return null;
     const row = await tx.interviewSession.findUnique({
       where: { id: sessionId },
-      select: { evaluationEpoch: true },
+      select: {
+        evaluationEpoch: true,
+        totalEvaluatorInputTokens: true,
+        totalEvaluatorOutputTokens: true,
+        totalEvaluatorCostUsd: true,
+        evaluation: {
+          select: {
+            decidedAt: true,
+            evaluatorInputTokens: true,
+            evaluatorOutputTokens: true,
+            evaluatorCostUsd: true,
+          },
+        },
+      },
     });
     if (!row) return null;
+    // Preserve legacy pre-backfill evaluator usage on InterviewSession before resetting the report
+    if (
+      row.evaluation &&
+      !row.evaluation.decidedAt &&
+      row.totalEvaluatorInputTokens === 0 &&
+      row.totalEvaluatorOutputTokens === 0 &&
+      row.totalEvaluatorCostUsd === 0 &&
+      (row.evaluation.evaluatorInputTokens > 0 ||
+        row.evaluation.evaluatorOutputTokens > 0 ||
+        row.evaluation.evaluatorCostUsd > 0)
+    ) {
+      await tx.interviewSession.update({
+        where: { id: sessionId },
+        data: {
+          totalEvaluatorInputTokens: row.evaluation.evaluatorInputTokens,
+          totalEvaluatorOutputTokens: row.evaluation.evaluatorOutputTokens,
+          totalEvaluatorCostUsd: row.evaluation.evaluatorCostUsd,
+        },
+      });
+    }
     // Invalidate any stale pre-decision report immediately so exports/analytics/dashboards
     // never publish a prior epoch's score while a rerun is EVALUATING.
     await tx.evaluationReport.updateMany({
@@ -983,21 +1016,21 @@ export async function runEvaluationPipeline(
           appliedCount: appliedCountByMessageId.get(m.id) ?? 0,
         })),
         runs: allRuns,
+        onUsage: async ({ inputTokens, outputTokens, estimatedCostUsd }) => {
+          // Record every billable evaluator LLM call immediately (even if schema validation fails)
+          await prisma.interviewSession
+            .update({
+              where: { id: sessionId },
+              data: {
+                totalEvaluatorInputTokens: { increment: inputTokens },
+                totalEvaluatorOutputTokens: { increment: outputTokens },
+                totalEvaluatorCostUsd: { increment: estimatedCostUsd },
+              },
+            })
+            .catch(() => undefined);
+        },
       }
     );
-
-    // Record cumulative historical evaluator usage immediately regardless of whether this attempt
-    // is later superseded or rerun, so organization spend analytics never lose historical costs.
-    await prisma.interviewSession
-      .update({
-        where: { id: sessionId },
-        data: {
-          totalEvaluatorInputTokens: { increment: evalRes.inputTokens },
-          totalEvaluatorOutputTokens: { increment: evalRes.outputTokens },
-          totalEvaluatorCostUsd: { increment: evalRes.estimatedCostUsd },
-        },
-      })
-      .catch(() => undefined);
 
     // Atomic epoch-guarded transaction: update status AND persist report together.
     const committed = await prisma.$transaction(async (tx) => {

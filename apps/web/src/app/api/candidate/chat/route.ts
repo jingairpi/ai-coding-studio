@@ -12,7 +12,7 @@ import {
   runCodingAssistant,
   streamCodingAssistant,
 } from "@ais/ai";
-import { appendTimelineEvent } from "@/lib/event-bus";
+import { appendTimelineEvent, broadcastTimelineEvent } from "@/lib/event-bus";
 import { prisma } from "@/lib/prisma";
 import {
   checkAndEnforceTimeout,
@@ -53,33 +53,54 @@ export async function GET(req: Request) {
     return Response.json({ active: Boolean(getActiveTurn(auth.session.id)) });
   }
 
-  const turn = getActiveTurn(auth.session.id);
+  // Read latest messages BEFORE reading the authoritative DB lease so a turn that commits
+  // between the two reads is observed as unleased (204) rather than producing a stale baseline.
+  const [latestUser, latestAssistant] = await Promise.all([
+    prisma.aiMessage.findFirst({
+      where: { sessionId: auth.session.id, role: "USER" },
+      orderBy: { seq: "desc" },
+      select: { id: true, seq: true },
+    }),
+    prisma.aiMessage.findFirst({
+      where: { sessionId: auth.session.id, role: "ASSISTANT" },
+      orderBy: { seq: "desc" },
+      select: { id: true, seq: true },
+    }),
+  ]);
+  const latestSession = await prisma.interviewSession.findUnique({
+    where: { id: auth.session.id },
+    select: {
+      activeChatTurnToken: true,
+      activeChatTurnExpiresAt: true,
+      aiPolicySnapshotJson: true,
+    },
+  });
+  const activeLeaseValid = Boolean(
+    latestSession?.activeChatTurnToken &&
+      latestSession.activeChatTurnExpiresAt &&
+      latestSession.activeChatTurnExpiresAt.getTime() > Date.now()
+  );
+
+  // Only serve the local in-memory turn if it matches the authoritative DB lease (when active)
+  // or matches the latest committed USER message (when completed), preventing stale replica replay.
+  const candidateLocalTurn = getActiveTurn(auth.session.id);
+  const turn =
+    candidateLocalTurn &&
+    (activeLeaseValid
+      ? candidateLocalTurn.turnToken === latestSession!.activeChatTurnToken
+      : candidateLocalTurn.done &&
+        (!latestUser || candidateLocalTurn.userMessageId === latestUser.id))
+      ? candidateLocalTurn
+      : undefined;
+
   if (!turn) {
     // Cross-replica recovery: if another replica holds an active DB chat lease for this session,
-    // wait for the committed ASSISTANT message (or lease release) and emit it over SSE.
-    const latestSession = await prisma.interviewSession.findUnique({
-      where: { id: auth.session.id },
-      select: {
-        activeChatTurnToken: true,
-        activeChatTurnExpiresAt: true,
-        aiPolicySnapshotJson: true,
-      },
-    });
-    const hasRemoteActiveLease = Boolean(
-      latestSession?.activeChatTurnToken &&
-        latestSession.activeChatTurnExpiresAt &&
-        latestSession.activeChatTurnExpiresAt.getTime() > Date.now()
-    );
-    if (!hasRemoteActiveLease) {
+    // wait for the committed ASSISTANT message (seq > baselineSeq) or lease release.
+    if (!activeLeaseValid) {
       return new Response(null, { status: 204 });
     }
 
-    const baselineAssistant = await prisma.aiMessage.findFirst({
-      where: { sessionId: auth.session.id, role: "ASSISTANT" },
-      orderBy: { seq: "desc" },
-      select: { seq: true },
-    });
-    const baselineSeq = baselineAssistant?.seq ?? 0;
+    const baselineSeq = Math.max(latestUser?.seq ?? 0, latestAssistant?.seq ?? 0);
     const aiPolicy = parseJsonWithSchema(
       latestSession!.aiPolicySnapshotJson,
       AiPolicySnapshotSchema
@@ -103,15 +124,7 @@ export async function GET(req: Request) {
         try {
           const deadline = Date.now() + 125_000;
           while (!closed && !req.signal.aborted && Date.now() < deadline) {
-            const [newerAssistant, curSess] = await Promise.all([
-              prisma.aiMessage.findFirst({
-                where: {
-                  sessionId: auth.session.id,
-                  role: "ASSISTANT",
-                  seq: { gt: baselineSeq },
-                },
-                orderBy: { seq: "asc" },
-              }),
+            const [curSess, newerAssistant] = await Promise.all([
               prisma.interviewSession.findUnique({
                 where: { id: auth.session.id },
                 select: {
@@ -120,6 +133,14 @@ export async function GET(req: Request) {
                   aiTurnsUsed: true,
                   aiTokensUsed: true,
                 },
+              }),
+              prisma.aiMessage.findFirst({
+                where: {
+                  sessionId: auth.session.id,
+                  role: "ASSISTANT",
+                  seq: { gt: baselineSeq },
+                },
+                orderBy: { seq: "asc" },
               }),
             ]);
 
@@ -152,10 +173,41 @@ export async function GET(req: Request) {
                 curSess.activeChatTurnExpiresAt.getTime() > Date.now()
             );
             if (!stillLeased) {
-              send("error", {
-                message:
-                  "The previous AI assistant turn did not complete. Your turn budget was preserved; you may retry.",
+              // Final re-check after lease release in case ASSISTANT committed right as lease cleared
+              const finalAssistant = await prisma.aiMessage.findFirst({
+                where: {
+                  sessionId: auth.session.id,
+                  role: "ASSISTANT",
+                  seq: { gt: baselineSeq },
+                },
+                orderBy: { seq: "asc" },
               });
+              if (finalAssistant && curSess) {
+                send("done", {
+                  assistantMessage: {
+                    id: finalAssistant.id,
+                    seq: finalAssistant.seq,
+                    role: finalAssistant.role,
+                    content: finalAssistant.content,
+                    planMode: finalAssistant.planMode,
+                    appliedCount: finalAssistant.appliedCount,
+                    hunksKept: finalAssistant.hunksKept,
+                    hunksUndone: finalAssistant.hunksUndone,
+                    createdAt: finalAssistant.createdAt.toISOString(),
+                  },
+                  budget: {
+                    turnsUsed: curSess.aiTurnsUsed,
+                    turnsRemaining: Math.max(0, aiPolicy.maxTurns - curSess.aiTurnsUsed),
+                    tokensUsed: curSess.aiTokensUsed,
+                    tokensRemaining: Math.max(0, aiPolicy.maxTokens - curSess.aiTokensUsed),
+                  },
+                });
+              } else {
+                send("error", {
+                  message:
+                    "The previous AI assistant turn did not complete. Your turn budget was preserved; you may retry.",
+                });
+              }
               break;
             }
 
@@ -432,42 +484,109 @@ export async function POST(req: Request) {
     ),
   };
 
-  // Now that the request passed budget checks, consume queued reviewNote & persist USER message
-  if (reviewNote) {
-    await prisma.interviewSession.update({
-      where: { id: latest.id },
-      data: { pendingAiReviewNote: null },
+  // Atomically serialize prompt admission against submission freeze, deadline expiry,
+  // active lease ownership, and budget limits in a single DB transaction before starting inference.
+  const promptPayload = {
+    activeFilePath: activeFile?.path ?? null,
+    planMode: body.planMode,
+    preview: body.message.slice(0, 160),
+  };
+  const admitted = await prisma.$transaction(async (tx) => {
+    const now = new Date();
+    const locked = await tx.interviewSession.updateMany({
+      where: {
+        id: latest.id,
+        status: "ACTIVE",
+        activeChatTurnToken: turnLockToken,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+        aiTurnsUsed: { lt: aiPolicy.maxTurns },
+        aiTokensUsed: { lt: aiPolicy.maxTokens },
+      },
+      data: {
+        lastSeq: { increment: 1 },
+        ...(reviewNote ? { pendingAiReviewNote: null } : {}),
+      },
     });
+    if (locked.count === 0) {
+      const cur = await tx.interviewSession.findUnique({
+        where: { id: latest.id },
+        select: { status: true, expiresAt: true, aiTurnsUsed: true, aiTokensUsed: true },
+      });
+      if (!cur || cur.status !== "ACTIVE" || (cur.expiresAt && cur.expiresAt <= now)) {
+        return { kind: "NOT_ACTIVE" as const };
+      }
+      if (cur.aiTurnsUsed >= aiPolicy.maxTurns || cur.aiTokensUsed >= aiPolicy.maxTokens) {
+        return { kind: "BUDGET" as const };
+      }
+      return { kind: "LEASE_LOST" as const };
+    }
+
+    const row = await tx.interviewSession.findUnique({
+      where: { id: latest.id },
+      select: { lastSeq: true },
+    });
+    const seq = row!.lastSeq;
+    const evtRecord = await tx.timelineEvent.create({
+      data: {
+        sessionId: latest.id,
+        seq,
+        type: "AI_PROMPT",
+        actorRole: "CANDIDATE",
+        visibility: "INTERVIEWER_ONLY",
+        payloadJson: JSON.stringify(promptPayload),
+      },
+    });
+    const msgRecord = await tx.aiMessage.create({
+      data: {
+        sessionId: latest.id,
+        seq,
+        role: "USER",
+        content: body.message.trim(),
+        planMode: body.planMode,
+        contextMetaJson: JSON.stringify({
+          activeFile: activeFile?.path ?? null,
+          hasSelection: Boolean(body.selectedCode?.trim()),
+          includedLastError: Boolean(lastTestText),
+          planMode: body.planMode,
+        }),
+        modelId: frozenModelConfig.modelId,
+      },
+    });
+    return { kind: "ADMITTED" as const, evtRecord, msgRecord };
+  });
+
+  if (admitted.kind === "NOT_ACTIVE") {
+    return Response.json(
+      { error: "Interview session is no longer active." },
+      { status: 409 }
+    );
+  }
+  if (admitted.kind === "BUDGET") {
+    return Response.json(
+      {
+        error: `AI assistant budget reached (${aiPolicy.maxTurns} turns / ${aiPolicy.maxTokens} tokens max). You can continue editing and running tests directly.`,
+      },
+      { status: 429 }
+    );
+  }
+  if (admitted.kind === "LEASE_LOST") {
+    return Response.json(
+      { error: "AI turn lease was superseded. Please retry your request." },
+      { status: 409 }
+    );
   }
 
-  const userEvt = await appendTimelineEvent({
-    sessionId: latest.id,
+  broadcastTimelineEvent({
+    id: admitted.evtRecord.id,
+    sessionId: admitted.evtRecord.sessionId,
+    seq: admitted.evtRecord.seq,
     type: "AI_PROMPT",
     actorRole: "CANDIDATE",
     visibility: "INTERVIEWER_ONLY",
-    payload: {
-      activeFilePath: activeFile?.path ?? null,
-      planMode: body.planMode,
-      preview: body.message.slice(0, 160),
-    },
+    payload: promptPayload,
+    createdAt: admitted.evtRecord.createdAt.toISOString(),
   });
-
-  const userMessageRecord = await prisma.aiMessage.create({
-    data: {
-      sessionId: latest.id,
-      seq: userEvt.seq,
-      role: "USER",
-      content: body.message.trim(),
-      planMode: body.planMode,
-      contextMetaJson: JSON.stringify({
-        activeFile: activeFile?.path ?? null,
-        hasSelection: Boolean(body.selectedCode?.trim()),
-        includedLastError: Boolean(lastTestText),
-        planMode: body.planMode,
-      }),
-      modelId: frozenModelConfig.modelId,
-    },
-  });
+  const userMessageRecord = admitted.msgRecord;
 
   const wantsStream =
     req.headers.get("accept")?.includes("text/event-stream") ||
@@ -475,46 +594,90 @@ export async function POST(req: Request) {
 
   const persistCompletion = async (aiReply: Awaited<ReturnType<typeof runCodingAssistant>>) => {
     const totalTokensDelta = aiReply.inputTokens + aiReply.outputTokens;
-    await prisma.interviewSession.update({
-      where: { id: latest.id },
-      data: {
-        aiTurnsUsed: { increment: 1 },
-        aiTokensUsed: { increment: totalTokensDelta },
-        estimatedCodingCostUsd: { increment: aiReply.estimatedCostUsd },
-      },
+    const responsePayload = {
+      modelId: frozenModelConfig.modelId,
+      planMode: body.planMode,
+      inputTokens: aiReply.inputTokens,
+      outputTokens: aiReply.outputTokens,
+      latencyMs: aiReply.latencyMs,
+      compactedHistory: Boolean(aiReply.compactedHistory),
+    };
+
+    // Single atomic, lease-guarded transaction: commits turn/token/cost increments, clears
+    // activeChatTurnToken, appends AI_RESPONSE event, and inserts ASSISTANT message together.
+    // A crash or DB error rolls back everything; a stale lease owner is rejected cleanly.
+    const committed = await prisma.$transaction(async (tx) => {
+      const claimed = await tx.interviewSession.updateMany({
+        where: {
+          id: latest.id,
+          activeChatTurnToken: turnLockToken,
+          aiTurnsUsed: { lt: aiPolicy.maxTurns },
+        },
+        data: {
+          aiTurnsUsed: { increment: 1 },
+          aiTokensUsed: { increment: totalTokensDelta },
+          estimatedCodingCostUsd: { increment: aiReply.estimatedCostUsd },
+          lastSeq: { increment: 1 },
+          activeChatTurnToken: null,
+          activeChatTurnExpiresAt: null,
+        },
+      });
+      if (claimed.count === 0) {
+        return null;
+      }
+
+      const refreshed = await tx.interviewSession.findUnique({
+        where: { id: latest.id },
+        select: { lastSeq: true, aiTurnsUsed: true, aiTokensUsed: true },
+      });
+      if (!refreshed) return null;
+
+      const assistantEvt = await tx.timelineEvent.create({
+        data: {
+          sessionId: latest.id,
+          seq: refreshed.lastSeq,
+          type: "AI_RESPONSE",
+          actorRole: "SYSTEM",
+          visibility: "INTERVIEWER_ONLY",
+          payloadJson: JSON.stringify(responsePayload),
+        },
+      });
+
+      const assistantRecord = await tx.aiMessage.create({
+        data: {
+          sessionId: latest.id,
+          seq: refreshed.lastSeq,
+          role: "ASSISTANT",
+          content: aiReply.content,
+          planMode: body.planMode,
+          modelId: frozenModelConfig.modelId,
+          inputTokens: aiReply.inputTokens,
+          outputTokens: aiReply.outputTokens,
+          latencyMs: aiReply.latencyMs,
+          estimatedCostUsd: aiReply.estimatedCostUsd,
+        },
+      });
+
+      return { assistantEvt, assistantRecord, refreshed };
     });
 
-    const assistantEvt = await appendTimelineEvent({
-      sessionId: latest.id,
+    if (!committed) {
+      throw new Error("AI turn lease expired or was superseded before commit.");
+    }
+
+    // Broadcast ONLY after transaction commit succeeds
+    broadcastTimelineEvent({
+      id: committed.assistantEvt.id,
+      sessionId: committed.assistantEvt.sessionId,
+      seq: committed.assistantEvt.seq,
       type: "AI_RESPONSE",
       actorRole: "SYSTEM",
       visibility: "INTERVIEWER_ONLY",
-      payload: {
-        modelId: frozenModelConfig.modelId,
-        planMode: body.planMode,
-        inputTokens: aiReply.inputTokens,
-        outputTokens: aiReply.outputTokens,
-        latencyMs: aiReply.latencyMs,
-        compactedHistory: Boolean(aiReply.compactedHistory),
-      },
+      payload: responsePayload,
+      createdAt: committed.assistantEvt.createdAt.toISOString(),
     });
 
-    const assistantRecord = await prisma.aiMessage.create({
-      data: {
-        sessionId: latest.id,
-        seq: assistantEvt.seq,
-        role: "ASSISTANT",
-        content: aiReply.content,
-        planMode: body.planMode,
-        modelId: frozenModelConfig.modelId,
-        inputTokens: aiReply.inputTokens,
-        outputTokens: aiReply.outputTokens,
-        latencyMs: aiReply.latencyMs,
-        estimatedCostUsd: aiReply.estimatedCostUsd,
-      },
-    });
-
-    const refreshed = await prisma.interviewSession.findUnique({ where: { id: latest.id } });
+    const { assistantRecord, refreshed } = committed;
     return {
       userMessage: {
         id: userMessageRecord.id,
@@ -539,16 +702,10 @@ export async function POST(req: Request) {
         createdAt: assistantRecord.createdAt.toISOString(),
       },
       budget: {
-        turnsUsed: refreshed?.aiTurnsUsed ?? latest.aiTurnsUsed + 1,
-        turnsRemaining: Math.max(
-          0,
-          aiPolicy.maxTurns - (refreshed?.aiTurnsUsed ?? latest.aiTurnsUsed + 1)
-        ),
-        tokensUsed: refreshed?.aiTokensUsed ?? latest.aiTokensUsed + totalTokensDelta,
-        tokensRemaining: Math.max(
-          0,
-          aiPolicy.maxTokens - (refreshed?.aiTokensUsed ?? latest.aiTokensUsed + totalTokensDelta)
-        ),
+        turnsUsed: refreshed.aiTurnsUsed,
+        turnsRemaining: Math.max(0, aiPolicy.maxTurns - refreshed.aiTurnsUsed),
+        tokensUsed: refreshed.aiTokensUsed,
+        tokensRemaining: Math.max(0, aiPolicy.maxTokens - refreshed.aiTokensUsed),
       },
       compactedHistory: Boolean(aiReply.compactedHistory),
     };
@@ -573,7 +730,7 @@ export async function POST(req: Request) {
   };
 
   if (wantsStream) {
-    startActiveTurn(latest.id, userMessageRecord.id);
+    startActiveTurn(latest.id, userMessageRecord.id, turnLockToken);
     delegatedLockToStream = true;
     const encoder = new TextEncoder();
 

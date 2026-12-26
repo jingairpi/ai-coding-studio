@@ -57,7 +57,8 @@ export async function GET(req: Request) {
     if (d && d in decisionCounts) decisionCounts[d] += 1;
   }
 
-  let totalAiTokens = 0;
+  let totalCodingTokens = 0;
+  let totalEvaluatorTokens = 0;
   let totalAiTurns = 0;
   let totalCodingCostUsd = 0;
   let totalEvalCostUsd = 0;
@@ -111,10 +112,14 @@ export async function GET(req: Request) {
   >();
 
   for (const s of sessions) {
-    totalAiTokens += s.aiTokensUsed;
+    totalCodingTokens += s.aiTokensUsed;
     totalAiTurns += s.aiTurnsUsed;
     totalCodingCostUsd += s.estimatedCodingCostUsd;
-    // Use cumulative session-level evaluator spend so reruns/resumes never erase historical spend
+    // Use cumulative session-level evaluator spend & tokens so reruns/resumes never erase history
+    const cumulativeEvalTokens = s.totalEvaluatorInputTokens + s.totalEvaluatorOutputTokens;
+    const legacyEvalTokens =
+      (s.evaluation?.evaluatorInputTokens ?? 0) + (s.evaluation?.evaluatorOutputTokens ?? 0);
+    totalEvaluatorTokens += cumulativeEvalTokens > 0 ? cumulativeEvalTokens : legacyEvalTokens;
     const sessionEvalCost =
       s.totalEvaluatorCostUsd > 0
         ? s.totalEvaluatorCostUsd
@@ -243,7 +248,9 @@ export async function GET(req: Request) {
       totalAiTurns,
       avgAiTurnsPerSession:
         totalSessions > 0 ? roundToOneDecimal(totalAiTurns / totalSessions) : 0,
-      totalAiTokens,
+      totalAiTokens: totalCodingTokens + totalEvaluatorTokens,
+      totalCodingTokens,
+      totalEvaluatorTokens,
       totalCodingCostUsd: Math.round(totalCodingCostUsd * 10000) / 10000,
       totalEvaluatorCostUsd: Math.round(totalEvalCostUsd * 10000) / 10000,
     },

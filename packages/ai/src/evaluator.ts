@@ -44,6 +44,11 @@ export interface EvaluationPipelineInput {
   chatTranscript: EvaluatorChatItem[];
   runs: EvaluatorRunItem[];
   timeoutMs?: number;
+  onUsage?: (usage: {
+    inputTokens: number;
+    outputTokens: number;
+    estimatedCostUsd: number;
+  }) => Promise<void> | void;
 }
 
 export interface EvaluationPipelineResult {
@@ -557,12 +562,16 @@ export async function evaluateInterviewWithRubric(
     const aiWeightedScore = computeAiWeightedScore(input.rubric, output.dimensions);
     const inputTokens = estimateTokensRough(prompt.system + prompt.user);
     const outputTokens = estimateTokensRough(JSON.stringify(output));
+    const estimatedCostUsd = estimateCostUsd(modelConfig, inputTokens, outputTokens);
+    if (input.onUsage) {
+      await input.onUsage({ inputTokens, outputTokens, estimatedCostUsd });
+    }
     return {
       output,
       aiWeightedScore,
       inputTokens,
       outputTokens,
-      estimatedCostUsd: estimateCostUsd(modelConfig, inputTokens, outputTokens),
+      estimatedCostUsd,
     };
   }
 
@@ -587,8 +596,20 @@ export async function evaluateInterviewWithRubric(
       abortSignal: AbortSignal.timeout(timeoutMs),
     });
     lastRaw = res.text;
-    totalIn += safeTokenCount(res.usage?.promptTokens, estimateTokensRough(prompt.system + userPrompt));
-    totalOut += safeTokenCount(res.usage?.completionTokens, estimateTokensRough(res.text));
+    const attemptIn = safeTokenCount(
+      res.usage?.promptTokens,
+      estimateTokensRough(prompt.system + userPrompt)
+    );
+    const attemptOut = safeTokenCount(res.usage?.completionTokens, estimateTokensRough(res.text));
+    totalIn += attemptIn;
+    totalOut += attemptOut;
+    if (input.onUsage) {
+      await input.onUsage({
+        inputTokens: attemptIn,
+        outputTokens: attemptOut,
+        estimatedCostUsd: estimateCostUsd(modelConfig, attemptIn, attemptOut),
+      });
+    }
 
     try {
       const parsed = AiEvaluationOutputSchema.parse(extractJsonObject(res.text));

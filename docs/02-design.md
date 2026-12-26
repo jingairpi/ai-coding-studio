@@ -117,18 +117,18 @@ sequenceDiagram
   C->>Chat: POST /api/candidate/chat (Accept: text/event-stream)
   Chat->>Store: Synchronous tryAcquireInFlightSlot(sessionId) (409 on conflict)
   Chat->>DB: Atomic claimChatTurnLease (120s TTL, renewed every 30s; 409 on cross-pod conflict)
-  Chat->>DB: Reserve 1 turn & enforce token budget, insert USER AiMessage
-  Chat->>Store: Register turnId and streaming replay buffer
+  Chat->>DB: Atomic prompt admission tx (ACTIVE + deadline + lease + budget) & insert USER AiMessage
+  Chat->>Store: Register turnId, turnToken and streaming replay buffer
   Chat->>LLM: Stream response using visible-only context
   loop Incremental chunks
     LLM-->>Chat: delta chunk
     Chat->>Store: Append buffer & emit delta
     Chat-->>C: SSE event: delta
   end
-  Note over C,Store: On reload, client reconnects GET /api/candidate/chat?replay=1 to replay accumulated text and continue streaming
+  Note over C,Store: On reload, client reconnects GET /api/candidate/chat?replay=1 (local turnToken match or cross-replica DB wait)
   LLM-->>Chat: Finish with exact token usage
-  Chat->>DB: Accumulate aiTokensUsed/cost, persist ASSISTANT AiMessage & TimelineEvent
-  Chat->>Store: Mark completed (retain 30s for instant reconnect) and release local + DB lease
+  Chat->>DB: Single lease-guarded tx: increment aiTurnsUsed/tokens/cost, clear lease, persist ASSISTANT AiMessage & TimelineEvent
+  Chat->>Store: Mark completed (retain 30s for instant reconnect) and release local slot
   Chat-->>C: SSE event: done
 ```
 
@@ -252,7 +252,7 @@ Dependencies are strictly acyclic: `apps/web -> packages/{ai, sandbox, shared}` 
 - **Allowlisted Context Assembly**: `buildCodingPrompt()` excludes `hiddenTests`, unrevealed `hiddenPhases`, and `rubric` at both type and runtime levels, sending only published problem text, `assistantContext`, visible file tree, active file, selection, and latest visible test output (when enabled or error keywords appear).
 - **Dual-Track Capacity Separation**:
   - **Context Window Compaction**: Independent single-turn window (default `16,000` tokens); once history exceeds 70%, older turns summarize while keeping the latest 4 messages verbatim.
-  - **Cumulative Session Cap**: Uses frozen `codingModel` parameters, applies a `1.5x` conservative safety factor to rough input token estimation, rejects with `429` if remaining tokens after input `< 64`, and clamps `maxOutputTokens` to `min(frozenModel.maxOutputTokens, remainingAfterInput)`. On upstream error, decrements `aiTurnsUsed` and logs a redacted `INTERVIEWER_ONLY` `AI_ERROR` event.
+  - **Cumulative Session Cap**: Uses frozen `codingModel` parameters, applies a `1.5x` conservative safety factor to rough input token estimation, rejects with `429` if remaining tokens after input `< 64`, and clamps `maxOutputTokens` to `min(frozenModel.maxOutputTokens, remainingAfterInput)`. `aiTurnsUsed` is incremented atomically inside the lease-guarded `ASSISTANT` completion transaction, so upstream errors or pod crashes never charge an unused turn and emit a redacted `INTERVIEWER_ONLY` `AI_ERROR` event.
 
 ## 2.8 Workspace Editing, Hunk Review, UX Ergonomics & Phase Merging
 - **Resizable IDE, Safe Markdown & Submit Drain**: Candidate IDE provides pointer-event vertical/horizontal splitters and panel collapse toggles, XSS-safe zero-dependency React Markdown rendering (`MarkdownContent` with unconditional loop progress guard), and a Submit Confirmation Modal. Confirming submission immediately freezes editing, blocks AI apply/undo/create, and drains all revision-tracked dirty contents (`fileRevisionRef`) and in-flight write chains (`saveChainsRef`) before calling `/api/candidate/submit`. File creation sends `createOnly: true` to reject overwriting existing normalized paths (`409`).
