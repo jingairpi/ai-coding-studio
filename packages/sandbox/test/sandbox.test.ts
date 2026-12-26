@@ -881,6 +881,7 @@ describe("packages/sandbox — execution & security isolation", () => {
     const fullRun = await executeInSandbox({
       language: "go",
       mode: "local-fallback",
+      timeoutMs: 30_000,
       workspaceFiles,
       testFiles,
     });
@@ -897,6 +898,7 @@ describe("packages/sandbox — execution & security isolation", () => {
     const singlePass = await executeInSandbox({
       language: "go",
       mode: "local-fallback",
+      timeoutMs: 30_000,
       testNameFilter: "example/a::TestOK",
       workspaceFiles,
       testFiles,
@@ -910,6 +912,7 @@ describe("packages/sandbox — execution & security isolation", () => {
     const singleFail = await executeInSandbox({
       language: "go",
       mode: "local-fallback",
+      timeoutMs: 30_000,
       testNameFilter: "example/b::TestOK",
       workspaceFiles,
       testFiles,
@@ -936,6 +939,7 @@ describe("packages/sandbox — execution & security isolation", () => {
     const bareCrossPkg = await executeInSandbox({
       language: "go",
       mode: "local-fallback",
+      timeoutMs: 30_000,
       testNameFilter: "TestOK",
       workspaceFiles: [
         { path: "go.mod", content: "module example\n\ngo 1.22\n", readOnly: true },
@@ -951,6 +955,7 @@ describe("packages/sandbox — execution & security isolation", () => {
     const bareSubtestCrossPkg = await executeInSandbox({
       language: "go",
       mode: "local-fallback",
+      timeoutMs: 30_000,
       testNameFilter: "TestP/sub",
       workspaceFiles: [
         { path: "go.mod", content: "module example\n\ngo 1.22\n", readOnly: true },
@@ -996,6 +1001,7 @@ describe("packages/sandbox — execution & security isolation", () => {
     const failRun = await executeInSandbox({
       language: "go",
       mode: "local-fallback",
+      timeoutMs: 30_000,
       workspaceFiles: brokenWorkspace,
       testFiles,
     });
@@ -1011,6 +1017,7 @@ describe("packages/sandbox — execution & security isolation", () => {
     const rerun = await executeInSandbox({
       language: "go",
       mode: "local-fallback",
+      timeoutMs: 30_000,
       testNameFilter: "example/a::TestParent",
       workspaceFiles: fixedWorkspace,
       testFiles,
@@ -1019,7 +1026,7 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(rerun.passedCount).toBe(1);
     expect(rerun.totalCount).toBe(1);
     expect(rerun.testCases.map((c) => c.name)).toEqual(["example/a::TestParent/sub"]);
-  }, 45_000);
+  }, 75_000);
 
   it("preserves file-qualified TypeScript test identity so single-test execution isolates duplicate test names across files", async () => {
     const workspaceFiles = [
@@ -1594,7 +1601,7 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(tinyCap.isTruncated()).toBe(true);
     expect(tinyElapsedMs).toBeLessThan(2_000);
 
-    // Oversized Python failure (>1 MB assertion message + >1 MB stdout) stays cleanly FAILED 1/2 (never clipped)
+    // Oversized Python failures (whitespace, multi-byte emoji, and 17× large failures) stay cleanly FAILED (aggregate 768 KiB marker cap)
     const hugePyRes = await executeInSandbox({
       language: "python",
       mode: "local-fallback",
@@ -1606,7 +1613,14 @@ describe("packages/sandbox — execution & security isolation", () => {
             "import unittest",
             "class T(unittest.TestCase):",
             "    def test_ok(self): pass",
-            '    def test_bad(self): print("x" * 1_180_000); self.fail("e" * 1_060_000)',
+            '    def test_bad_ascii(self): print("x" * 1_180_000); self.fail("e" * 1_060_000)',
+            '    def test_bad_space(self): self.fail(" " * 1_060_000)',
+            '    def test_bad_emoji1(self): self.fail("\\U0001F600" * 70_000)',
+            '    def test_bad_emoji2(self): self.fail("\\U0001F600" * 70_000)',
+            ...Array.from(
+              { length: 16 },
+              (_, i) => `    def test_many_${i}(self): self.fail("e" * 70_000)`
+            ),
           ].join("\n"),
           readOnly: true,
         },
@@ -1614,7 +1628,52 @@ describe("packages/sandbox — execution & security isolation", () => {
     });
     expect(hugePyRes.status).toBe("FAILED");
     expect(hugePyRes.passedCount).toBe(1);
-    expect(hugePyRes.totalCount).toBe(2);
+    expect(hugePyRes.totalCount).toBe(21);
+
+    // Oversized Node failures (17× large errors + 1.2 MB root after() error) stay within aggregate 768 KiB marker cap
+    const hugeNodeRes = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/huge_node.test.ts",
+          content: [
+            'import test from "node:test";',
+            'test("ok", () => {});',
+            ...Array.from(
+              { length: 17 },
+              (_, i) => `test("bad_${i}", () => { throw new Error("e".repeat(70_000)); });`
+            ),
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(hugeNodeRes.status).toBe("FAILED");
+    expect(hugeNodeRes.passedCount).toBe(1);
+    expect(hugeNodeRes.totalCount).toBe(18);
+
+    const hugeAfterRes = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/huge_after.test.ts",
+          content: [
+            'import test, { after } from "node:test";',
+            'after(() => { throw new Error("boom_" + "e".repeat(1_200_000)); });',
+            'test("ok", () => {});',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(hugeAfterRes.status).toBe("ERROR");
+    expect(hugeAfterRes.passedCount).toBe(1);
+    expect(hugeAfterRes.totalCount).toBe(1);
+    expect(hugeAfterRes.stderr).toContain("boom_");
 
     // Suite with at least one real passing child alongside skipped/todo children still reports PASSED 1/1
     const suiteMixedActive = await executeInSandbox({

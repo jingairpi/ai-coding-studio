@@ -925,6 +925,54 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       }
     }
 
+    // Genuine Go build-fail with distinct build ImportPath ("example/b [example/b.test]" or "example/dependency")
+    // and positive Elapsed on the correlated FailedBuild package fail event MUST still allow filtered PASSED 1/1
+    for (const buildId of ["example/b [example/b.test]", "example/dependency"]) {
+      const buildFailMock = await startMockK8sServer({
+        onPodGet: () => ({
+          body: {
+            status: {
+              phase: "Failed",
+              containerStatuses: [{ state: { terminated: { exitCode: 1 } } }],
+            },
+          },
+        }),
+        onPodLogs: () => ({
+          body: [
+            '{"Action":"run","Package":"example/a","Test":"TestOK"}',
+            '{"Action":"pass","Package":"example/a","Test":"TestOK","Elapsed":0.01}',
+            '{"Action":"pass","Package":"example/a","Elapsed":0.02}',
+            `{"Action":"build-fail","ImportPath":${JSON.stringify(buildId)}}`,
+            '{"Action":"start","Package":"example/b"}',
+            '{"Action":"output","Package":"example/b","Output":"FAIL\\texample/b [build failed]\\n"}',
+            `{"Action":"fail","Package":"example/b","Elapsed":0.002,"FailedBuild":${JSON.stringify(buildId)}}`,
+          ].join("\n"),
+        }),
+      });
+      try {
+        process.env.K8S_API_URL = buildFailMock.apiUrl;
+        const bfRes = await executeInSandbox({
+          language: "go",
+          mode: "k8s",
+          testNameFilter: "TestOK",
+          workspaceFiles: [
+            { path: "go.mod", content: "module example\n\ngo 1.22\n", readOnly: true },
+            { path: "a/a.go", content: "package a\n", readOnly: false },
+            { path: "b/b.go", content: "package b\n", readOnly: false },
+          ],
+          testFiles: [
+            { path: "a/a_test.go", content: "package a\n", readOnly: true },
+            { path: "b/b_test.go", content: "package b\n", readOnly: true },
+          ],
+        });
+        expect(bfRes.status).toBe("PASSED");
+        expect(bfRes.passedCount).toBe(1);
+        expect(bfRes.totalCount).toBe(1);
+      } finally {
+        await buildFailMock.close();
+      }
+    }
+
     // Prototype key filter ("constructor") must never throw on casePackages lookup
     const protoMock = await startMockK8sServer({
       onPodGet: () => ({

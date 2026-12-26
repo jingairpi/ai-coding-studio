@@ -185,8 +185,7 @@ def main():
         if not c["passed"] and c.get("error"):
             err_text = c["error"].strip()
             print(err_text)
-            if len(err_text) > 65536:
-                c["error"] = err_text[:65536] + "\\n... [error truncated]"
+            c["error"] = (err_text[:65536] + "\\n... [error truncated]") if len(err_text) > 65536 else err_text
     load_error_msgs = [
         (f"{e['name']}: {e['error']}"[:8192] + "... [error truncated]")
         if len(f"{e['name']}: {e['error']}") > 8192
@@ -197,7 +196,23 @@ def main():
     for msg in effective_load_errors:
         print("[LOAD_ERROR] " + msg)
     payload = {"passed": passed, "total": total, "cases": result.cases, "loadErrors": effective_load_errors}
-    print("${marker}" + json.dumps(payload), flush=True)
+    def _fit_payload(p, limit=786432):
+        s = json.dumps(p)
+        if len(s.encode("utf-8")) <= limit:
+            return s
+        for cap in (16384, 4096, 1024, 256, 64, 0):
+            for item in p["cases"]:
+                if item.get("error"):
+                    item["error"] = (item["error"][:cap] + "...") if cap > 0 else "[truncated]"
+            p["loadErrors"] = [(m[:cap] + "...") if cap > 0 else "[truncated]" for m in p["loadErrors"]]
+            s = json.dumps(p)
+            if len(s.encode("utf-8")) <= limit:
+                return s
+        for item in p["cases"]:
+            item.pop("error", None)
+        p["loadErrors"] = p["loadErrors"][:16]
+        return json.dumps(p)
+    print("${marker}" + _fit_payload(payload), flush=True)
     sys.exit(0 if total > 0 and passed == total and result.wasSuccessful() and not effective_load_errors else 1)
 
 if __name__ == "__main__":
@@ -408,7 +423,8 @@ async function executeRun(exactTopTestName) {
             const rawErr = d.details?.error;
             const errMsg = rawErr?.cause?.message || rawErr?.message || String(rawErr ?? "Test failed");
             if (isSyntheticFail(d, errMsg)) {
-              const loadMsg = \`file:\${relEntryFile}: \${redactWs(errMsg)}\`;
+              const rawLoad = \`file:\${relEntryFile}: \${redactWs(errMsg)}\`;
+              const loadMsg = rawLoad.length > 8192 ? rawLoad.slice(0, 8192) + "..." : rawLoad;
               loadErrorItems.push({ file: entryFile, message: loadMsg });
               console.log(\`[LOAD_ERROR] \${loadMsg}\`);
               continue;
@@ -426,24 +442,15 @@ async function executeRun(exactTopTestName) {
             }
             if (isSkippedOrTodo(d)) continue;
             const qName = \`\${relEntryFile}::\${d.name}\`;
-            const boundedErr = errMsg.length > 65536 ? errMsg.slice(0, 65536) + "\\n... [error truncated]" : errMsg;
-            localCases.push({
-              name: qName,
-              passed: false,
-              durationMs: Math.round((d.details?.duration_ms ?? 0) * 100) / 100,
-              error: boundedErr,
-            });
-            console.log(\`[FAIL] \${qName}: \${boundedErr}\`);
+            const bErr = errMsg.length > 65536 ? errMsg.slice(0, 65536) + "..." : errMsg;
+            localCases.push({ name: qName, passed: false, durationMs: Math.round((d.details?.duration_ms ?? 0) * 100) / 100, error: bErr });
+            console.log(\`[FAIL] \${qName}: \${bErr}\`);
           }
         }
       }
     }
-
-    // Reject ambiguous exact-filter execution explicitly so nested same-name collisions or
-    // duplicate top-level test names (including todo/skipped duplicates) never yield a false pass.
     if (exactTopTestName && unrelatedSuitesExecuted.size > 0) {
-      const suites = [...unrelatedSuitesExecuted].join(", ");
-      const msg = \`file:\${relEntryFile}: Ambiguous exact filter "\${exactTopTestName}" also executed unrelated suite(s): \${suites}\`;
+      const msg = \`file:\${relEntryFile}: Ambiguous exact filter "\${exactTopTestName}" also executed unrelated suite(s): \${[...unrelatedSuitesExecuted].join(", ")}\`;
       loadErrorItems.push({ file: entryFile, message: msg });
       console.log(\`[LOAD_ERROR] \${msg}\`);
     }
@@ -453,47 +460,50 @@ async function executeRun(exactTopTestName) {
       console.log(\`[LOAD_ERROR] \${msg}\`);
     }
   }
-
-  // Reject cross-file bare-filter duplicates so bare single-case filters cannot silently run multiple tests.
   if (exactTopTestName && totalMatchedTopCases > 1 && matchedFilterFiles.size > 1) {
     const msg = \`Ambiguous exact filter "\${exactTopTestName}" matched \${totalMatchedTopCases} top-level tests across \${matchedFilterFiles.size} file(s); use a file-qualified filter (<file>::<testName>)\`;
     loadErrorItems.push({ file: "", message: msg });
     console.log(\`[LOAD_ERROR] \${msg}\`);
   }
-
-  // Detect premature exit (e.g. async/delayed process.exit(0)) where enqueued test(s) never completed
   for (const [fk, remaining] of pendingByFile.entries()) {
     if (remaining > 0) {
-      const label = fk ? toRelPosix(fk) : "test-file";
-      const msg = \`file:\${label}: process exited prematurely with \${remaining} unfinished test(s)\`;
+      const msg = \`file:\${fk ? toRelPosix(fk) : "test-file"}: process exited prematurely with \${remaining} unfinished test(s)\`;
       loadErrorItems.push({ file: fk, message: msg });
       console.log(\`[LOAD_ERROR] \${msg}\`);
     }
   }
-
-  // In unfiltered runs, every official test file must report at least one completed test
   if (!exactTopTestName) {
     for (const f of files) {
       if (!reportedFiles.has(f) && !loadErrorItems.some((item) => item.file === f)) {
-        const label = toRelPosix(f);
-        const msg = \`file:\${label}: exited without reporting any completed test cases\`;
+        const msg = \`file:\${toRelPosix(f)}: exited without reporting any completed test cases\`;
         loadErrorItems.push({ file: f, message: msg });
         console.log(\`[LOAD_ERROR] \${msg}\`);
       }
     }
   }
-
   return { localCases, loadErrorItems };
 }
 
 const { localCases: cases, loadErrorItems } = await executeRun(
   rawFilter && !invalidEmptyQualified ? filterTestName : null
 );
-
 const passed = cases.filter((c) => c.passed).length;
 const total = cases.length;
 const effectiveLoadErrors = loadErrorItems.map((item) => item.message);
-console.log("${marker}" + JSON.stringify({ passed, total, cases, loadErrors: effectiveLoadErrors }));
+const fitPayload = (p) => {
+  let s = JSON.stringify(p);
+  if (Buffer.byteLength(s, "utf8") <= 786432) return s;
+  for (const cap of [16384, 4096, 1024, 256, 64, 0]) {
+    for (const c of p.cases) if (c.error) c.error = cap > 0 ? c.error.slice(0, cap) + "..." : "[truncated]";
+    p.loadErrors = p.loadErrors.map((m) => (cap > 0 ? m.slice(0, cap) + "..." : "[truncated]"));
+    s = JSON.stringify(p);
+    if (Buffer.byteLength(s, "utf8") <= 786432) return s;
+  }
+  for (const c of p.cases) delete c.error;
+  p.loadErrors = p.loadErrors.slice(0, 16);
+  return JSON.stringify(p);
+};
+console.log("${marker}" + fitPayload({ passed, total, cases, loadErrors: effectiveLoadErrors }));
 process.exitCode = total > 0 && passed === total && effectiveLoadErrors.length === 0 ? 0 : 1;
 `.trimStart();
 }
@@ -701,6 +711,7 @@ export function parseGoTestJsonOutput(stdout: string): {
         Action?: string;
         Package?: string;
         ImportPath?: string;
+        FailedBuild?: string;
         Test?: string;
         Output?: string;
         Elapsed?: number;
@@ -712,6 +723,7 @@ export function parseGoTestJsonOutput(stdout: string): {
         arr.push(evt.Output.trimEnd());
         packageBuildOutput.set(pkgKey, arr);
       } else if (evt.Action === "build-fail") {
+        if (evt.ImportPath) structuredBuildFailedPackages.add(evt.ImportPath);
         if (pkgKey) structuredBuildFailedPackages.add(pkgKey);
         const detail = packageBuildOutput.get(pkgKey)?.join("\n") || "build failed";
         pushLoadError(pkgKey, `build:${pkgKey || "package"}: ${detail}`, true);
@@ -747,15 +759,15 @@ export function parseGoTestJsonOutput(stdout: string): {
       } else if (!evt.Test && evt.Action === "fail" && pkgKey) {
         const pkgFailedTests = failedTestsByPackage.get(pkgKey) ?? 0;
         const pkgLogs = (packageBuildOutput.get(pkgKey) ?? []).join("\n");
-        if (typeof evt.Elapsed === "number" && evt.Elapsed > 0) {
-          runtimeFailedPackages.add(pkgKey);
-        }
         // Package failed without any individual test failing -> build/setup failure or uncaught
         // runtime crash/panic/fatal error in a goroutine or TestMain.
         if (pkgFailedTests === 0) {
           if (!loadErrorItems.some((e) => e.pkg === pkgKey)) {
-            const isBuildFail =
+            const correlatedBuildFail =
               structuredBuildFailedPackages.has(pkgKey) ||
+              Boolean(evt.FailedBuild && structuredBuildFailedPackages.has(evt.FailedBuild));
+            const isBuildFail =
+              correlatedBuildFail ||
               (textualBuildFailedPackages.has(pkgKey) &&
                 !runtimeFailedPackages.has(pkgKey) &&
                 !pkgAbnormalExit.has(pkgKey) &&
