@@ -433,7 +433,10 @@ export function parseGoTestJsonOutput(stdout: string): {
   const passedPackages = new Set<string>();
   const pkgCompletedNormally = new Set<string>();
   const pkgAbnormalExit = new Set<string>();
-  const panicCandidatesByPkg = new Map<string, { test: string | null; message: string }>();
+  // Track package-level and test-level panic evidence independently so an earlier benign
+  // package diagnostic can never suppress a subsequent genuine test-level unrecovered panic.
+  const pkgLevelPanicByPkg = new Map<string, string>();
+  const testLevelPanicByPkg = new Map<string, { test: string; message: string }>();
   const rawCases: Array<TestCaseResult & { _pkg: string }> = [];
   const loadErrorItems: Array<{ pkg: string; message: string }> = [];
   const prettyLines: string[] = [];
@@ -485,11 +488,8 @@ export function parseGoTestJsonOutput(stdout: string): {
         if (GO_EXIT2_RE.test(evt.Output)) {
           pkgAbnormalExit.add(pkgKey);
         }
-        if (GO_PANIC_RE.test(evt.Output) && !panicCandidatesByPkg.has(pkgKey)) {
-          panicCandidatesByPkg.set(pkgKey, {
-            test: null,
-            message: `panic:${pkgKey}: ${evt.Output.trim()}`,
-          });
+        if (GO_PANIC_RE.test(evt.Output) && !pkgLevelPanicByPkg.has(pkgKey)) {
+          pkgLevelPanicByPkg.set(pkgKey, `panic:${pkgKey}: ${evt.Output.trim()}`);
         }
       } else if (!evt.Test && evt.Action === "fail" && pkgKey) {
         const pkgFailedTests = failedTestsByPackage.get(pkgKey) ?? 0;
@@ -502,10 +502,10 @@ export function parseGoTestJsonOutput(stdout: string): {
           }
         }
       } else if (evt.Test && evt.Action === "run") {
-        // A later test starting in the same package proves an earlier panic candidate did not kill the binary
-        const existingPanic = panicCandidatesByPkg.get(pkgKey);
-        if (existingPanic && existingPanic.test && existingPanic.test !== evt.Test) {
-          panicCandidatesByPkg.delete(pkgKey);
+        // A later test starting in the same package proves an earlier test-level panic candidate did not kill the binary
+        const existingPanic = testLevelPanicByPkg.get(pkgKey);
+        if (existingPanic && existingPanic.test !== evt.Test) {
+          testLevelPanicByPkg.delete(pkgKey);
         }
         startedTests.set(testKey, { pkg: pkgKey, test: evt.Test });
         if (pkgKey) {
@@ -523,9 +523,9 @@ export function parseGoTestJsonOutput(stdout: string): {
       } else if (evt.Test && evt.Action === "skip") {
         finishedTests.add(testKey);
       } else if (evt.Test && (evt.Action === "pass" || evt.Action === "fail")) {
-        const existingPanic = panicCandidatesByPkg.get(pkgKey);
-        if (existingPanic && existingPanic.test && existingPanic.test !== evt.Test) {
-          panicCandidatesByPkg.delete(pkgKey);
+        const existingPanic = testLevelPanicByPkg.get(pkgKey);
+        if (existingPanic && existingPanic.test !== evt.Test) {
+          testLevelPanicByPkg.delete(pkgKey);
         }
         finishedTests.add(testKey);
         const passed = evt.Action === "pass";
@@ -542,17 +542,11 @@ export function parseGoTestJsonOutput(stdout: string): {
         }
         const logs = outputByTest.get(testKey)?.join("\n");
         // Candidate unrecovered panic: failing test with both `panic:`/`fatal error:` and runtime stack trace.
-        // Will be discarded if the test binary subsequently executes another test or completes M.Run() normally ("FAIL\n").
-        if (
-          !passed &&
-          logs &&
-          GO_PANIC_RE.test(logs) &&
-          GO_STACK_RE.test(logs) &&
-          !panicCandidatesByPkg.has(pkgKey)
-        ) {
+        // Stored independently of package-level diagnostics and cleared if a later test runs or M.Run() finishes normally.
+        if (!passed && logs && GO_PANIC_RE.test(logs) && GO_STACK_RE.test(logs)) {
           const panicLine =
             logs.split(/\r?\n/).find((l) => GO_PANIC_RE.test(l))?.trim() ?? logs.trim();
-          panicCandidatesByPkg.set(pkgKey, {
+          testLevelPanicByPkg.set(pkgKey, {
             test: evt.Test,
             message: `panic:${pkgKey || "package"}: ${evt.Test} triggered unrecovered panic (${panicLine.slice(0, 160)})`,
           });
@@ -572,15 +566,17 @@ export function parseGoTestJsonOutput(stdout: string): {
     }
   }
 
-  // Promote confirmed panic/fatal crashes ONLY when the package did NOT complete M.Run() normally
-  // (no PASS / bare "FAIL\n"), and for package-level panic text only if no ordinary test failure explains the fail
-  // or abnormal exit status 2 was observed.
-  for (const [pkg, cand] of panicCandidatesByPkg.entries()) {
-    if (passedPackages.has(pkg) || pkgCompletedNormally.has(pkg)) continue;
-    if (cand.test === null && (failedTestsByPackage.get(pkg) ?? 0) > 0 && !pkgAbnormalExit.has(pkg)) {
-      continue;
+  // Promote confirmed test-level unrecovered panics whenever the package did NOT finish M.Run() normally
+  for (const [pkg, cand] of testLevelPanicByPkg.entries()) {
+    if (!passedPackages.has(pkg) && !pkgCompletedNormally.has(pkg)) {
+      pushLoadError(pkg, cand.message);
     }
-    pushLoadError(pkg, cand.message);
+  }
+  // Promote package-level panic text only when no ordinary test failure explains the fail or exit status 2 occurred
+  for (const [pkg, msg] of pkgLevelPanicByPkg.entries()) {
+    if (passedPackages.has(pkg) || pkgCompletedNormally.has(pkg)) continue;
+    if ((failedTestsByPackage.get(pkg) ?? 0) > 0 && !pkgAbnormalExit.has(pkg)) continue;
+    pushLoadError(pkg, msg);
   }
   for (const pkg of pkgAbnormalExit) {
     if (!passedPackages.has(pkg) && !loadErrorItems.some((e) => e.pkg === pkg)) {

@@ -40,6 +40,7 @@ interface CandidateChatMsg {
   role: "USER" | "ASSISTANT";
   content: string;
   planMode?: boolean;
+  clientRequestId?: string | null;
   appliedCount: number;
   hunksKept?: number;
   hunksUndone?: number;
@@ -279,8 +280,26 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       const prevMaxSeq = prev.aiMessages.reduce((m, x) => Math.max(m, x.seq), 0);
       const nextMaxSeq = dto.aiMessages.reduce((m, x) => Math.max(m, x.seq), 0);
       const byId = new Map(prev.aiMessages.map((m) => [m.id, m]));
-      for (const m of dto.aiMessages) byId.set(m.id, m);
+      for (const m of dto.aiMessages) {
+        const existing = byId.get(m.id);
+        byId.set(
+          m.id,
+          existing
+            ? {
+                ...m,
+                appliedCount: Math.max(existing.appliedCount ?? 0, m.appliedCount ?? 0),
+                hunksKept: Math.max(existing.hunksKept ?? 0, m.hunksKept ?? 0),
+                hunksUndone: Math.max(existing.hunksUndone ?? 0, m.hunksUndone ?? 0),
+              }
+            : m
+        );
+      }
       const mergedMessages = Array.from(byId.values()).sort((a, b) => a.seq - b.seq);
+      // Union revealed phases and follow-up prompts monotonically so a delayed refresh never hides a revealed phase
+      const phaseById = new Map((prev.revealedPhases ?? []).map((p) => [p.id, p]));
+      for (const p of dto.revealedPhases ?? []) phaseById.set(p.id, p);
+      const promptById = new Map((prev.followUpPrompts ?? []).map((p) => [p.id, p]));
+      for (const p of dto.followUpPrompts ?? []) promptById.set(p.id, p);
       const keepPrevBudget =
         nextMaxSeq < prevMaxSeq ||
         dto.aiBudget.turnsUsed < prev.aiBudget.turnsUsed ||
@@ -288,6 +307,8 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           dto.aiBudget.tokensUsed < prev.aiBudget.tokensUsed);
       return {
         ...dto,
+        revealedPhases: Array.from(phaseById.values()),
+        followUpPrompts: Array.from(promptById.values()),
         aiMessages: mergedMessages,
         aiBudget: keepPrevBudget ? prev.aiBudget : dto.aiBudget,
       };
@@ -368,70 +389,96 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   // Candidate-safe SSE stream: follow-ups, revealed phases, time extensions, end/resume
   useEffect(() => {
     if (!session || session.status === "DECIDED") return;
+    let disposed = false;
+    let refreshToken = 0;
     const es = new EventSource("/api/candidate/stream");
-    const onUpdate = async (ev: MessageEvent) => {
-      try {
+
+    const reconcileSessionWithRetry = async () => {
+      const myToken = ++refreshToken;
+      const backoffs = [500, 1200, 2500, 5000];
+      for (let attempt = 0; attempt <= backoffs.length; attempt += 1) {
+        if (disposed || myToken !== refreshToken) return;
         try {
-          const evtData = JSON.parse(ev.data) as {
-            type?: string;
-            payload?: { title?: string; skippedFiles?: string[] };
-          };
-          if (evtData.type === "BINDING_RESET") {
+          const res = await fetch("/api/candidate/session");
+          if (disposed || myToken !== refreshToken) return;
+          if (res.status === 401 || res.status === 403) {
             es.close();
             setSession(null);
             setError(
-              "Your browser session binding was reset by the interviewer. Reload or open the invite link on your authorized browser to continue."
+              "Your browser session is no longer bound to this interview. Please request a fresh link or reload if the interviewer reset access."
             );
             return;
           }
-          if (
-            evtData.type === "PHASE_REVEALED" &&
-            Array.isArray(evtData.payload?.skippedFiles) &&
-            evtData.payload.skippedFiles.length > 0
-          ) {
-            setPhaseNotice(
-              `Phase revealed (${evtData.payload.title ?? "Follow-up"}): your existing edits were preserved for ${evtData.payload.skippedFiles.join(", ")}.`
-            );
+          if (res.ok) {
+            const data = await res.json();
+            if (disposed || myToken !== refreshToken) return;
+            const dto: CandidateSessionDTO = data.session;
+            setSession((prev) => mergeSessionMonotonic(prev, dto));
+            setRemainingSec(dto.remainingSec);
+            setFilesMap((prev) => {
+              const merged = { ...prev };
+              for (const f of dto.files) {
+                if (!merged[f.path] || f.readOnly) {
+                  merged[f.path] = f;
+                }
+              }
+              return merged;
+            });
+            return;
           }
         } catch {
-          // ignore non-JSON frame
+          // retry with backoff below so a transient 503/network blip never drops a revealed phase
         }
-        const res = await fetch("/api/candidate/session");
-        if (res.status === 401 || res.status === 403) {
+        if (attempt < backoffs.length) {
+          await new Promise((r) => setTimeout(r, backoffs[attempt]));
+        }
+      }
+    };
+
+    const onUpdate = async (ev: MessageEvent) => {
+      try {
+        const evtData = JSON.parse(ev.data) as {
+          type?: string;
+          payload?: { title?: string; skippedFiles?: string[] };
+        };
+        if (evtData.type === "BINDING_RESET") {
           es.close();
           setSession(null);
           setError(
-            "Your browser session is no longer bound to this interview. Please request a fresh link or reload if the interviewer reset access."
+            "Your browser session binding was reset by the interviewer. Reload or open the invite link on your authorized browser to continue."
           );
           return;
         }
-        if (res.ok) {
-          const data = await res.json();
-          const dto: CandidateSessionDTO = data.session;
-          // Merge AI transcript and budget monotonically so an older delayed refresh
-          // response can never erase a newly replayed or completed AI assistant reply.
-          setSession((prev) => mergeSessionMonotonic(prev, dto));
-          setRemainingSec(dto.remainingSec);
-          setFilesMap((prev) => {
-            const merged = { ...prev };
-            for (const f of dto.files) {
-              if (!merged[f.path] || f.readOnly) {
-                merged[f.path] = f;
-              }
-            }
-            return merged;
-          });
+        if (
+          evtData.type === "PHASE_REVEALED" &&
+          Array.isArray(evtData.payload?.skippedFiles) &&
+          evtData.payload.skippedFiles.length > 0
+        ) {
+          setPhaseNotice(
+            `Phase revealed (${evtData.payload.title ?? "Follow-up"}): your existing edits were preserved for ${evtData.payload.skippedFiles.join(", ")}.`
+          );
         }
       } catch {
-        // ignore transient refresh failure
+        // ignore non-JSON frame
       }
+      await reconcileSessionWithRetry();
     };
+
+    const onOpen = () => {
+      // Reconcile state after EventSource reconnects to ensure no revealed phase or prompt was missed
+      if (refreshToken > 0) void reconcileSessionWithRetry();
+    };
+
     es.addEventListener("candidate_update", onUpdate);
+    es.addEventListener("open", onOpen);
     return () => {
+      disposed = true;
+      refreshToken += 1;
       es.removeEventListener("candidate_update", onUpdate);
+      es.removeEventListener("open", onOpen);
       es.close();
     };
-  }, [session?.sessionId, session?.status]);
+  }, [session?.sessionId, session?.status, mergeSessionMonotonic]);
 
   // Lightweight presence heartbeat + active file sync for Interviewer Follow mode
   useEffect(() => {
@@ -610,12 +657,14 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
 
   async function consumeSseChatStream(
     body: ReadableStream<Uint8Array>,
-    minAssistantSeq?: number
-  ): Promise<{ receivedTerminal: boolean }> {
+    minAssistantSeq?: number,
+    expectedClientRequestId?: string
+  ): Promise<{ receivedTerminal: boolean; sawAdmittedUser: boolean }> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
     let receivedTerminal = false;
+    let sawAdmittedUser = false;
 
     const processFrame = (frame: string) => {
       const lines = frame.split("\n");
@@ -629,6 +678,12 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       const parsed = JSON.parse(dataStr);
 
       if (eventName === "user" && parsed.userMessage) {
+        if (
+          !expectedClientRequestId ||
+          parsed.userMessage.clientRequestId === expectedClientRequestId
+        ) {
+          sawAdmittedUser = true;
+        }
         setSession((prev) => {
           if (!prev) return prev;
           if (prev.aiMessages.some((m) => m.id === parsed.userMessage.id)) return prev;
@@ -640,10 +695,15 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       } else if (eventName === "delta" && typeof parsed.text === "string") {
         setStreamingText((prev) => (prev ?? "") + parsed.text);
       } else if (eventName === "done" && parsed.assistantMessage) {
+        const matchesRequest =
+          !expectedClientRequestId ||
+          parsed.userMessage?.clientRequestId === expectedClientRequestId;
         const isFreshDone =
-          minAssistantSeq === undefined || parsed.assistantMessage.seq > minAssistantSeq;
+          matchesRequest &&
+          (minAssistantSeq === undefined || parsed.assistantMessage.seq > minAssistantSeq);
         if (isFreshDone) {
           receivedTerminal = true;
+          sawAdmittedUser = true;
         }
         setStreamingText(null);
         if (parsed.compactedHistory) setCompactedBanner(true);
@@ -705,15 +765,20 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       }
     }
     if (buffer.trim()) processFrame(buffer);
-    return { receivedTerminal };
+    return { receivedTerminal, sawAdmittedUser };
   }
 
   async function recoverInterruptedChatTurn(
     afterSeq: number,
-    options?: { accept204AsIdle?: boolean }
+    options?: {
+      accept204AsIdle?: boolean;
+      expectedClientRequestId?: string;
+      alreadyAdmitted?: boolean;
+    }
   ): Promise<{ recovered: boolean; userAdmitted: boolean }> {
     const delays = [300, 800, 1500];
-    let userAdmitted = false;
+    let userAdmitted = Boolean(options?.alreadyAdmitted);
+    const reqId = options?.expectedClientRequestId;
     for (const delayMs of delays) {
       let gotIdle204 = false;
       try {
@@ -724,8 +789,13 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           gotIdle204 = true;
         } else if (replayRes.status === 200 && replayRes.body) {
           setStreamingText("");
-          const { receivedTerminal } = await consumeSseChatStream(replayRes.body, afterSeq);
-          if (receivedTerminal) return { recovered: true, userAdmitted: true };
+          const { receivedTerminal, sawAdmittedUser } = await consumeSseChatStream(
+            replayRes.body,
+            afterSeq,
+            reqId
+          );
+          if (sawAdmittedUser) userAdmitted = true;
+          if (receivedTerminal) return { recovered: true, userAdmitted };
         }
       } catch {
         // retry via session reconciliation below
@@ -736,18 +806,38 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           const data = await sessRes.json();
           const dto: CandidateSessionDTO = data.session;
           setSession((prev) => mergeSessionMonotonic(prev, dto));
-          if (dto.aiMessages.some((m) => m.role === "USER" && m.seq > afterSeq)) {
-            userAdmitted = true;
-          }
-          const hasCommittedReply = dto.aiMessages.some(
-            (m) => m.role === "ASSISTANT" && m.seq > afterSeq
-          );
-          if (hasCommittedReply) {
-            setStreamingText(null);
-            return { recovered: true, userAdmitted: true };
-          }
-          if (gotIdle204 && options?.accept204AsIdle) {
-            return { recovered: true, userAdmitted };
+          if (reqId) {
+            const matchedUser = dto.aiMessages.find(
+              (m) => m.role === "USER" && m.clientRequestId === reqId
+            );
+            if (matchedUser) {
+              userAdmitted = true;
+              const hasPairedReply = dto.aiMessages.some(
+                (m) => m.role === "ASSISTANT" && m.seq > matchedUser.seq
+              );
+              if (hasPairedReply) {
+                setStreamingText(null);
+                return { recovered: true, userAdmitted: true };
+              }
+            } else if (gotIdle204) {
+              // Server has no active lease AND our prompt was never admitted (even if an older
+              // turn just finished); stop immediately so caller restores the unsent draft.
+              return { recovered: false, userAdmitted: false };
+            }
+          } else {
+            if (dto.aiMessages.some((m) => m.role === "USER" && m.seq > afterSeq)) {
+              userAdmitted = true;
+            }
+            const hasCommittedReply = dto.aiMessages.some(
+              (m) => m.role === "ASSISTANT" && m.seq > afterSeq
+            );
+            if (hasCommittedReply) {
+              setStreamingText(null);
+              return { recovered: true, userAdmitted: true };
+            }
+            if (gotIdle204 && options?.accept204AsIdle) {
+              return { recovered: true, userAdmitted };
+            }
           }
         }
       } catch {
@@ -770,8 +860,13 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     setChatError(null);
     setStreamingText("");
     const baselineSeq = (session?.aiMessages ?? []).reduce((m, x) => Math.max(m, x.seq), 0);
+    const clientRequestId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     const msgText = chatInput.trim();
     setChatInput("");
+    let sawAdmittedUser = false;
     try {
       const res = await fetch("/api/candidate/chat?stream=1", {
         method: "POST",
@@ -781,6 +876,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         },
         body: JSON.stringify({
           message: msgText,
+          clientRequestId,
           activeFilePath: activeFile?.path ?? null,
           selectedCode: selectedCode || null,
           includeLastTestOutput: includeLastError,
@@ -788,6 +884,19 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         }),
       });
       if (!res.ok) {
+        // Gateway/transient 5xx errors may have admitted the prompt before proxy disconnect:
+        // reconcile before deciding whether to restore the draft.
+        if (res.status >= 500 || res.status === 408) {
+          const { recovered, userAdmitted } = await recoverInterruptedChatTurn(baselineSeq, {
+            expectedClientRequestId: clientRequestId,
+            alreadyAdmitted: sawAdmittedUser,
+          });
+          if (recovered) return;
+          if (!userAdmitted) setChatInput(msgText);
+          setChatError("AI assistant is temporarily unavailable. Please retry.");
+          setStreamingText(null);
+          return;
+        }
         const data = await res.json().catch(() => ({}));
         setChatError(data.error || "AI assistant is temporarily unavailable.");
         setChatInput(msgText);
@@ -797,9 +906,13 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       if (!res.body) {
         throw new Error("Empty response stream");
       }
-      const { receivedTerminal } = await consumeSseChatStream(res.body, baselineSeq);
-      if (!receivedTerminal) {
-        const { recovered, userAdmitted } = await recoverInterruptedChatTurn(baselineSeq);
+      const streamRes = await consumeSseChatStream(res.body, baselineSeq, clientRequestId);
+      if (streamRes.sawAdmittedUser) sawAdmittedUser = true;
+      if (!streamRes.receivedTerminal) {
+        const { recovered, userAdmitted } = await recoverInterruptedChatTurn(baselineSeq, {
+          expectedClientRequestId: clientRequestId,
+          alreadyAdmitted: sawAdmittedUser,
+        });
         if (!recovered) {
           if (!userAdmitted) setChatInput(msgText);
           setChatError("Connection interrupted while streaming AI response.");
@@ -807,7 +920,10 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         }
       }
     } catch {
-      const { recovered, userAdmitted } = await recoverInterruptedChatTurn(baselineSeq);
+      const { recovered, userAdmitted } = await recoverInterruptedChatTurn(baselineSeq, {
+        expectedClientRequestId: clientRequestId,
+        alreadyAdmitted: sawAdmittedUser,
+      });
       if (!recovered) {
         if (!userAdmitted) setChatInput(msgText);
         setChatError("Connection interrupted while streaming AI response.");

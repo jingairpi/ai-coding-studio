@@ -169,17 +169,31 @@ export function toCandidateSessionDTO(
     })(),
     aiMessages: aiMessages
       .sort((a, b) => a.seq - b.seq)
-      .map((m) => ({
-        id: m.id,
-        seq: m.seq,
-        role: m.role,
-        content: m.content,
-        planMode: m.planMode,
-        appliedCount: m.appliedCount,
-        hunksKept: m.hunksKept,
-        hunksUndone: m.hunksUndone,
-        createdAt: m.createdAt.toISOString(),
-      })),
+      .map((m) => {
+        let clientRequestId: string | null = null;
+        if (m.role === "USER" && m.contextMetaJson) {
+          try {
+            const parsedMeta = JSON.parse(m.contextMetaJson) as { clientRequestId?: unknown };
+            if (typeof parsedMeta.clientRequestId === "string" && parsedMeta.clientRequestId) {
+              clientRequestId = parsedMeta.clientRequestId;
+            }
+          } catch {
+            // ignore
+          }
+        }
+        return {
+          id: m.id,
+          seq: m.seq,
+          role: m.role,
+          content: m.content,
+          planMode: m.planMode,
+          ...(clientRequestId ? { clientRequestId } : {}),
+          appliedCount: m.appliedCount,
+          hunksKept: m.hunksKept,
+          hunksUndone: m.hunksUndone,
+          createdAt: m.createdAt.toISOString(),
+        };
+      }),
     visibleRuns: visibleRuns
       .filter((r) => r.kind === "VISIBLE")
       .sort((a, b) => b.seq - a.seq)

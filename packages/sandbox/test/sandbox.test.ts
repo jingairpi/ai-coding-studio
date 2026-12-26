@@ -804,6 +804,23 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(pkgRecoveredParsed.total).toBe(2);
     expect(pkgRecoveredParsed.loadErrors).toHaveLength(0);
 
+    // Earlier benign package-level panic diagnostic MUST NOT suppress a later genuine test-level
+    // unrecovered panic (even when Go omits an explicit `exit status 2` line).
+    const pkgDiagThenRealPanicSample = [
+      '{"Action":"output","Package":"example/mix4","Output":"panic: init warning recovered\\n"}',
+      '{"Action":"run","Package":"example/mix4","Test":"Test1"}',
+      '{"Action":"pass","Package":"example/mix4","Test":"Test1","Elapsed":0.01}',
+      '{"Action":"run","Package":"example/mix4","Test":"Test2"}',
+      '{"Action":"output","Package":"example/mix4","Test":"Test2","Output":"panic: nil pointer dereference\\n"}',
+      '{"Action":"output","Package":"example/mix4","Test":"Test2","Output":"goroutine 9 [running]:\\n"}',
+      '{"Action":"fail","Package":"example/mix4","Test":"Test2","Elapsed":0.01}',
+      '{"Action":"output","Package":"example/mix4","Output":"FAIL\\texample/mix4\\t0.020s\\n"}',
+      '{"Action":"fail","Package":"example/mix4","Elapsed":0.02}',
+    ].join("\n");
+    const pkgDiagThenRealPanic = parseGoTestJsonOutput(pkgDiagThenRealPanicSample);
+    expect(pkgDiagThenRealPanic.loadErrors.length).toBeGreaterThan(0);
+    expect(pkgDiagThenRealPanic.loadErrors[0]).toContain("Test2 triggered unrecovered panic");
+
     // Mid-test unrecovered panic inside Test2 (has Go runtime goroutine stack trace + package fails!) -> loadErrors populated
     const midPanicSample = [
       '{"Action":"run","Package":"example/app","Test":"Test1"}',

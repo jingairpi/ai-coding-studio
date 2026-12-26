@@ -35,11 +35,24 @@ export const dynamic = "force-dynamic";
 
 const ChatRequestSchema = z.object({
   message: z.string().min(1).max(6000),
+  clientRequestId: z.string().min(1).max(80).optional(),
   activeFilePath: z.string().max(200).optional().nullable(),
   selectedCode: z.string().max(20_000).optional().nullable(),
   includeLastTestOutput: z.boolean().default(true),
   planMode: z.boolean().default(false),
 });
+
+function extractClientRequestId(contextMetaJson: string | null | undefined): string | undefined {
+  if (!contextMetaJson) return undefined;
+  try {
+    const parsed = JSON.parse(contextMetaJson) as { clientRequestId?: unknown };
+    return typeof parsed.clientRequestId === "string" && parsed.clientRequestId
+      ? parsed.clientRequestId
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Reconnect / replay endpoint for in-flight streaming AI replies.
@@ -144,6 +157,7 @@ export async function GET(req: Request) {
         AiPolicySnapshotSchema
       );
       const encoder = new TextEncoder();
+      const pairedClientReqId = extractClientRequestId(pairedUserForAssistant?.contextMetaJson);
       const payload = {
         ...(pairedUserForAssistant
           ? {
@@ -153,6 +167,7 @@ export async function GET(req: Request) {
                 role: pairedUserForAssistant.role,
                 content: pairedUserForAssistant.content,
                 planMode: pairedUserForAssistant.planMode,
+                ...(pairedClientReqId ? { clientRequestId: pairedClientReqId } : {}),
                 appliedCount: pairedUserForAssistant.appliedCount,
                 hunksKept: pairedUserForAssistant.hunksKept,
                 hunksUndone: pairedUserForAssistant.hunksUndone,
@@ -262,6 +277,7 @@ export async function GET(req: Request) {
             }, snapshotTxOpts);
 
             if (newerAssistant && curSess) {
+              const pairedReqId = extractClientRequestId(pairedUser?.contextMetaJson);
               send("done", {
                 ...(pairedUser
                   ? {
@@ -271,6 +287,7 @@ export async function GET(req: Request) {
                         role: pairedUser.role,
                         content: pairedUser.content,
                         planMode: pairedUser.planMode,
+                        ...(pairedReqId ? { clientRequestId: pairedReqId } : {}),
                         appliedCount: pairedUser.appliedCount,
                         hunksKept: pairedUser.hunksKept,
                         hunksUndone: pairedUser.hunksUndone,
@@ -332,6 +349,7 @@ export async function GET(req: Request) {
                 return { s, a, u };
               }, snapshotTxOpts);
               if (finalSnap.a && finalSnap.s) {
+                const finalReqId = extractClientRequestId(finalSnap.u?.contextMetaJson);
                 send("done", {
                   ...(finalSnap.u
                     ? {
@@ -341,6 +359,7 @@ export async function GET(req: Request) {
                           role: finalSnap.u.role,
                           content: finalSnap.u.content,
                           planMode: finalSnap.u.planMode,
+                          ...(finalReqId ? { clientRequestId: finalReqId } : {}),
                           appliedCount: finalSnap.u.appliedCount,
                           hunksKept: finalSnap.u.hunksKept,
                           hunksUndone: finalSnap.u.hunksUndone,
@@ -716,6 +735,7 @@ export async function POST(req: Request) {
           hasSelection: Boolean(body.selectedCode?.trim()),
           includedLastError: Boolean(lastTestText),
           planMode: body.planMode,
+          ...(body.clientRequestId ? { clientRequestId: body.clientRequestId } : {}),
         }),
         modelId: frozenModelConfig.modelId,
       },
@@ -853,6 +873,7 @@ export async function POST(req: Request) {
         role: userMessageRecord.role,
         content: userMessageRecord.content,
         planMode: userMessageRecord.planMode,
+        ...(body.clientRequestId ? { clientRequestId: body.clientRequestId } : {}),
         appliedCount: 0,
         hunksKept: 0,
         hunksUndone: 0,
@@ -904,6 +925,7 @@ export async function POST(req: Request) {
       role: userMessageRecord.role,
       content: userMessageRecord.content,
       planMode: userMessageRecord.planMode,
+      ...(body.clientRequestId ? { clientRequestId: body.clientRequestId } : {}),
       appliedCount: 0,
       hunksKept: 0,
       hunksUndone: 0,

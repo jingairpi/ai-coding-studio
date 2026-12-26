@@ -12,6 +12,7 @@ export interface ActiveTurnState {
     role: string;
     content: string;
     planMode: boolean;
+    clientRequestId?: string | null;
     appliedCount: number;
     hunksKept: number;
     hunksUndone: number;
