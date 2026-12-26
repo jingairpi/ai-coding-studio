@@ -14,12 +14,20 @@ import {
   buildNodeRunnerScript,
   buildPythonRunnerScript,
   matchesGoTestFilter,
+  matchesGoTestParentFilter,
   parseGoTestFilter,
   parseGoTestJsonOutput,
   parseMarkerOutput,
+  resolveAllowedGoPackages,
 } from "./runners.ts";
 
-export { buildGoExactTestRegex, matchesGoTestFilter, parseGoTestFilter };
+export {
+  buildGoExactTestRegex,
+  matchesGoTestFilter,
+  matchesGoTestParentFilter,
+  parseGoTestFilter,
+  resolveAllowedGoPackages,
+};
 import type {
   ResolvedSandboxMode,
   SandboxExecutionRequest,
@@ -282,6 +290,34 @@ export async function executeInSandbox(
   const resultMarker = `__AIS_RESULT_${runNonce}__:`;
   const authoritativeTestPaths = request.testFiles.map((tf) => sanitizeWorkspacePath(tf.path));
 
+  // For package-qualified Go single-test filters, validate that the package belongs to the
+  // workspace's go.mod module and contains official test files, resolving to a workspace-relative
+  // directory (`"."` or `"./<subdir>"`). Blocks Go stdlib / external package execution (e.g. `errors::TestIs`).
+  let resolvedGoFilter: { pkgTarget: string; regex: string } | undefined;
+  if (request.language === "go" && safeFilter) {
+    const parsedGoFilter = parseGoTestFilter(safeFilter);
+    if (parsedGoFilter.packageName) {
+      const allowedPkgs = resolveAllowedGoPackages(request.workspaceFiles, request.testFiles);
+      const relTarget = allowedPkgs.get(parsedGoFilter.packageName);
+      if (!relTarget) {
+        return {
+          status: "ERROR",
+          sandboxMode,
+          passedCount: 0,
+          totalCount: 0,
+          exitCode: 1,
+          durationMs: Date.now() - startedAt,
+          stdout: "",
+          stderr: `No test matched exact filter "${safeFilter}".`,
+          testCases: [],
+        };
+      }
+      resolvedGoFilter = { pkgTarget: relTarget, regex: parsedGoFilter.regex };
+    } else {
+      resolvedGoFilter = { pkgTarget: "./...", regex: parsedGoFilter.regex };
+    }
+  }
+
   const isCandidateTestShadow = (safePath: string): boolean => {
     if (request.language === "go" && safePath.endsWith("_test.go") && authoritativeTestPaths.length > 0) {
       return true;
@@ -305,14 +341,13 @@ export async function executeInSandbox(
     } else if (request.language === "typescript") {
       layered.set("_ais_runner.mjs", buildNodeRunnerScript(resultMarker, authoritativeTestPaths));
     }
-    const goFilter = safeFilter ? parseGoTestFilter(safeFilter) : undefined;
     return executeInK8sPod({
       language: request.language,
       files: Array.from(layered.entries()).map(([p, content]) => ({ path: p, content })),
       resultMarker,
       safeFilter,
-      goRegex: goFilter?.regex,
-      goPkgTarget: goFilter?.pkgTarget,
+      goRegex: resolvedGoFilter?.regex,
+      goPkgTarget: resolvedGoFilter?.pkgTarget,
       timeoutMs,
     });
   }
@@ -355,14 +390,13 @@ export async function executeInSandbox(
 
     if (sandboxMode === "DOCKER") {
       const image = DOCKER_IMAGES[request.language];
-      const goFilter = safeFilter ? parseGoTestFilter(safeFilter) : null;
       const innerCmd =
         request.language === "python"
           ? ["python3", "-I", "_ais_runner.py"]
           : request.language === "typescript"
             ? ["node", "--experimental-strip-types", "_ais_runner.mjs"]
-            : goFilter
-              ? ["go", "test", "-json", "-run", goFilter.regex, goFilter.pkgTarget]
+            : resolvedGoFilter
+              ? ["go", "test", "-json", "-run", resolvedGoFilter.regex, resolvedGoFilter.pkgTarget]
               : ["go", "test", "-json", "./..."];
 
       const uidGidFlags =
@@ -452,9 +486,8 @@ export async function executeInSandbox(
           };
         }
         command = "go";
-        const goFilter = safeFilter ? parseGoTestFilter(safeFilter) : null;
-        args = goFilter
-          ? ["test", "-json", "-run", goFilter.regex, goFilter.pkgTarget]
+        args = resolvedGoFilter
+          ? ["test", "-json", "-run", resolvedGoFilter.regex, resolvedGoFilter.pkgTarget]
           : ["test", "-json", "./..."];
       }
     }
@@ -536,7 +569,11 @@ export async function executeInSandbox(
     if (request.language === "go") {
       const parsed = parseGoTestJsonOutput(runResult.stdout);
       const exactGoHit =
-        !safeFilter || parsed.cases.some((c) => matchesGoTestFilter(c.name, safeFilter));
+        !safeFilter ||
+        parsed.cases.some((c) => matchesGoTestFilter(c.name, safeFilter)) ||
+        (parsed.total > 0 &&
+          Boolean(parsed.casePackages[safeFilter]?.length) &&
+          parsed.cases.some((c) => matchesGoTestParentFilter(c.name, safeFilter)));
       const matchedGoPkgs = new Set(safeFilter ? parsed.casePackages[safeFilter] ?? [] : []);
       const effectiveGoLoadErrors =
         safeFilter && parsed.total > 0 && exactGoHit

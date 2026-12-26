@@ -908,5 +908,134 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(singleFail.passedCount).toBe(0);
     expect(singleFail.totalCount).toBe(1);
     expect(singleFail.testCases.map((c) => c.name)).toEqual(["example/b::TestOK"]);
-  }, 20_000);
+
+    // Go stdlib / external package targeting (e.g. errors::TestIs) is blocked with zero-match ERROR
+    const stdlibAttempt = await executeInSandbox({
+      language: "go",
+      mode: "local-fallback",
+      testNameFilter: "errors::TestIs",
+      workspaceFiles,
+      testFiles,
+    });
+    expect(stdlibAttempt.status).toBe("ERROR");
+    expect(stdlibAttempt.passedCount).toBe(0);
+    expect(stdlibAttempt.totalCount).toBe(0);
+    expect(stdlibAttempt.stderr).toContain("No test matched exact filter");
+  }, 45_000);
+
+  it("reports PASSED when rerunning a fixed Go parent test whose passing subtests collapse the parent row", async () => {
+    const testFiles = [
+      {
+        path: "a/parent_test.go",
+        content: [
+          "package a",
+          'import "testing"',
+          "func TestParent(t *testing.T) {",
+          "  if !SetupOK() { t.Fatal(\"setup failed\") }",
+          '  t.Run("sub", func(t *testing.T) { if !SetupOK() { t.Fatal("sub failed") } })',
+          "}",
+        ].join("\n"),
+        readOnly: true,
+      },
+    ];
+    const brokenWorkspace = [
+      { path: "go.mod", content: "module example\n\ngo 1.22\n", readOnly: true },
+      { path: "a/a.go", content: "package a\nfunc SetupOK() bool { return false }\n", readOnly: false },
+    ];
+    const failRun = await executeInSandbox({
+      language: "go",
+      mode: "local-fallback",
+      workspaceFiles: brokenWorkspace,
+      testFiles,
+    });
+    if (failRun.status === "UNAVAILABLE") return;
+    expect(failRun.status).toBe("FAILED");
+    expect(failRun.testCases.map((c) => c.name)).toEqual(["example/a::TestParent"]);
+
+    // Candidate fixes SetupOK() and clicks Run on the parent row ("example/a::TestParent")
+    const fixedWorkspace = [
+      { path: "go.mod", content: "module example\n\ngo 1.22\n", readOnly: true },
+      { path: "a/a.go", content: "package a\nfunc SetupOK() bool { return true }\n", readOnly: false },
+    ];
+    const rerun = await executeInSandbox({
+      language: "go",
+      mode: "local-fallback",
+      testNameFilter: "example/a::TestParent",
+      workspaceFiles: fixedWorkspace,
+      testFiles,
+    });
+    expect(rerun.status).toBe("PASSED");
+    expect(rerun.passedCount).toBe(1);
+    expect(rerun.totalCount).toBe(1);
+    expect(rerun.testCases.map((c) => c.name)).toEqual(["example/a::TestParent/sub"]);
+  }, 45_000);
+
+  it("preserves file-qualified TypeScript test identity so single-test execution isolates duplicate test names across files", async () => {
+    const workspaceFiles = [
+      { path: "src/a.ts", content: "export const okA = true;\n", readOnly: false },
+      { path: "src/b.ts", content: "export const okB = false;\n", readOnly: false },
+    ];
+    const testFiles = [
+      {
+        path: "tests/a.test.ts",
+        content:
+          'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { okA } from "../src/a.ts";\ntest("works", () => { assert.equal(okA, true); });\n',
+        readOnly: true,
+      },
+      {
+        path: "tests/b.test.ts",
+        content:
+          'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { okB } from "../src/b.ts";\ntest("works", () => { assert.equal(okB, true); });\n',
+        readOnly: true,
+      },
+    ];
+
+    const fullRun = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles,
+      testFiles,
+    });
+    expect(fullRun.status).toBe("FAILED");
+    expect(fullRun.passedCount).toBe(1);
+    expect(fullRun.totalCount).toBe(2);
+    expect(fullRun.testCases.map((c) => `${c.name}:${c.passed}`).sort()).toEqual([
+      "tests/a.test.ts::works:true",
+      "tests/b.test.ts::works:false",
+    ]);
+
+    const onlyPass = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/a.test.ts::works",
+      workspaceFiles,
+      testFiles,
+    });
+    expect(onlyPass.status).toBe("PASSED");
+    expect(onlyPass.passedCount).toBe(1);
+    expect(onlyPass.totalCount).toBe(1);
+    expect(onlyPass.testCases.map((c) => c.name)).toEqual(["tests/a.test.ts::works"]);
+
+    const onlyFail = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/b.test.ts::works",
+      workspaceFiles,
+      testFiles,
+    });
+    expect(onlyFail.status).toBe("FAILED");
+    expect(onlyFail.passedCount).toBe(0);
+    expect(onlyFail.totalCount).toBe(1);
+    expect(onlyFail.testCases.map((c) => c.name)).toEqual(["tests/b.test.ts::works"]);
+
+    const unknownFile = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/nonexistent.test.ts::works",
+      workspaceFiles,
+      testFiles,
+    });
+    expect(unknownFile.status).toBe("ERROR");
+    expect(unknownFile.totalCount).toBe(0);
+  });
 });

@@ -166,5 +166,52 @@ describe("apps/web — Admin problem export/import round-trip & validation", () 
       { params: Promise.resolve({ id: "prob-1" }) }
     );
     expect(emptyPhasesJsonRes.status).toBe(422);
+
+    // Corrective import of a valid package heals the corrupted empty hiddenPhasesJson row (UPDATE, never UNCHANGED!)
+    const validPkg = {
+      slug: "portable-roundtrip-task",
+      title: "Portable Roundtrip Task",
+      descriptionMd: "# Portable Roundtrip Task\nImplement solve() cleanly.",
+      assistantContext: "",
+      language: "python",
+      difficulty: "MEDIUM",
+      defaultDurationMin: 45,
+      starterFiles: [{ path: "app.py", content: "def solve(): return 1\n", readOnly: false }],
+      visibleTests: [{ path: "tests/test_vis.py", content: "assert True\n", readOnly: true }],
+      hiddenTests: [{ path: "tests/test_hid.py", content: "assert True\n", readOnly: true }],
+      hiddenPhases: [],
+      rubric: [
+        {
+          key: "correctness",
+          name: "Correctness",
+          description: "Passes tests",
+          weight: 100,
+          anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+        },
+      ],
+      defaultSystemPrompt: "You are a helpful coding interview assistant.",
+      defaultMaxAiTurns: 20,
+      defaultMaxAiTokens: 45000,
+    };
+    const repairDry = await importProblemPOST(
+      new Request("http://localhost/api/admin/problems/import?dryRun=1", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(validPkg),
+      })
+    );
+    expect(repairDry.status).toBe(200);
+    expect(((await repairDry.json()) as { action: string }).action).toBe("UPDATE");
+
+    const repairCommit = await importProblemPOST(
+      new Request("http://localhost/api/admin/problems/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(validPkg),
+      })
+    );
+    expect(repairCommit.status).toBe(200);
+    expect(((await repairCommit.json()) as { action: string }).action).toBe("UPDATE");
+    expect(problemUpdateMock).toHaveBeenCalledTimes(1);
   });
 });

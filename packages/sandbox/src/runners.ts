@@ -232,9 +232,17 @@ function collectTestFiles(dir) {
 const files = EXPLICIT_TEST_FILES.length > 0
   ? EXPLICIT_TEST_FILES.map((p) => path.join(process.cwd(), p)).filter((p) => fs.existsSync(p))
   : collectTestFiles(path.join(process.cwd(), "tests"));
-const fileNameSet = new Set(files.flatMap((f) => [f, path.relative(process.cwd(), f), path.basename(f)]));
+const toRelPosix = (f) => path.relative(process.cwd(), f).split(path.sep).join("/");
+const fileNameSet = new Set(files.flatMap((f) => [f, path.relative(process.cwd(), f), toRelPosix(f), path.basename(f)]));
 const rawFilter = (process.env.AIS_TEST_FILTER || "").trim();
-const escapedFilter = rawFilter.replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&");
+const sepIdx = rawFilter.indexOf("::");
+const hasFileFilter = sepIdx > 0;
+const filterFileRel = hasFileFilter ? rawFilter.slice(0, sepIdx).trim().replace(/\\\\/g, "/") : null;
+const filterTestName = hasFileFilter ? rawFilter.slice(sepIdx + 2).trim() : rawFilter;
+const targetFiles = hasFileFilter
+  ? files.filter((f) => toRelPosix(f) === filterFileRel)
+  : files;
+const escapedFilter = filterTestName.replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&");
 const EXIT_TOKEN = ${JSON.stringify(`${marker}FORCED_EXIT:`)};
 const EXIT_PRELOAD = "data:text/javascript," + encodeURIComponent(
   'import fs from "node:fs"; const _aisOrigExit = process.exit.bind(process); process.exit = function(code) { try { fs.writeSync(2, "\\\\n" + ' +
@@ -247,10 +255,13 @@ async function executeRun(pattern) {
   const loadErrorItems = [];
   const matchedFiles = new Set();
   const pendingByFile = new Map();
+  if (targetFiles.length === 0) {
+    return { localCases, loadErrorItems, matchedFiles };
+  }
   const childExecArgv = [...process.execArgv, "--import", EXIT_PRELOAD];
   const runOpts = pattern
-    ? { files, testNamePatterns: [pattern], execArgv: childExecArgv }
-    : { files, execArgv: childExecArgv };
+    ? { files: targetFiles, testNamePatterns: [pattern], execArgv: childExecArgv }
+    : { files: targetFiles, execArgv: childExecArgv };
   const stream = run(runOpts);
   for await (const event of stream) {
     if (event.type === "test:stderr" && typeof event.data?.message === "string") {
@@ -287,12 +298,14 @@ async function executeRun(pattern) {
       if (event.data.nesting === 0 && event.data.name && !isFileLevel) {
         if (!event.data.skip && !event.data.todo) {
           if (event.data.file) matchedFiles.add(event.data.file);
+          const relFile = event.data.file ? toRelPosix(event.data.file) : "";
+          const qualifiedName = relFile ? \`\${relFile}::\${event.data.name}\` : event.data.name;
           localCases.push({
-            name: event.data.name,
+            name: qualifiedName,
             passed: true,
             durationMs: Math.round((event.data.details?.duration_ms ?? 0) * 100) / 100,
           });
-          console.log(\`[PASS] \${event.data.name}\`);
+          console.log(\`[PASS] \${qualifiedName}\`);
         }
       }
     } else if (event.type === "test:fail") {
@@ -314,13 +327,15 @@ async function executeRun(pattern) {
           continue;
         }
         if (event.data.file) matchedFiles.add(event.data.file);
+        const relFile = event.data.file ? toRelPosix(event.data.file) : "";
+        const qualifiedName = relFile ? \`\${relFile}::\${event.data.name}\` : event.data.name;
         localCases.push({
-          name: event.data.name,
+          name: qualifiedName,
           passed: false,
           durationMs: Math.round((event.data.details?.duration_ms ?? 0) * 100) / 100,
           error: errMsg,
         });
-        console.log(\`[FAIL] \${event.data.name}: \${errMsg}\`);
+        console.log(\`[FAIL] \${qualifiedName}: \${errMsg}\`);
       }
     }
   }
@@ -415,13 +430,48 @@ export function parseMarkerOutput(
  * Parses `go test -json` output and normalizes to leaf test cases so parent tests
  * with subtests (`TestParent` + `TestParent/SubA`) are not double-counted.
  */
-const GO_PKG_TARGET_RE = /^[A-Za-z0-9_.\-/]+$/;
+const GO_PKG_TARGET_RE = /^[A-Za-z0-9_.\-/+~]+$/;
 
 export function buildGoExactTestRegex(filter: string): string {
   return filter
     .split("/")
     .map((seg) => `^${seg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`)
     .join("/");
+}
+
+/**
+ * Computes the allowlist of Go package import paths present in the workspace's `go.mod`
+ * that contain at least one official test file, mapping each import path to its safe
+ * workspace-relative directory target (`"."` or `"./<subdir>"`).
+ * Blocks candidates from targeting Go standard library or external packages (e.g. `errors::TestIs`).
+ */
+export function resolveAllowedGoPackages(
+  workspaceFiles: ReadonlyArray<{ path: string; content: string }>,
+  testFiles: ReadonlyArray<{ path: string; content: string }>
+): Map<string, string> {
+  const allowed = new Map<string, string>();
+  const goMod = workspaceFiles.find((f) => f.path.trim().replace(/\\/g, "/") === "go.mod");
+  if (!goMod) return allowed;
+  let modulePath: string | null = null;
+  for (const rawLine of goMod.content.split(/\r?\n/)) {
+    const line = rawLine.replace(/\/\/.*$/, "").trim();
+    const m = /^module\s+(?:"([^"]+)"|`([^`]+)`|(\S+))$/.exec(line);
+    if (m) {
+      modulePath = (m[1] || m[2] || m[3] || "").trim();
+      break;
+    }
+  }
+  if (!modulePath) return allowed;
+
+  for (const tf of testFiles) {
+    const clean = tf.path.trim().replace(/\\/g, "/");
+    const lastSlash = clean.lastIndexOf("/");
+    const dir = lastSlash === -1 ? "." : clean.slice(0, lastSlash);
+    const importPath = dir === "." ? modulePath : `${modulePath}/${dir}`;
+    const relTarget = dir === "." ? "." : `./${dir}`;
+    allowed.set(importPath, relTarget);
+  }
+  return allowed;
 }
 
 /**
@@ -469,6 +519,22 @@ export function matchesGoTestFilter(caseName: string, filter: string): boolean {
     return caseName === `${parsed.packageName}::${parsed.testName}`;
   }
   return caseName === parsed.testName || caseName.endsWith(`::${parsed.testName}`);
+}
+
+/**
+ * Matches when a candidate reruns a Go parent test (e.g. `example/a::TestParent`) whose
+ * subtests now all pass, causing the parser to collapse the parent row into its subtests
+ * (`example/a::TestParent/sub`).
+ */
+export function matchesGoTestParentFilter(caseName: string, filter: string): boolean {
+  const parsed = parseGoTestFilter(filter);
+  if (parsed.packageName) {
+    return caseName.startsWith(`${parsed.packageName}::${parsed.testName}/`);
+  }
+  return (
+    caseName.startsWith(`${parsed.testName}/`) ||
+    caseName.includes(`::${parsed.testName}/`)
+  );
 }
 
 export function parseGoTestJsonOutput(stdout: string): {

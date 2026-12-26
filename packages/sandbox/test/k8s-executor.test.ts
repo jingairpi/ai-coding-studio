@@ -728,7 +728,22 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       )[0];
       expect(container.command.join(" ")).toContain('"$AIS_GO_RUN_REGEX" "$AIS_GO_PKG"');
       expect(container.env).toContainEqual({ name: "AIS_GO_RUN_REGEX", value: "^TestOK$" });
-      expect(container.env).toContainEqual({ name: "AIS_GO_PKG", value: "example/a" });
+      // Resolves to workspace-relative directory "./a" derived from go.mod + official test files
+      expect(container.env).toContainEqual({ name: "AIS_GO_PKG", value: "./a" });
+
+      // Attempting to target Go stdlib ("errors::TestIs") is rejected BEFORE creating any K8s Pod
+      const stdlibRes = await executeInSandbox({
+        language: "go",
+        mode: "k8s",
+        testNameFilter: "errors::TestIs",
+        workspaceFiles: [
+          { path: "go.mod", content: "module example\n\ngo 1.22\n", readOnly: true },
+          { path: "a/a.go", content: "package a\n", readOnly: false },
+        ],
+        testFiles: [{ path: "a/a_test.go", content: "package a\n", readOnly: true }],
+      });
+      expect(stdlibRes.status).toBe("ERROR");
+      expect(mock.createdPods).toHaveLength(1);
     } finally {
       await mock.close();
     }

@@ -91,7 +91,7 @@ export async function POST(req: Request) {
           starterFiles: JSON.parse(existing.starterFilesJson),
           visibleTests: JSON.parse(existing.visibleTestsJson),
           hiddenTests: JSON.parse(existing.hiddenTestsJson),
-          hiddenPhases: JSON.parse(existing.hiddenPhasesJson || "[]"),
+          hiddenPhases: JSON.parse(existing.hiddenPhasesJson),
           rubric: JSON.parse(existing.rubricJson),
           defaultSystemPrompt: existing.defaultSystemPrompt,
           defaultMaxAiTurns: existing.defaultMaxAiTurns,

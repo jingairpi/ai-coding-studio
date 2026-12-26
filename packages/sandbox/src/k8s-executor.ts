@@ -3,7 +3,12 @@ import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import type { Language } from "@ais/shared";
-import { matchesGoTestFilter, parseGoTestJsonOutput, parseMarkerOutput } from "./runners.ts";
+import {
+  matchesGoTestFilter,
+  matchesGoTestParentFilter,
+  parseGoTestJsonOutput,
+  parseMarkerOutput,
+} from "./runners.ts";
 import type { SandboxExecutionResult } from "./types.ts";
 
 const SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token";
@@ -677,7 +682,11 @@ export async function executeInK8sPod(params: {
     if (params.language === "go") {
       const parsed = parseGoTestJsonOutput(rawLogs);
       const exactGoHit =
-        !params.safeFilter || parsed.cases.some((c) => matchesGoTestFilter(c.name, params.safeFilter!));
+        !params.safeFilter ||
+        parsed.cases.some((c) => matchesGoTestFilter(c.name, params.safeFilter!)) ||
+        (parsed.total > 0 &&
+          Boolean(parsed.casePackages[params.safeFilter]?.length) &&
+          parsed.cases.some((c) => matchesGoTestParentFilter(c.name, params.safeFilter!)));
       const matchedGoPkgs = new Set(
         params.safeFilter ? parsed.casePackages[params.safeFilter] ?? [] : []
       );

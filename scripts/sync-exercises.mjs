@@ -59,7 +59,7 @@ function hashExistingDbProblem(row) {
       starterFiles: JSON.parse(row.starterFilesJson),
       visibleTests: JSON.parse(row.visibleTestsJson),
       hiddenTests: JSON.parse(row.hiddenTestsJson),
-      hiddenPhases: JSON.parse(row.hiddenPhasesJson || "[]"),
+      hiddenPhases: JSON.parse(row.hiddenPhasesJson),
       rubric: JSON.parse(row.rubricJson),
       defaultSystemPrompt: row.defaultSystemPrompt,
       defaultMaxAiTurns: row.defaultMaxAiTurns,

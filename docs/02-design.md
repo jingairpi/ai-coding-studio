@@ -268,8 +268,8 @@ Dependencies are strictly acyclic: `apps/web -> packages/{ai, sandbox, shared}` 
 3. **Exact Single-Test Filtering (Zero Substring Fallback)**:
    - Frontend sends full test identifiers; `sanitizeTestNameFilter()` rejects unsafe characters and passes filters via env vars / argv (never shell interpolation).
    - **Python**: Prefers exact full ID `test.id() == filter`, next unique `.suffix` (rejecting multi-class ambiguity), zero-match returns `ERROR`; custom `AisTestResult` overrides `addSubTest` and `stopTest` so failing `subTest` marks `FAILED`.
-   - **TypeScript / JS**: Case-sensitive anchored regex `^<escaped>$` for `node:test`, suppressing file-level `test:pass` events so zero-match returns `ERROR`.
-   - **Go**: Segment-anchored `^seg1$/^seg2$` regex via `["test", "-json", "-run", regex, "./..."]` plus exact case-name verification.
+   - **TypeScript / JS**: Preserves file-qualified test identities (`<relFile>::<testName>`) so duplicate test names across files stay isolated; targets only the selected official test file with a case-sensitive anchored regex `^<escaped>$` for `node:test`, suppressing file-level `test:pass` events so zero-match returns `ERROR`.
+   - **Go**: Preserves package-qualified test identities (`<importPath>::<TestName>`) and resolves package-qualified filters strictly against workspace-relative directories (`"."` or `"./<subdir>"`) containing official test files under `go.mod` (blocking stdlib/external package targets such as `errors::TestIs`), executing `["test", "-json", "-run", regex, pkgTarget]` with exact case-name (and parent-subtest) verification.
 
 ## 2.10 Six-Stage Hybrid Evaluation & Decision Pipeline
 1. **Claim & Frozen Read**: Atomically claims `EVALUATING`, bumps `evaluationEpoch`, sets 5-minute `evaluationLeaseUntil` (renewed every 60s), and loads the frozen `SUBMIT` snapshot, `revealedPhaseIds`, and frozen `evaluatorModel`.
