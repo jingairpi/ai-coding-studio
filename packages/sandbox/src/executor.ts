@@ -13,6 +13,7 @@ import {
   buildGoExactTestRegex,
   buildNodeRunnerScript,
   buildPythonRunnerScript,
+  createBoundedOutputCapture,
   matchesGoTestFilter,
   matchesGoTestParentFilter,
   parseGoTestFilter,
@@ -102,12 +103,9 @@ function runSubprocess(
   stdoutTruncated: boolean;
 }> {
   return new Promise((resolve) => {
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    let stdoutTruncated = false;
     const CAP_BYTES = 2 * 1024 * 1024;
+    const stdoutCapture = createBoundedOutputCapture(CAP_BYTES, 64 * 1024, 1024 * 1024);
+    const stderrCapture = createBoundedOutputCapture(CAP_BYTES, 64 * 1024, 256 * 1024);
     let timedOut = false;
 
     const child = spawn(command, args, {
@@ -137,46 +135,23 @@ function runSubprocess(
       killTree();
     }, options.timeoutMs);
 
-    const pushChunk = (
-      chunks: Buffer[],
-      currentBytes: number,
-      chunk: Buffer,
-      onTruncate?: () => void
-    ): number => {
-      const nextBytes = currentBytes + chunk.length;
-      if (nextBytes <= CAP_BYTES) {
-        chunks.push(chunk);
-        return nextBytes;
-      }
-      // Byte-exact 2 MiB threshold: mark truncated consistently regardless of chunk size,
-      // while keeping head + rolling tail chunks so trailing Python/Node markers are never clipped.
-      onTruncate?.();
-      chunks.push(chunk);
-      if (chunks.length > 33) {
-        chunks.splice(1, chunks.length - 33);
-      }
-      return nextBytes;
-    };
-
     child.stdout.on("data", (chunk: Buffer) => {
-      stdoutBytes = pushChunk(stdoutChunks, stdoutBytes, chunk, () => {
-        stdoutTruncated = true;
-      });
+      stdoutCapture.push(chunk);
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
-      stderrBytes = pushChunk(stderrChunks, stderrBytes, chunk);
+      stderrCapture.push(chunk);
     });
 
     child.on("error", (err) => {
       clearTimeout(timer);
-      const stderr = Buffer.concat(stderrChunks).toString("utf8");
+      const stderr = stderrCapture.toString();
       resolve({
         exitCode: 127,
-        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stdout: stdoutCapture.toString(),
         stderr: stderr ? `${stderr}\n${err.message}` : err.message,
         timedOut: false,
-        stdoutTruncated,
+        stdoutTruncated: stdoutCapture.isTruncated(),
       });
     });
 
@@ -184,10 +159,10 @@ function runSubprocess(
       clearTimeout(timer);
       resolve({
         exitCode: code ?? (timedOut ? 124 : 1),
-        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
-        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        stdout: stdoutCapture.toString(),
+        stderr: stderrCapture.toString(),
         timedOut,
-        stdoutTruncated,
+        stdoutTruncated: stdoutCapture.isTruncated(),
       });
     });
   });

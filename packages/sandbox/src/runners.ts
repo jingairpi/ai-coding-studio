@@ -314,10 +314,10 @@ async function executeRun(exactTopTestName) {
     };
     const isSyntheticFail = (data, errMsg) => {
       if (!userTestEnqueued) return true;
+      const err = data.details?.error;
+      if (err?.failureType === "hookFailed" && !data.details?.type) return true;
       const isEntry = data.name === entryFile || data.name === realEntryFile;
       if (!isEntry || data.details?.type === "suite") return false;
-      const err = data.details?.error;
-      if (err?.failureType === "hookFailed") return true;
       if (data.entryFile) return false;
       return (data.line == null || (data.line === 1 && data.column === 1)) &&
         (errMsg === "test failed" || err?.cause === "test failed");
@@ -366,10 +366,10 @@ async function executeRun(exactTopTestName) {
         if (d.nesting > 0) {
           const childStats = suiteDepthStats.get(d.nesting);
           suiteDepthStats.delete(d.nesting);
-          const childAllExcluded = Boolean(
-            d.details?.type === "suite" && childStats && childStats.total > 0 && childStats.active === 0
+          const childEmptyOrExcluded = Boolean(
+            d.details?.type === "suite" && (!childStats || childStats.active === 0)
           );
-          bumpParentDepth(d.nesting, isSkippedOrTodo(d) || childAllExcluded);
+          bumpParentDepth(d.nesting, isSkippedOrTodo(d) || childEmptyOrExcluded);
         } else if (d.nesting === 0 && d.name) {
           if (isPass) {
             if (!userTestEnqueued) continue;
@@ -665,6 +665,7 @@ export function parseGoTestJsonOutput(stdout: string): {
   // package diagnostic can never suppress a subsequent genuine test-level unrecovered panic.
   const pkgLevelPanicByPkg = new Map<string, string>();
   const testLevelPanicByPkg = new Map<string, { test: string; message: string }>();
+  const buildFailedPackages = new Set<string>();
   const rawCases: Array<TestCaseResult & { _pkg: string }> = [];
   const loadErrorItems: Array<{ pkg: string; message: string; isBuildFail: boolean }> = [];
   const prettyLines: string[] = [];
@@ -672,6 +673,7 @@ export function parseGoTestJsonOutput(stdout: string): {
   const GO_PANIC_RE = /(?:^|\n)\s*(?:panic:|fatal error:)/;
   const GO_STACK_RE = /(?:^|\n)\s*goroutine\s+\d+\s+\[/;
   const GO_EXIT2_RE = /(?:^|\n)\s*exit status 2\s*(?:\n|$)/;
+  const GO_BUILD_SUMMARY_RE = /^FAIL\t[^\s]+\s+\[(?:build|setup) failed\]$/;
 
   const pushLoadError = (pkg: string, message: string, isBuildFail = false) => {
     if (!loadErrorItems.some((e) => e.pkg === pkg && e.message === message)) {
@@ -699,6 +701,7 @@ export function parseGoTestJsonOutput(stdout: string): {
         arr.push(evt.Output.trimEnd());
         packageBuildOutput.set(pkgKey, arr);
       } else if (evt.Action === "build-fail") {
+        if (pkgKey) buildFailedPackages.add(pkgKey);
         const detail = packageBuildOutput.get(pkgKey)?.join("\n") || "build failed";
         pushLoadError(pkgKey, `build:${pkgKey || "package"}: ${detail}`, true);
       } else if (!evt.Test && evt.Action === "pass" && pkgKey) {
@@ -712,6 +715,9 @@ export function parseGoTestJsonOutput(stdout: string): {
         // running all scheduled tests normally (never emitted when an unrecovered panic crashes the binary).
         if (evt.Output.trim() === "FAIL" || evt.Output.trim() === "PASS") {
           pkgCompletedNormally.add(pkgKey);
+        }
+        if (GO_BUILD_SUMMARY_RE.test(evt.Output.trim())) {
+          buildFailedPackages.add(pkgKey);
         }
         if (GO_EXIT2_RE.test(evt.Output)) {
           pkgAbnormalExit.add(pkgKey);
@@ -727,8 +733,7 @@ export function parseGoTestJsonOutput(stdout: string): {
         if (pkgFailedTests === 0) {
           if (!loadErrorItems.some((e) => e.pkg === pkgKey)) {
             const isBuildFail =
-              !GO_PANIC_RE.test(pkgLogs) &&
-              (pkgLogs.includes("[build failed]") || pkgLogs.includes("[setup failed]"));
+              buildFailedPackages.has(pkgKey) && !GO_PANIC_RE.test(pkgLogs);
             pushLoadError(
               pkgKey,
               `pkg:${pkgKey}: ${pkgLogs || "package build, setup, or runtime crash"}`,
@@ -879,5 +884,62 @@ export function parseGoTestJsonOutput(stdout: string): {
     loadErrors: loadErrorItems.map((e) => e.message),
     loadErrorItems,
     cleanedStdout: prettyLines.join("\n") || stdout.trim(),
+  };
+}
+
+/**
+ * Byte-bounded stream capture that preserves 100% of bytes up to `capBytes` (default 2 MiB)
+ * and, once exceeded, flags `truncated = true` while retaining a fixed head plus a byte-bounded
+ * rolling tail (`>= tailCapBytes`, default 1 MiB) independent of incoming transport chunk sizes.
+ */
+export function createBoundedOutputCapture(
+  capBytes = 2 * 1024 * 1024,
+  headCapBytes = 64 * 1024,
+  tailCapBytes = 1024 * 1024
+) {
+  let fullChunks: Buffer[] | null = [];
+  let headBuf: Buffer = Buffer.alloc(0);
+  const tailChunks: Buffer[] = [];
+  let tailBytes = 0;
+  let totalBytes = 0;
+  let truncated = false;
+
+  return {
+    push(chunk: Buffer) {
+      totalBytes += chunk.length;
+      if (fullChunks !== null) {
+        if (totalBytes <= capBytes) {
+          fullChunks.push(chunk);
+          return;
+        }
+        truncated = true;
+        const combined = Buffer.concat([...fullChunks, chunk]);
+        fullChunks = null;
+        headBuf = combined.subarray(0, Math.min(headCapBytes, combined.length));
+        const tailStart = Math.max(headBuf.length, combined.length - tailCapBytes);
+        const tailSlice = combined.subarray(tailStart);
+        if (tailSlice.length > 0) {
+          tailChunks.push(tailSlice);
+          tailBytes = tailSlice.length;
+        }
+        return;
+      }
+      if (tailCapBytes <= 0) return;
+      tailChunks.push(chunk);
+      tailBytes += chunk.length;
+      while (tailChunks.length > 1 && tailBytes - tailChunks[0].length >= tailCapBytes) {
+        tailBytes -= tailChunks[0].length;
+        tailChunks.shift();
+      }
+    },
+    isTruncated(): boolean {
+      return truncated;
+    },
+    toString(): string {
+      if (fullChunks !== null) {
+        return Buffer.concat(fullChunks).toString("utf8");
+      }
+      return Buffer.concat([headBuf, ...tailChunks]).toString("utf8");
+    },
   };
 }

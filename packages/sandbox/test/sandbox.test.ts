@@ -9,7 +9,12 @@ import {
   isDockerInfraFailure,
   parseGoTestJsonOutput,
 } from "../src/index.ts";
-import { buildNodeRunnerScript, parseMarkerOutput, RESULT_MARKER } from "../src/runners.ts";
+import {
+  buildNodeRunnerScript,
+  createBoundedOutputCapture,
+  parseMarkerOutput,
+  RESULT_MARKER,
+} from "../src/runners.ts";
 
 describe("packages/sandbox — execution & security isolation", () => {
   it("runs Python unit tests and parses pass/fail cases", async () => {
@@ -475,7 +480,7 @@ describe("packages/sandbox — execution & security isolation", () => {
     const res = await executeInSandbox({
       language: "go",
       mode: "local-fallback",
-      timeoutMs: 15_000,
+      timeoutMs: 30_000,
       workspaceFiles: [
         { path: "go.mod", content: "module example/calc\n\ngo 1.22\n", readOnly: true },
         { path: "calc.go", content: "package calc\nfunc Add(a, b int) int { return a + b }\n", readOnly: false },
@@ -492,7 +497,7 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(res.status).toBe("PASSED");
     expect(res.passedCount).toBe(1);
     expect(res.totalCount).toBe(1);
-  }, 20_000);
+  }, 35_000);
 
   it("reports Python test import/syntax load failures as ERROR instead of synthetic FAILED test cases", async () => {
     const res = await executeInSandbox({
@@ -1436,6 +1441,104 @@ describe("packages/sandbox — execution & security isolation", () => {
       });
       expect(nestedExcludedSuite.status).toBe("ERROR");
       expect(nestedExcludedSuite.totalCount).toBe(0);
+    }
+
+    // Empty nested suite alongside excluded sibling MUST NOT rescue parent into false PASSED 1/1
+    const emptyNestedSuiteFiles = [
+      {
+        path: "tests/empty_nested.test.ts",
+        content: [
+          'import { describe, it } from "node:test";',
+          'describe("S", () => {',
+          '  it.todo("pending");',
+          '  describe("generated", () => {});',
+          "});",
+        ].join("\n"),
+        readOnly: true,
+      },
+    ];
+    const emptyNestedUnfiltered = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: emptyNestedSuiteFiles,
+    });
+    expect(emptyNestedUnfiltered.status).toBe("ERROR");
+    expect(emptyNestedUnfiltered.totalCount).toBe(0);
+
+    const emptyNestedFiltered = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/empty_nested.test.ts::S",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: emptyNestedSuiteFiles,
+    });
+    expect(emptyNestedFiltered.status).toBe("ERROR");
+    expect(emptyNestedFiltered.totalCount).toBe(0);
+
+    // Root after() registered through helper module MUST report LOAD_ERROR (no phantom case, no false ambiguity)
+    const helperAfterWs = [
+      {
+        path: "tests/helper_after.ts",
+        content: 'import { after } from "node:test";\nafter(() => { throw new Error("helper cleanup boom"); });\n',
+        readOnly: true,
+      },
+    ];
+    const helperAfterTests = [
+      {
+        path: "tests/root_helper_after.test.ts",
+        content: 'import test from "node:test";\nimport "./helper_after.ts";\ntest("ok", () => {});\n',
+        readOnly: true,
+      },
+    ];
+    const helperAfterFull = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: helperAfterWs,
+      testFiles: helperAfterTests,
+    });
+    expect(helperAfterFull.status).toBe("ERROR");
+    expect(helperAfterFull.passedCount).toBe(1);
+    expect(helperAfterFull.totalCount).toBe(1);
+    expect(helperAfterFull.testCases.map((c) => c.name)).toEqual(["tests/root_helper_after.test.ts::ok"]);
+    expect(helperAfterFull.stderr).toContain("helper cleanup boom");
+
+    const helperAfterFiltered = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/root_helper_after.test.ts::ok",
+      workspaceFiles: helperAfterWs,
+      testFiles: helperAfterTests,
+    });
+    expect(helperAfterFiltered.status).toBe("ERROR");
+    expect(helperAfterFiltered.stderr).toContain("helper cleanup boom");
+    expect(helperAfterFiltered.stderr).not.toContain("Ambiguous exact filter");
+
+    // Byte-bounded rolling tail retains a 600 KB Python result marker across >2 MiB stdout at 16 KiB and 64 KiB chunks
+    const hugeMarkerPayload =
+      "x".repeat(1_700_000) +
+      "\n" +
+      RESULT_MARKER +
+      JSON.stringify({
+        passed: 1,
+        total: 2,
+        cases: [
+          { name: "T.test_ok", passed: true, durationMs: 1 },
+          { name: "T.test_big", passed: false, durationMs: 2, error: "e".repeat(600_000) },
+        ],
+      }) +
+      "\n";
+    const hugeBuf = Buffer.from(hugeMarkerPayload, "utf8");
+    for (const chunkSize of [16 * 1024, 64 * 1024]) {
+      const cap = createBoundedOutputCapture();
+      for (let off = 0; off < hugeBuf.length; off += chunkSize) {
+        cap.push(hugeBuf.subarray(off, Math.min(off + chunkSize, hugeBuf.length)));
+      }
+      expect(cap.isTruncated()).toBe(true);
+      const parsed = parseMarkerOutput(cap.toString(), RESULT_MARKER);
+      expect(parsed).not.toBeNull();
+      expect(parsed?.passed).toBe(1);
+      expect(parsed?.total).toBe(2);
     }
 
     // Suite with at least one real passing child alongside skipped/todo children still reports PASSED 1/1

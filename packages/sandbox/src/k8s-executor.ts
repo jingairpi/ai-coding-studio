@@ -4,6 +4,7 @@ import http from "node:http";
 import https from "node:https";
 import type { Language } from "@ais/shared";
 import {
+  createBoundedOutputCapture,
   matchesGoTestFilter,
   matchesGoTestParentFilter,
   parseGoTestFilter,
@@ -246,28 +247,19 @@ function k8sRequest(
       },
       (res) => {
         let settled = false;
-        const chunks: Buffer[] = [];
-        let totalBytes = 0;
-        let truncated = false;
         const capBytes = preserveTail ? 2 * 1024 * 1024 : MAX_OUTPUT_BYTES * 2;
+        const capture = createBoundedOutputCapture(
+          capBytes,
+          preserveTail ? 64 * 1024 : capBytes,
+          preserveTail ? 1024 * 1024 : 0
+        );
         const finishErr = (err: Error) => {
           if (settled) return;
           settled = true;
           reject(err);
         };
         res.on("data", (chunk: Buffer) => {
-          totalBytes += chunk.length;
-          if (totalBytes <= capBytes) {
-            chunks.push(chunk);
-          } else if (preserveTail) {
-            truncated = true;
-            chunks.push(chunk);
-            if (chunks.length > 33) {
-              chunks.splice(1, chunks.length - 33);
-            }
-          } else {
-            truncated = true;
-          }
+          capture.push(chunk);
         });
         res.on("error", (err) => finishErr(err));
         res.on("aborted", () => finishErr(new Error("Kubernetes API response aborted")));
@@ -279,8 +271,11 @@ function k8sRequest(
         res.on("end", () => {
           if (settled) return;
           settled = true;
-          const text = Buffer.concat(chunks).toString("utf8");
-          resolve({ status: res.statusCode ?? 0, body: text, truncated });
+          resolve({
+            status: res.statusCode ?? 0,
+            body: capture.toString(),
+            truncated: capture.isTruncated(),
+          });
         });
       }
     );

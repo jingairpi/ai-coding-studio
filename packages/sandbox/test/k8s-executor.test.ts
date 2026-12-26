@@ -876,6 +876,50 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       await panicMock.close();
     }
 
+    // Runtime failure printing "[setup failed]" in an unrelated package MUST NOT spoof build-failure exception -> ERROR
+    const spoofMock = await startMockK8sServer({
+      onPodGet: () => ({
+        body: {
+          status: {
+            phase: "Failed",
+            containerStatuses: [{ state: { terminated: { exitCode: 1 } } }],
+          },
+        },
+      }),
+      onPodLogs: () => ({
+        body: [
+          '{"Action":"run","Package":"example/a","Test":"TestOK"}',
+          '{"Action":"pass","Package":"example/a","Test":"TestOK","Elapsed":0.01}',
+          '{"Action":"pass","Package":"example/a","Elapsed":0.02}',
+          '{"Action":"start","Package":"example/b"}',
+          '{"Action":"output","Package":"example/b","Output":"[setup failed] no data\\n"}',
+          '{"Action":"output","Package":"example/b","Output":"FAIL\\texample/b\\t0.002s\\n"}',
+          '{"Action":"fail","Package":"example/b","Elapsed":0.002}',
+        ].join("\n"),
+      }),
+    });
+    try {
+      process.env.K8S_API_URL = spoofMock.apiUrl;
+      const spoofRes = await executeInSandbox({
+        language: "go",
+        mode: "k8s",
+        testNameFilter: "TestOK",
+        workspaceFiles: [
+          { path: "go.mod", content: "module example\n\ngo 1.22\n", readOnly: true },
+          { path: "a/a.go", content: "package a\n", readOnly: false },
+          { path: "b/b.go", content: "package b\n", readOnly: false },
+        ],
+        testFiles: [
+          { path: "a/a_test.go", content: "package a\n", readOnly: true },
+          { path: "b/b_test.go", content: "package b\n", readOnly: true },
+        ],
+      });
+      expect(spoofRes.status).toBe("ERROR");
+      expect(spoofRes.stderr).toContain("[setup failed] no data");
+    } finally {
+      await spoofMock.close();
+    }
+
     // Prototype key filter ("constructor") must never throw on casePackages lookup
     const protoMock = await startMockK8sServer({
       onPodGet: () => ({
