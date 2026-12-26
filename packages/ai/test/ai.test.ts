@@ -514,8 +514,27 @@ describe("packages/ai — crypto, zero-leakage prompt, streaming errors, and gro
     }
   });
 
-  it("compacts full conversation history above 70% threshold without silently dropping early constraints", () => {
-    const history = Array.from({ length: 14 }, (_, i) => ({
+  it("compacts full conversation history strictly above 70% threshold without premature truncation", () => {
+    // 14 short messages well below 70% of 16,000 tokens MUST NOT compact or truncate long constraint
+    const shortHistory = Array.from({ length: 14 }, (_, i) => ({
+      role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+      content: i === 0 ? `${"a".repeat(220)} preserve-after-180-constraint` : `short turn ${i}`,
+    }));
+    const uncompacted = buildCodingPrompt({
+      problemTitle: "Protocol",
+      problemDescriptionMd: "Desc",
+      language: "typescript",
+      systemPrompt: "Be helpful.",
+      maxContextTokens: 16_000,
+      history: shortHistory,
+      userMessage: "What next?",
+    });
+    expect(uncompacted.compactedHistory).toBe(false);
+    expect(uncompacted.messages).toHaveLength(15);
+    expect(uncompacted.messages[0].content).toContain("preserve-after-180-constraint");
+
+    // History exceeding 70% of 16,000 tokens compacts all earlier turns while keeping latest 4 verbatim
+    const longHistory = Array.from({ length: 14 }, (_, i) => ({
       role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
       content: `turn ${i} ${i === 0 ? "preserve the wire protocol" : ""} ${"x".repeat(3400)}`,
     }));
@@ -525,7 +544,7 @@ describe("packages/ai — crypto, zero-leakage prompt, streaming errors, and gro
       language: "typescript",
       systemPrompt: "Be helpful.",
       maxContextTokens: 16_000,
-      history,
+      history: longHistory,
       userMessage: "What next?",
     });
     expect(built.compactedHistory).toBe(true);

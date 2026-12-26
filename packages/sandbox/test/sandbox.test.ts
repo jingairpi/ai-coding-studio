@@ -623,27 +623,49 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(uncaughtRes.status).toBe("ERROR");
   });
 
-  it("reports TypeScript premature process.exit(0) (single-file and multi-file) as ERROR, never false PASSED", async () => {
-    // Single-file: test 1 passes, test 2 exits with code 0 before finishing, test 3 never runs
-    const singleFileRes = await executeInSandbox({
-      language: "typescript",
-      mode: "local-fallback",
-      workspaceFiles: [{ path: "app.ts", content: "export const ok = true;\n", readOnly: false }],
-      testFiles: [
-        {
-          path: "tests/early_exit.test.ts",
-          content: [
-            'import test from "node:test";',
-            'import assert from "node:assert/strict";',
-            'test("t1", async () => { assert.equal(1, 1); });',
-            'test("t2", async () => { process.exit(0); });',
-            'test("t3", async () => { assert.equal(1, 2); });',
-          ].join("\n"),
-          readOnly: true,
-        },
-      ],
-    });
-    expect(singleFileRes.status).toBe("ERROR");
+  it("reports TypeScript premature process.exit(0) (sync, async/delayed, setImmediate, and multi-file) as ERROR, never false PASSED", async () => {
+    const scenarios = [
+      {
+        name: "async 20ms delay then exit(0)",
+        code: [
+          'import test from "node:test";',
+          'import assert from "node:assert/strict";',
+          'test("t1", async () => { assert.equal(1, 1); });',
+          'test("t2", async () => { await new Promise((r) => setTimeout(r, 20)); process.exit(0); });',
+          'test("t3", async () => { assert.equal(1, 2); });',
+        ].join("\n"),
+      },
+      {
+        name: "async setImmediate then exit(0)",
+        code: [
+          'import test from "node:test";',
+          'import assert from "node:assert/strict";',
+          'test("t1", async () => { assert.equal(1, 1); });',
+          'test("t2", async () => { await new Promise((r) => setImmediate(r)); process.exit(0); });',
+          'test("t3", async () => { assert.equal(1, 2); });',
+        ].join("\n"),
+      },
+      {
+        name: "module-level timer exit(0) while async t2 running",
+        code: [
+          'import test from "node:test";',
+          'import assert from "node:assert/strict";',
+          'setTimeout(() => process.exit(0), 25);',
+          'test("t1", async () => { assert.equal(1, 1); });',
+          'test("t2", async () => { await new Promise((r) => setTimeout(r, 100)); assert.equal(1, 1); });',
+          'test("t3", async () => { assert.equal(1, 2); });',
+        ].join("\n"),
+      },
+    ];
+    for (const sc of scenarios) {
+      const res = await executeInSandbox({
+        language: "typescript",
+        mode: "local-fallback",
+        workspaceFiles: [{ path: "app.ts", content: "export const ok = true;\n", readOnly: false }],
+        testFiles: [{ path: "tests/early_exit.test.ts", content: sc.code, readOnly: true }],
+      });
+      expect(res.status, sc.name).toBe("ERROR");
+    }
 
     // Multi-file: file A passes 1/1, file B calls process.exit(0) inside its test
     const multiFileRes = await executeInSandbox({
@@ -673,7 +695,7 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(multiFileRes.status).toBe("ERROR");
   });
 
-  it("detects Go multi-package build failures, mid-test panics, and unfinished exit(0) tests as loadErrors", () => {
+  it("detects Go build failures, real panics, and unfinished exit(0) without penalizing panic text in passing packages", () => {
     const sample = [
       '{"Action":"run","Package":"example/good","Test":"TestOk"}',
       '{"Action":"pass","Package":"example/good","Test":"TestOk","Elapsed":0.01}',
@@ -688,7 +710,20 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(parsed.loadErrors.length).toBeGreaterThan(0);
     expect(parsed.loadErrors[0]).toContain("undefined: MissingFunc");
 
-    // Mid-test unrecovered panic inside Test2 (aborts remaining tests in binary)
+    // Passing package printing diagnostic text starting with "panic:" or "fatal error:" MUST NOT error
+    const harmlessDiagSample = [
+      '{"Action":"run","Package":"example/ok","Test":"TestRecovered"}',
+      '{"Action":"output","Package":"example/ok","Test":"TestRecovered","Output":"panic: recovered expected condition\\n"}',
+      '{"Action":"output","Package":"example/ok","Test":"TestRecovered","Output":"fatal error: handled\\n"}',
+      '{"Action":"pass","Package":"example/ok","Test":"TestRecovered","Elapsed":0.01}',
+      '{"Action":"pass","Package":"example/ok","Elapsed":0.02}',
+    ].join("\n");
+    const harmlessParsed = parseGoTestJsonOutput(harmlessDiagSample);
+    expect(harmlessParsed.passed).toBe(1);
+    expect(harmlessParsed.total).toBe(1);
+    expect(harmlessParsed.loadErrors).toHaveLength(0);
+
+    // Mid-test unrecovered panic inside Test2 (package fails!) -> loadErrors populated
     const midPanicSample = [
       '{"Action":"run","Package":"example/app","Test":"Test1"}',
       '{"Action":"pass","Package":"example/app","Test":"Test1","Elapsed":0.01}',

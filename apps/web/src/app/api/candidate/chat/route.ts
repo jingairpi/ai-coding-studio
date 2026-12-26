@@ -56,33 +56,33 @@ export async function GET(req: Request) {
   const rawAfterSeq = url.searchParams.get("afterSeq");
   const parsedAfterSeq =
     rawAfterSeq !== null && /^\d+$/.test(rawAfterSeq) ? Number.parseInt(rawAfterSeq, 10) : null;
+  const snapshotTxOpts = { isolationLevel: "Serializable" as const };
 
-  // Read latest messages and authoritative session/lease counters in ONE transaction snapshot
-  // so completion reconciliation and budget counters are mutually consistent.
-  const { latestUser, latestAssistant, latestSession } = await prisma.$transaction(async (tx) => {
-    const [u, a, s] = await Promise.all([
-      tx.aiMessage.findFirst({
-        where: { sessionId: auth.session.id, role: "USER" },
-        orderBy: { seq: "desc" },
-        select: { id: true, seq: true },
-      }),
-      tx.aiMessage.findFirst({
-        where: { sessionId: auth.session.id, role: "ASSISTANT" },
-        orderBy: { seq: "desc" },
-      }),
-      tx.interviewSession.findUnique({
-        where: { id: auth.session.id },
-        select: {
-          activeChatTurnToken: true,
-          activeChatTurnExpiresAt: true,
-          aiPolicySnapshotJson: true,
-          aiTurnsUsed: true,
-          aiTokensUsed: true,
-        },
-      }),
-    ]);
-    return { latestUser: u, latestAssistant: a, latestSession: s };
-  });
+  // Read authoritative session/lease FIRST, then latest messages inside a Serializable snapshot
+  // (supported identically on SQLite and PostgreSQL). Monotonic ordering ALSO guarantees even under
+  // READ COMMITTED: if activeLeaseValid is false, commit finished BEFORE reading latestAssistant & counters.
+  const { latestSession, latestUser, latestAssistant } = await prisma.$transaction(async (tx) => {
+    const s = await tx.interviewSession.findUnique({
+      where: { id: auth.session.id },
+      select: {
+        activeChatTurnToken: true,
+        activeChatTurnExpiresAt: true,
+        aiPolicySnapshotJson: true,
+        aiTurnsUsed: true,
+        aiTokensUsed: true,
+      },
+    });
+    const u = await tx.aiMessage.findFirst({
+      where: { sessionId: auth.session.id, role: "USER" },
+      orderBy: { seq: "desc" },
+      select: { id: true, seq: true },
+    });
+    const a = await tx.aiMessage.findFirst({
+      where: { sessionId: auth.session.id, role: "ASSISTANT" },
+      orderBy: { seq: "desc" },
+    });
+    return { latestSession: s, latestUser: u, latestAssistant: a };
+  }, snapshotTxOpts);
 
   const activeLeaseValid = Boolean(
     latestSession?.activeChatTurnToken &&
@@ -186,28 +186,28 @@ export async function GET(req: Request) {
         try {
           const deadline = Date.now() + 125_000;
           while (!closed && !req.signal.aborted && Date.now() < deadline) {
-            const { curSess, newerAssistant } = await prisma.$transaction(async (tx) => {
-              const [s, a] = await Promise.all([
-                tx.interviewSession.findUnique({
-                  where: { id: auth.session.id },
-                  select: {
-                    activeChatTurnToken: true,
-                    activeChatTurnExpiresAt: true,
-                    aiTurnsUsed: true,
-                    aiTokensUsed: true,
-                  },
-                }),
-                tx.aiMessage.findFirst({
-                  where: {
-                    sessionId: auth.session.id,
-                    role: "ASSISTANT",
-                    seq: { gt: baselineSeq },
-                  },
-                  orderBy: { seq: "asc" },
-                }),
-              ]);
-              return { curSess: s, newerAssistant: a };
-            });
+            // Read ASSISTANT FIRST, then session counters SECOND inside RepeatableRead snapshot so
+            // finding newerAssistant guarantees post-commit budget counters even under READ COMMITTED.
+            const { newerAssistant, curSess } = await prisma.$transaction(async (tx) => {
+              const a = await tx.aiMessage.findFirst({
+                where: {
+                  sessionId: auth.session.id,
+                  role: "ASSISTANT",
+                  seq: { gt: baselineSeq },
+                },
+                orderBy: { seq: "asc" },
+              });
+              const s = await tx.interviewSession.findUnique({
+                where: { id: auth.session.id },
+                select: {
+                  activeChatTurnToken: true,
+                  activeChatTurnExpiresAt: true,
+                  aiTurnsUsed: true,
+                  aiTokensUsed: true,
+                },
+              });
+              return { newerAssistant: a, curSess: s };
+            }, snapshotTxOpts);
 
             if (newerAssistant && curSess) {
               send("done", {
@@ -238,24 +238,22 @@ export async function GET(req: Request) {
                 curSess.activeChatTurnExpiresAt.getTime() > Date.now()
             );
             if (!stillLeased) {
-              // Final transactional re-check after lease release so reply & budget stay consistent
+              // Final RepeatableRead snapshot reading ASSISTANT FIRST then counters SECOND
               const finalSnap = await prisma.$transaction(async (tx) => {
-                const [s, a] = await Promise.all([
-                  tx.interviewSession.findUnique({
-                    where: { id: auth.session.id },
-                    select: { aiTurnsUsed: true, aiTokensUsed: true },
-                  }),
-                  tx.aiMessage.findFirst({
-                    where: {
-                      sessionId: auth.session.id,
-                      role: "ASSISTANT",
-                      seq: { gt: baselineSeq },
-                    },
-                    orderBy: { seq: "asc" },
-                  }),
-                ]);
+                const a = await tx.aiMessage.findFirst({
+                  where: {
+                    sessionId: auth.session.id,
+                    role: "ASSISTANT",
+                    seq: { gt: baselineSeq },
+                  },
+                  orderBy: { seq: "asc" },
+                });
+                const s = await tx.interviewSession.findUnique({
+                  where: { id: auth.session.id },
+                  select: { aiTurnsUsed: true, aiTokensUsed: true },
+                });
                 return { s, a };
-              });
+              }, snapshotTxOpts);
               if (finalSnap.a && finalSnap.s) {
                 send("done", {
                   assistantMessage: {

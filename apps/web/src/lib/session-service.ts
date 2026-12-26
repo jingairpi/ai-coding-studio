@@ -1101,6 +1101,11 @@ export async function runEvaluationPipeline(
       });
       return true;
     });
+    if (committed) {
+      unrecordedEvalIn = 0;
+      unrecordedEvalOut = 0;
+      unrecordedEvalCost = 0;
+    }
     if (!committed) return;
 
     await appendTimelineEvent({
@@ -1176,6 +1181,11 @@ export async function runEvaluationPipeline(
       }
       return true;
     });
+    if (failedCommitted) {
+      unrecordedEvalIn = 0;
+      unrecordedEvalOut = 0;
+      unrecordedEvalCost = 0;
+    }
     if (!failedCommitted) return;
 
     await appendTimelineEvent({
@@ -1187,5 +1197,19 @@ export async function runEvaluationPipeline(
     });
   } finally {
     clearInterval(leaseRenewer);
+    // Independent of epoch/resume status, flush any buffered billable evaluator spend so
+    // an interview resumed mid-evaluation never drops already-incurred LLM costs.
+    if (unrecordedEvalIn > 0 || unrecordedEvalOut > 0 || unrecordedEvalCost > 0) {
+      await prisma.interviewSession
+        .update({
+          where: { id: sessionId },
+          data: {
+            totalEvaluatorInputTokens: { increment: unrecordedEvalIn },
+            totalEvaluatorOutputTokens: { increment: unrecordedEvalOut },
+            totalEvaluatorCostUsd: { increment: unrecordedEvalCost },
+          },
+        })
+        .catch(() => undefined);
+    }
   }
 }

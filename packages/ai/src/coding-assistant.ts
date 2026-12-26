@@ -72,7 +72,7 @@ function compactHistoryIfNeeded(
 ): { messages: CodingChatHistoryItem[]; compacted: boolean } {
   const totalTokens = history.reduce((acc, m) => acc + estimateTokensRough(m.content), 0);
   const threshold = Math.max(2000, Math.floor(maxContextTokens * 0.7));
-  if ((totalTokens <= threshold && history.length <= 12) || history.length <= 4) {
+  if (totalTokens <= threshold || history.length <= 4) {
     return { messages: history, compacted: false };
   }
   const older = history.slice(0, -4);
