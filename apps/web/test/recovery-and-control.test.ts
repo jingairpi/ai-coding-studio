@@ -15,6 +15,7 @@ type MockMsgRow = {
   sessionId: string;
   seq: number;
   role: "USER" | "ASSISTANT";
+  clientRequestId: string | null;
   content: string;
   planMode: boolean;
   contextMetaJson: string | null;
@@ -46,6 +47,17 @@ const { mockState, mockTx, claimChatTurnLeaseMock } = vi.hoisted(() => {
       findUnique: vi.fn(async () => state.session),
     },
     aiMessage: {
+      findUnique: vi.fn(async (args?: {
+        where?: { sessionId_clientRequestId?: { sessionId: string; clientRequestId: string } };
+      }) => {
+        const key = args?.where?.sessionId_clientRequestId;
+        if (!key) return null;
+        return (
+          state.messages.find(
+            (r) => r.sessionId === key.sessionId && r.clientRequestId === key.clientRequestId
+          ) ?? null
+        );
+      }),
       findFirst: vi.fn(async (args?: {
         where?: {
           role?: string;
@@ -148,6 +160,7 @@ function makeMsg(
     sessionId: mockState.sessionId,
     seq,
     role,
+    clientRequestId: clientRequestId ?? null,
     content,
     planMode: false,
     contextMetaJson: clientRequestId ? JSON.stringify({ clientRequestId }) : null,

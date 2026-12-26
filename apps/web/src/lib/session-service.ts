@@ -170,8 +170,8 @@ export function toCandidateSessionDTO(
     aiMessages: aiMessages
       .sort((a, b) => a.seq - b.seq)
       .map((m) => {
-        let clientRequestId: string | null = null;
-        if (m.role === "USER" && m.contextMetaJson) {
+        let clientRequestId: string | null = m.clientRequestId ?? null;
+        if (!clientRequestId && m.role === "USER" && m.contextMetaJson) {
           try {
             const parsedMeta = JSON.parse(m.contextMetaJson) as { clientRequestId?: unknown };
             if (typeof parsedMeta.clientRequestId === "string" && parsedMeta.clientRequestId) {

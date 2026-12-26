@@ -2,8 +2,10 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-// @ts-expect-error Pure-Node ESM loader validated for strict parity with ExercisePackageSchema
-import { canonicalizeExerciseForHash as loaderCanonicalizeExerciseForHash, loadExerciseFromFolder, loadRubricTemplates, sanitizeWorkspacePath as loaderSanitizeWorkspacePath, validateNormalizedExercise } from "../../../scripts/exercise-loader.mjs";
+import {
+  loadExerciseFromFolder,
+  loadRubricTemplates,
+} from "../../../scripts/exercise-loader.ts";
 import {
   applyDiffHunk,
   assertCandidateCanWritePath,
@@ -215,7 +217,6 @@ describe("packages/shared — security path sanitization", () => {
     expect(() => sanitizeWorkspacePath("_ais_runner.py")).toThrow();
     expect(() => sanitizeWorkspacePath("tests/_ais_runner.mjs")).toThrow();
     expect(() => sanitizeWorkspacePath("tests/a.test.ts::b.test.ts")).toThrow(/::/);
-    expect(() => loaderSanitizeWorkspacePath("tests/a.test.ts::b.test.ts")).toThrow(/::/);
   });
 
   it("blocks writing to read-only files and hidden test paths", () => {
@@ -497,7 +498,6 @@ describe("packages/shared — workspace diff", () => {
     // Compatible editable overlap across Phase 2 and Phase 3 is accepted by BOTH shared and sync loader
     const validOverlap = { ...basePkg, hiddenPhases: phases };
     expect(() => normalizeAndValidateExercise(validOverlap)).not.toThrow();
-    expect(() => validateNormalizedExercise(validOverlap)).not.toThrow();
 
     // Conflicting readOnly vs editable across Phase 2 and Phase 3 is rejected by BOTH validators
     const editableToReadOnlyPhases = {
@@ -512,9 +512,6 @@ describe("packages/shared — workspace diff", () => {
       ],
     };
     expect(() => normalizeAndValidateExercise(editableToReadOnlyPhases)).toThrow(
-      /conflicts with hiddenPhases\[phase-2\] readOnly setting/
-    );
-    expect(() => validateNormalizedExercise(editableToReadOnlyPhases)).toThrow(
       /conflicts with hiddenPhases\[phase-2\] readOnly setting/
     );
 
@@ -536,11 +533,8 @@ describe("packages/shared — workspace diff", () => {
     expect(() => normalizeAndValidateExercise(readOnlyToEditablePhases)).toThrow(
       /conflicts with hiddenPhases\[phase-2\] readOnly setting/
     );
-    expect(() => validateNormalizedExercise(readOnlyToEditablePhases)).toThrow(
-      /conflicts with hiddenPhases\[phase-2\] readOnly setting/
-    );
 
-    // Turning an editable starter file read-only in a hidden phase is rejected by BOTH validators
+    // Turning an editable starter file read-only in a hidden phase is rejected
     const editableStarterToReadOnly = {
       ...basePkg,
       hiddenPhases: [
@@ -554,18 +548,14 @@ describe("packages/shared — workspace diff", () => {
     expect(() => normalizeAndValidateExercise(editableStarterToReadOnly)).toThrow(
       /cannot turn editable starter file read-only/
     );
-    expect(() => validateNormalizedExercise(editableStarterToReadOnly)).toThrow(
-      /cannot turn editable starter file read-only/
-    );
 
-    // Empty phaseId on rubric dimension or hidden test is rejected by BOTH validators
+    // Empty phaseId on rubric dimension or hidden test is rejected
     const emptyRubricPhaseId = {
       ...basePkg,
       hiddenPhases: [],
       rubric: [{ ...basePkg.rubric[0], phaseId: "" }],
     };
     expect(() => normalizeAndValidateExercise(emptyRubricPhaseId)).toThrow();
-    expect(() => validateNormalizedExercise(emptyRubricPhaseId)).toThrow(/invalid phaseId/i);
 
     const emptyHiddenTestPhaseId = {
       ...basePkg,
@@ -573,21 +563,19 @@ describe("packages/shared — workspace diff", () => {
       hiddenTests: [{ path: "tests/test_hid.py", content: "pass", readOnly: true, phaseId: "" }],
     };
     expect(() => normalizeAndValidateExercise(emptyHiddenTestPhaseId)).toThrow();
-    expect(() => validateNormalizedExercise(emptyHiddenTestPhaseId)).toThrow(/invalid phaseId/i);
 
-    // Canonical hash in sync loader distinguishes explicit empty phaseId from omitted phaseId
-    expect(loaderCanonicalizeExerciseForHash(emptyRubricPhaseId)).not.toBe(
-      loaderCanonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
+    // Canonical hash distinguishes explicit empty phaseId from omitted phaseId
+    expect(canonicalizeExerciseForHash(emptyRubricPhaseId)).not.toBe(
+      canonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
     );
 
-    // Numeric rubric keys and non-boolean readOnly flags are rejected by BOTH validators
+    // Numeric rubric keys and non-boolean readOnly flags are rejected
     const numericKeyPkg = {
       ...basePkg,
       hiddenPhases: [],
       rubric: [{ ...basePkg.rubric[0], key: 42 as unknown as string }],
     };
     expect(() => normalizeAndValidateExercise(numericKeyPkg)).toThrow();
-    expect(() => validateNormalizedExercise(numericKeyPkg)).toThrow(/invalid dimension key/i);
 
     const stringReadOnlyPkg = {
       ...basePkg,
@@ -595,12 +583,11 @@ describe("packages/shared — workspace diff", () => {
       visibleTests: [{ path: "tests/test_vis.py", content: "pass", readOnly: "true" as unknown as boolean }],
     };
     expect(() => normalizeAndValidateExercise(stringReadOnlyPkg)).toThrow();
-    expect(() => validateNormalizedExercise(stringReadOnlyPkg)).toThrow(/Invalid readOnly/i);
-    expect(loaderCanonicalizeExerciseForHash(stringReadOnlyPkg)).not.toBe(
-      loaderCanonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
+    expect(canonicalizeExerciseForHash(stringReadOnlyPkg)).not.toBe(
+      canonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
     );
 
-    // Oversized packages (> 256 KiB total archive budget) are rejected by BOTH validators so
+    // Oversized packages (> 256 KiB total archive budget) are rejected so
     // Kubernetes 1 MiB ConfigMap limits can never be exceeded after candidate edits + phase reveals
     const oversizedHiddenTestPkg = {
       ...basePkg,
@@ -609,9 +596,8 @@ describe("packages/shared — workspace diff", () => {
       hiddenTests: [{ path: "tests/test_hid.py", content: "b".repeat(100_000), readOnly: true }],
     };
     expect(() => normalizeAndValidateExercise(oversizedHiddenTestPkg)).toThrow(/256 KiB/);
-    expect(() => validateNormalizedExercise(oversizedHiddenTestPkg)).toThrow(/256 KiB/);
 
-    // Array rubric anchors are rejected by BOTH validators and never hash equal to plain object anchors
+    // Array rubric anchors are rejected and never hash equal to plain object anchors
     const arrayAnchorsPkg = {
       ...basePkg,
       hiddenPhases: [],
@@ -628,16 +614,12 @@ describe("packages/shared — workspace diff", () => {
       ],
     };
     expect(() => normalizeAndValidateExercise(arrayAnchorsPkg)).toThrow();
-    expect(() => validateNormalizedExercise(arrayAnchorsPkg)).toThrow(/anchors must be a plain object/i);
     expect(canonicalizeExerciseForHash(arrayAnchorsPkg)).not.toBe(
       canonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
     );
-    expect(loaderCanonicalizeExerciseForHash(arrayAnchorsPkg)).not.toBe(
-      loaderCanonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
-    );
 
     // 122 multibyte long-path visible tests (PAX multi-block + embedded runner test paths)
-    // exceed the 256 KiB exact tar archive budget and are rejected by BOTH validators
+    // exceed the 256 KiB exact tar archive budget and are rejected
     const longMultibyteTests = Array.from({ length: 122 }, (_, i) => ({
       path: `tests/${"é".repeat(40)}/${"α".repeat(40)}/test_${String(i).padStart(3, "0")}.py`,
       content: "pass\n",
@@ -649,9 +631,8 @@ describe("packages/shared — workspace diff", () => {
       visibleTests: longMultibyteTests,
     };
     expect(() => normalizeAndValidateExercise(manyMultibyteTestsPkg)).toThrow(/256 KiB/);
-    expect(() => validateNormalizedExercise(manyMultibyteTestsPkg)).toThrow(/256 KiB/);
 
-    // 240 short Unicode starter files incur PAX overhead per file -> rejected by BOTH validators
+    // 240 short Unicode starter files incur PAX overhead per file -> rejected
     const shortUnicodeStarterPkg = {
       ...basePkg,
       hiddenPhases: [],
@@ -662,7 +643,6 @@ describe("packages/shared — workspace diff", () => {
       })),
     };
     expect(() => normalizeAndValidateExercise(shortUnicodeStarterPkg)).toThrow(/256 KiB/);
-    expect(() => validateNormalizedExercise(shortUnicodeStarterPkg)).toThrow(/256 KiB/);
 
     // 480 empty editable ASCII starter files reserve +512 B worst-case block growth each -> rejected
     const manyEmptyEditablePkg = {
@@ -675,7 +655,6 @@ describe("packages/shared — workspace diff", () => {
       })),
     };
     expect(() => normalizeAndValidateExercise(manyEmptyEditablePkg)).toThrow(/256 KiB/);
-    expect(() => validateNormalizedExercise(manyEmptyEditablePkg)).toThrow(/256 KiB/);
   });
 
   it("rejects falsy invalid hiddenTestPhases mappings (empty string, null, false) in folder loader", async () => {

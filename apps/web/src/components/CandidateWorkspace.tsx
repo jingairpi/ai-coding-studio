@@ -3,10 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
-  Bot,
-  CheckCircle2,
   Clock,
-  Compass,
   FileCode2,
   Loader2,
   PanelLeftClose,
@@ -18,9 +15,7 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
-  Terminal,
   Undo2,
-  XCircle,
 } from "lucide-react";
 import {
   createAsyncSingleFlightGuard,
@@ -35,132 +30,18 @@ import { BrandMark, useBrand } from "./BrandProvider";
 import { CodeEditor } from "./CodeEditor";
 import { CommandPalette, type PaletteAction } from "./CommandPalette";
 import { MarkdownContent } from "./MarkdownContent";
-
-interface CandidateFile {
-  path: string;
-  content: string;
-  readOnly: boolean;
-  updatedAt: string;
-}
-
-interface CandidateChatMsg {
-  id: string;
-  seq: number;
-  role: "USER" | "ASSISTANT";
-  content: string;
-  planMode?: boolean;
-  clientRequestId?: string | null;
-  appliedCount: number;
-  hunksKept?: number;
-  hunksUndone?: number;
-  createdAt: string;
-}
-
-interface CandidateRun {
-  id: string;
-  seq: number;
-  status: string;
-  sandboxMode: string;
-  passedCount: number;
-  totalCount: number;
-  exitCode: number;
-  durationMs: number;
-  stdout: string;
-  stderr: string;
-  testNameFilter?: string | null;
-  testCases: Array<{ name: string; passed: boolean; durationMs?: number; error?: string }>;
-  createdAt: string;
-}
-
-interface CandidateSessionDTO {
-  sessionId: string;
-  candidateName: string;
-  status: string;
-  endedByInterviewer?: boolean;
-  durationSec: number;
-  extraTimeSec: number;
-  expiresAt: string | null;
-  remainingSec: number;
-  submittedAt: string | null;
-  problem: {
-    title: string;
-    slug: string;
-    descriptionMd: string;
-    language: string;
-    difficulty: string;
-    version: number;
-  };
-  revealedPhases?: Array<{ id: string; title: string; filePaths: string[] }>;
-  aiBudget: {
-    modelDisplayName: string;
-    allowFileContext: boolean;
-    maxTurns: number;
-    turnsUsed: number;
-    turnsRemaining: number;
-    maxTokens: number;
-    tokensUsed: number;
-    tokensRemaining: number;
-  };
-  followUpPrompts: Array<{ id: string; text: string; sentAt: string; authorName: string }>;
-  files: CandidateFile[];
-  aiMessages: CandidateChatMsg[];
-  visibleRuns: CandidateRun[];
-}
-
-function formatClock(sec: number): string {
-  const s = Math.max(0, Math.floor(sec));
-  const m = Math.floor(s / 60);
-  const r = s % 60;
-  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
-}
-
-function parseCodeBlocks(content: string): Array<{ type: "text" | "code"; text: string; lang?: string }> {
-  const parts: Array<{ type: "text" | "code"; text: string; lang?: string }> = [];
-  const regex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(content)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push({ type: "text", text: content.slice(lastIndex, match.index) });
-    }
-    parts.push({ type: "code", lang: match[1] || "", text: match[2].replace(/\n$/, "") });
-    lastIndex = regex.lastIndex;
-  }
-  if (lastIndex < content.length) {
-    parts.push({ type: "text", text: content.slice(lastIndex) });
-  }
-  return parts;
-}
-
-function renderTextWithFileLinks(
-  text: string,
-  knownPaths: string[],
-  onOpenFile: (path: string) => void
-) {
-  if (knownPaths.length === 0) return text;
-  const escaped = knownPaths
-    .slice()
-    .sort((a, b) => b.length - a.length)
-    .map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  const re = new RegExp(`(\`?(?:${escaped.join("|")})\`?)`, "g");
-  const segments = text.split(re);
-  return segments.map((seg, i) => {
-    const bare = seg.replace(/^`|`$/g, "");
-    if (knownPaths.includes(bare)) {
-      return (
-        <button
-          key={i}
-          type="button"
-          onClick={() => onOpenFile(bare)}
-          className="inline font-mono text-indigo-300 hover:text-indigo-200 underline decoration-indigo-400/50 cursor-pointer"
-        >
-          {bare}
-        </button>
-      );
-    }
-    return <span key={i}>{seg}</span>;
-  });
-}
+import { AiAssistantPane } from "./candidate/AiAssistantPane";
+import { CandidateCompletedView } from "./candidate/CandidateCompletedView";
+import { CandidateLobbyView } from "./candidate/CandidateLobbyView";
+import { SubmitConfirmModal } from "./candidate/SubmitConfirmModal";
+import { TestResultsPane } from "./candidate/TestResultsPane";
+import {
+  formatClock,
+  type CandidateChatMsg,
+  type CandidateFile,
+  type CandidateRun,
+  type CandidateSessionDTO,
+} from "./candidate/types";
 
 export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   const { brand } = useBrand();
@@ -1562,105 +1443,20 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   // LOBBY SCREEN
   if (session.status === "LOBBY" || session.status === "SCHEDULED") {
     return (
-      <div
-        className="min-h-screen text-slate-100 flex items-center justify-center p-6"
-        style={{ backgroundColor: brand.ideSurfaceColor }}
-      >
-        <div className="max-w-xl w-full bg-slate-900 border border-slate-800 rounded-2xl p-8 space-y-6 shadow-2xl">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <BrandMark size="sm" />
-              <span className="text-xs font-semibold text-slate-200">{brand.appName}</span>
-            </div>
-            <span className="text-xs text-slate-400 font-mono">
-              {session.problem.language.toUpperCase()} • {Math.round(session.durationSec / 60)} min
-            </span>
-          </div>
-
-          <div>
-            <h1 className="text-2xl font-semibold text-white">{session.problem.title}</h1>
-            <p className="text-sm text-slate-400 mt-1">
-              Welcome, <span className="text-slate-200 font-medium">{session.candidateName}</span>.
-            </p>
-          </div>
-
-          <div className="rounded-xl bg-slate-950/70 border border-slate-800 p-4 space-y-2.5 text-xs text-slate-300">
-            <div className="font-semibold text-slate-200 flex items-center gap-1.5">
-              <ShieldCheck className="h-4 w-4 text-emerald-400" />
-              Environment &amp; Recording Notice
-            </div>
-            <ul className="space-y-1.5 list-disc list-inside text-slate-400">
-              <li>
-                You have access to a streaming AI assistant ({session.aiBudget.modelDisplayName})
-                with <strong className="text-slate-200">{session.aiBudget.maxTurns} turns</strong>,
-                Plan Mode, and inline diff review (Keep / Undo).
-              </li>
-              <li>
-                Code snapshots, test executions, AI prompts/replies, diff review choices, and basic
-                window/paste activity are recorded for automated evaluation and interviewer review.
-                Your code and prompts are sent to the configured AI model provider ({session.aiBudget.modelDisplayName}).
-              </li>
-              <li>
-                Your workspace auto-saves continuously; reloading this tab resumes your session.
-              </li>
-            </ul>
-          </div>
-
-          <label className="flex items-start gap-3 cursor-pointer text-sm text-slate-300">
-            <input
-              type="checkbox"
-              data-testid="consent-checkbox"
-              checked={consentChecked}
-              onChange={(e) => setConsentChecked(e.target.checked)}
-              className="mt-1 h-4 w-4 rounded border-slate-600 bg-slate-800"
-            />
-            <span>
-              I understand the interview rules and consent to code snapshots, test outputs, basic
-              window/paste events, and AI assistant interactions (processed by the configured model
-              provider) being recorded for evaluation.
-            </span>
-          </label>
-
-          <button
-            type="button"
-            data-testid="start-interview-btn"
-            disabled={!consentChecked || starting}
-            onClick={handleStartInterview}
-            style={{ backgroundColor: brand.primaryColor }}
-            className="w-full rounded-xl hover:opacity-95 disabled:opacity-40 text-white font-medium py-3 px-4 text-sm transition cursor-pointer"
-          >
-            {starting ? "Starting Workspace..." : "Start Interview & Timer"}
-          </button>
-        </div>
-      </div>
+      <CandidateLobbyView
+        brand={brand}
+        session={session}
+        consentChecked={consentChecked}
+        starting={starting}
+        onConsentChange={setConsentChecked}
+        onStart={handleStartInterview}
+      />
     );
   }
 
   // SUBMITTED / ENDED SCREEN
   if (session.status !== "ACTIVE") {
-    return (
-      <div
-        className="min-h-screen text-slate-100 flex items-center justify-center p-6"
-        style={{ backgroundColor: brand.ideSurfaceColor }}
-      >
-        <div
-          data-testid="candidate-submitted-view"
-          className="max-w-lg w-full bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center space-y-4"
-        >
-          <CheckCircle2 className="h-12 w-12 text-emerald-400 mx-auto" />
-          <h1 className="text-2xl font-semibold text-white">
-            {session.endedByInterviewer ? "Interview Ended by Interviewer" : "Interview Submitted"}
-          </h1>
-          <p className="text-sm text-slate-400">
-            Thank you, {session.candidateName}. Your workspace, test runs, and AI collaboration
-            transcript have been securely recorded for evaluation.
-          </p>
-          <div className="inline-flex items-center gap-2 rounded-lg bg-slate-950 border border-slate-800 px-3 py-1.5 text-xs text-slate-300 font-mono">
-            Status: {session.status}
-          </div>
-        </div>
-      </div>
-    );
+    return <CandidateCompletedView brand={brand} session={session} />;
   }
 
   // ACTIVE IDE WORKSPACE
@@ -2110,103 +1906,13 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           />
 
           {/* Bottom Test Output Drawer (with Per-Test Single Run!) */}
-          <div
-            style={{ height: `${drawerHeight}px` }}
-            className="shrink-0 border-t border-slate-800 bg-slate-950 flex flex-col"
-          >
-            <div className="h-8 px-3 border-b border-slate-800 flex items-center justify-between text-xs bg-slate-900/80">
-              <span className="flex items-center gap-1.5 font-medium text-slate-300">
-                <Terminal className="h-3.5 w-3.5 text-emerald-400" />
-                Visible Test Runner
-                {latestRun?.testNameFilter && (
-                  <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 font-mono text-[10px]">
-                    filter: {latestRun.testNameFilter}
-                  </span>
-                )}
-              </span>
-              {latestRun && (
-                <div className="flex items-center gap-2 font-mono text-[11px]" data-testid="test-run-summary">
-                  <span
-                    className={
-                      latestRun.status === "PASSED"
-                        ? "text-emerald-400 font-semibold"
-                        : "text-rose-400 font-semibold"
-                    }
-                  >
-                    {latestRun.status} ({latestRun.passedCount}/{latestRun.totalCount})
-                  </span>
-                  <span className="text-slate-500">{latestRun.durationMs}ms</span>
-                  <span className="text-slate-500">{latestRun.sandboxMode}</span>
-                </div>
-              )}
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-3 font-mono text-xs space-y-2">
-              {!latestRun ? (
-                <div className="text-slate-500">
-                  Click &quot;Run Visible Tests&quot; to run the visible test suite, or click Run next to any individual test case.
-                </div>
-              ) : (
-                <>
-                  {latestRun.totalCount > latestRun.testCases.length && (
-                    <div className="rounded bg-amber-950/40 border border-amber-800/60 px-2.5 py-1.5 text-[11px] font-sans text-amber-200">
-                      Showing {latestRun.testCases.length} of {latestRun.totalCount} test cases
-                      (failing cases prioritized;{" "}
-                      {latestRun.totalCount - latestRun.testCases.length} additional case(s) omitted
-                      due to the 768 KiB structured output budget).
-                    </div>
-                  )}
-                  {latestRun.testCases.length > 0 && (
-                    <div className="grid grid-cols-1 gap-1">
-                      {latestRun.testCases.map((tc, idx) => {
-                        return (
-                          <div
-                            key={idx}
-                            className="flex items-start justify-between gap-2 rounded bg-slate-900 px-2.5 py-1.5 border border-slate-800"
-                          >
-                            <div className="flex items-start gap-2 min-w-0">
-                              {tc.passed ? (
-                                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 mt-0.5 shrink-0" />
-                              ) : (
-                                <XCircle className="h-3.5 w-3.5 text-rose-400 mt-0.5 shrink-0" />
-                              )}
-                              <div className="min-w-0">
-                                <div className="text-slate-200 truncate">{tc.name}</div>
-                                {tc.error && (
-                                  <pre className="text-[11px] text-rose-300 whitespace-pre-wrap mt-1">
-                                    {tc.error}
-                                  </pre>
-                                )}
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              data-testid={`run-single-test-${idx}`}
-                              disabled={running}
-                              onClick={() => void handleRunTests(tc.name)}
-                              className="shrink-0 inline-flex items-center gap-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2 py-0.5 text-[10px] font-sans text-slate-200 cursor-pointer"
-                            >
-                              {running && runningFilter === tc.name ? (
-                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                              ) : (
-                                <Play className="h-2.5 w-2.5" />
-                              )}
-                              Run
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                  {latestRun.stderr && (
-                    <pre className="text-rose-300 whitespace-pre-wrap bg-rose-950/30 p-2 rounded border border-rose-900/50">
-                      {latestRun.stderr}
-                    </pre>
-                  )}
-                </>
-              )}
-            </div>
-          </div>
+          <TestResultsPane
+            drawerHeight={drawerHeight}
+            latestRun={latestRun}
+            running={running}
+            runningFilter={runningFilter}
+            onRunSingleTest={(name) => void handleRunTests(name)}
+          />
         </section>
 
         {/* Right Pane: Streaming AI Assistant Sidebar */}
@@ -2218,259 +1924,46 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
               className="w-1 shrink-0 cursor-col-resize bg-slate-800/40 hover:bg-indigo-500/70 transition-colors"
               title="Drag to resize AI Assistant panel"
             />
-            <aside
-              style={{ width: `${rightWidth}px` }}
-              className="shrink-0 border-l border-slate-800 bg-slate-900/80 flex flex-col min-h-0"
-            >
-          <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Bot className="h-4 w-4 text-indigo-400" />
-              <div>
-                <div className="text-xs font-semibold text-white">AI Coding Assistant</div>
-                <div className="text-[11px] text-slate-400">{session.aiBudget.modelDisplayName}</div>
-              </div>
-            </div>
-            <div
-              data-testid="ai-budget-badge"
-              className="text-[11px] font-mono bg-slate-800 text-slate-300 px-2 py-1 rounded tabular-nums"
-            >
-              {session.aiBudget.turnsRemaining}/{session.aiBudget.maxTurns} turns
-            </div>
-          </div>
-
-          {compactedBanner && (
-            <div className="px-3 py-1.5 bg-sky-500/15 border-b border-sky-500/30 text-[11px] text-sky-200">
-              Earlier conversation history was automatically compacted to stay within context budget.
-            </div>
-          )}
-
-          <div className="flex-1 overflow-y-auto p-3 space-y-3" data-testid="ai-chat-feed">
-            {session.aiMessages.length === 0 && streamingText === null && (
-              <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-xs text-slate-400 space-y-1.5">
-                <div className="font-medium text-slate-200">Collaborate with AI</div>
-                <p>
-                  AI sees your visible file tree and active file (
-                  <code className="text-indigo-300">{activeFile?.path || "none"}</code>). Toggle{" "}
-                  <strong className="text-slate-200">Plan Mode</strong> to outline architecture
-                  before editing code.
-                </p>
-              </div>
-            )}
-
-            {session.aiMessages.map((msg) => (
-              <div
-                key={msg.id}
-                className={`rounded-xl p-3 text-xs leading-relaxed ${
-                  msg.role === "USER"
-                    ? "bg-indigo-600/20 border border-indigo-500/30 text-indigo-50 ml-4"
-                    : "bg-slate-950 border border-slate-800 text-slate-200 mr-2"
-                }`}
-              >
-                <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-slate-400 mb-1.5">
-                  <span className="flex items-center gap-1.5">
-                    {msg.role === "USER" ? "You" : "AI Assistant"}
-                    {msg.planMode && (
-                      <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 normal-case">
-                        Plan
-                      </span>
-                    )}
-                  </span>
-                  {msg.appliedCount > 0 && (
-                    <span className="text-emerald-400">Applied ×{msg.appliedCount}</span>
-                  )}
-                </div>
-
-                {msg.role === "USER" ? (
-                  <div className="whitespace-pre-wrap">{msg.content}</div>
-                ) : (
-                  <div className="space-y-2">
-                    {parseCodeBlocks(msg.content).map((part, idx) =>
-                      part.type === "text" ? (
-                        <div key={idx} className="whitespace-pre-wrap">
-                          {renderTextWithFileLinks(part.text.trim(), knownFilePaths, (p) =>
-                            setActivePath(p)
-                          )}
-                        </div>
-                      ) : (
-                        <div
-                          key={idx}
-                          className="rounded-lg overflow-hidden border border-slate-700 bg-slate-900"
-                        >
-                          <div className="px-2.5 py-1.5 bg-slate-800/90 flex items-center justify-between text-[11px]">
-                            <span className="font-mono text-slate-400">{part.lang || "code"}</span>
-                            <button
-                              type="button"
-                              data-testid={`apply-code-btn-${msg.id}-${idx}`}
-                              onClick={() => handleApplyCodeBlock(msg.id, part.text)}
-                              style={{ backgroundColor: brand.primaryColor }}
-                              className="inline-flex items-center gap-1 rounded hover:opacity-95 text-white px-2 py-0.5 font-medium transition cursor-pointer"
-                            >
-                              <Sparkles className="h-3 w-3" />
-                              Apply to {activeFile && !activeFile.readOnly ? activeFile.path : "File"}
-                            </button>
-                          </div>
-                          <pre className="p-2.5 overflow-x-auto font-mono text-[11px] text-slate-100 max-h-60">
-                            {part.text}
-                          </pre>
-                        </div>
-                      )
-                    )}
-                  </div>
-                )}
-              </div>
-            ))}
-
-            {streamingText !== null && (
-              <div
-                data-testid="ai-streaming-bubble"
-                className="rounded-xl p-3 text-xs leading-relaxed bg-slate-950 border border-indigo-500/40 text-slate-200 mr-2"
-              >
-                <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-indigo-300 mb-1.5">
-                  <Loader2 className="h-3 w-3 animate-spin" /> AI Streaming...
-                </div>
-                <div className="whitespace-pre-wrap">{streamingText || "Thinking..."}</div>
-              </div>
-            )}
-          </div>
-
-          <form onSubmit={handleSendChat} className="p-3 border-t border-slate-800 bg-slate-900 space-y-2">
-            {chatError && (
-              <div
-                data-testid="ai-chat-error"
-                className="text-[11px] text-amber-200 bg-amber-950/60 border border-amber-800 rounded p-2"
-              >
-                {chatError}
-              </div>
-            )}
-            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
-              <label className="flex items-center gap-1.5 cursor-pointer truncate">
-                <input
-                  type="checkbox"
-                  checked={includeLastError}
-                  onChange={(e) => setIncludeLastError(e.target.checked)}
-                  className="rounded border-slate-600 bg-slate-800"
-                />
-                <span className="truncate">File ({activeFile?.path || "none"}) + tests</span>
-              </label>
-
-              <button
-                type="button"
-                data-testid="plan-mode-toggle"
-                onClick={() => setPlanMode((p) => !p)}
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition cursor-pointer shrink-0 ${
-                  planMode
-                    ? "bg-sky-500/20 border-sky-400 text-sky-200"
-                    : "bg-slate-800 border-slate-700 text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                <Compass className="h-3 w-3" />
-                {planMode ? "Plan Mode: ON" : "Plan Mode"}
-              </button>
-            </div>
-            <div className="flex gap-2">
-              <input
-                data-testid="ai-chat-input"
-                value={chatInput}
-                onChange={(e) => setChatInput(e.target.value)}
-                disabled={chatSending || pendingChatRecovery || session.aiBudget.turnsRemaining <= 0}
-                placeholder={
-                  pendingChatRecovery
-                    ? "Reconnecting to in-progress AI response..."
-                    : planMode
-                      ? "Ask AI to outline a plan before editing code..."
-                      : "Ask AI to help debug or design..."
-                }
-                className="flex-1 rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
-              />
-              <button
-                type="submit"
-                data-testid="ai-chat-send"
-                disabled={
-                  chatSending ||
-                  pendingChatRecovery ||
-                  !chatInput.trim() ||
-                  session.aiBudget.turnsRemaining <= 0
-                }
-                style={{ backgroundColor: brand.primaryColor }}
-                className="rounded-lg hover:opacity-95 disabled:opacity-40 text-white px-3 py-2 transition cursor-pointer"
-              >
-                {chatSending || pendingChatRecovery ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Send className="h-4 w-4" />
-                )}
-              </button>
-            </div>
-          </form>
-        </aside>
+            <AiAssistantPane
+              brand={brand}
+              rightWidth={rightWidth}
+              aiBudget={session.aiBudget}
+              messages={session.aiMessages}
+              activeFile={activeFile}
+              knownFilePaths={knownFilePaths}
+              compactedBanner={compactedBanner}
+              streamingText={streamingText}
+              chatError={chatError}
+              includeLastError={includeLastError}
+              planMode={planMode}
+              chatInput={chatInput}
+              chatSending={chatSending}
+              pendingChatRecovery={pendingChatRecovery}
+              onSelectFile={setActivePath}
+              onApplyCodeBlock={handleApplyCodeBlock}
+              onIncludeLastErrorChange={setIncludeLastError}
+              onTogglePlanMode={() => setPlanMode((p) => !p)}
+              onChatInputChange={setChatInput}
+              onSendChat={handleSendChat}
+            />
           </>
         )}
       </div>
 
       {/* Submit Confirmation Modal (prevents accidental hand-in) */}
       {showSubmitConfirm && (
-        <div
-          data-testid="submit-confirm-modal"
-          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
-        >
-          <div className="max-w-md w-full bg-slate-900 border border-slate-700 rounded-2xl p-6 space-y-4 shadow-2xl">
-            <div className="flex items-center gap-2.5">
-              <ShieldCheck className="h-5 w-5 text-indigo-400 shrink-0" />
-              <h2 className="text-base font-semibold text-white">Submit Interview?</h2>
-            </div>
-            <p className="text-xs text-slate-300 leading-relaxed">
-              Submitting freezes your workspace and triggers automated evaluation against visible and hidden tests. You will not be able to edit files afterward unless the interviewer resumes the session.
-            </p>
-            <div className="rounded-xl bg-slate-950 border border-slate-800 p-3 space-y-1.5 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400">Time Remaining</span>
-                <span className="font-mono text-slate-100">{formatClock(remainingSec)}</span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400">Workspace Save State</span>
-                <span className="font-mono text-emerald-400">
-                  {saveState === "saved" ? "All changes saved" : "Pending changes will flush before submit"}
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400">Latest Visible Tests</span>
-                <span
-                  className={`font-mono ${
-                    latestRun?.status === "PASSED" ? "text-emerald-400" : "text-amber-300"
-                  }`}
-                >
-                  {latestRun
-                    ? `${latestRun.status} (${latestRun.passedCount}/${latestRun.totalCount})`
-                    : "Not run yet"}
-                </span>
-              </div>
-            </div>
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                data-testid="cancel-submit-btn"
-                disabled={submitting}
-                onClick={() => setShowSubmitConfirm(false)}
-                className="rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 px-3.5 py-2 text-xs font-medium cursor-pointer"
-              >
-                Keep Editing
-              </button>
-              <button
-                type="button"
-                data-testid="confirm-submit-btn"
-                disabled={submitting}
-                onClick={() => {
-                  setShowSubmitConfirm(false);
-                  void handleSubmitInterview();
-                }}
-                style={{ backgroundColor: brand.primaryColor }}
-                className="rounded-lg hover:opacity-95 disabled:opacity-50 text-white px-4 py-2 text-xs font-medium cursor-pointer"
-              >
-                {submitting ? "Submitting..." : "Confirm & Submit"}
-              </button>
-            </div>
-          </div>
-        </div>
+        <SubmitConfirmModal
+          brand={brand}
+          remainingSec={remainingSec}
+          saveState={saveState}
+          latestRun={latestRun}
+          submitting={submitting}
+          onCancel={() => setShowSubmitConfirm(false)}
+          onConfirm={() => {
+            setShowSubmitConfirm(false);
+            void handleSubmitInterview();
+          }}
+        />
       )}
     </div>
   );

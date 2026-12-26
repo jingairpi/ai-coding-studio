@@ -13,7 +13,7 @@
     "db:seed": "npm run db:seed -w @ais/web",
     "db:reset": "npm run db:reset -w @ais/web",
     "exercises:validate": "npx tsx scripts/validate-exercises.ts",
-    "exercises:sync": "node scripts/sync-exercises.mjs",
+    "exercises:sync": "npx tsx scripts/sync-exercises.ts",
     "check:docs": "node scripts/check-docs.mjs",
     "test": "npm run test -w @ais/shared && npm run test -w @ais/sandbox && npm run test -w @ais/ai && npm run test -w @ais/web",
     "test:e2e": "npm run test:e2e -w @ais/web",

@@ -180,6 +180,7 @@ model AiMessage {
   sessionId        String
   seq              Int
   role             String   // USER | ASSISTANT
+  clientRequestId  String?
   content          String
   contextMetaJson  String   @default("{}")
   modelId          String
@@ -195,6 +196,7 @@ model AiMessage {
 
   session InterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
 
+  @@unique([sessionId, clientRequestId])
   @@index([sessionId, seq])
 }
 

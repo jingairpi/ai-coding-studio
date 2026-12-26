@@ -52,7 +52,7 @@ npm run exercises:sync
 npm run dev
 ```
 
-> **Cloud Kubernetes & Docker Compose Deployment**: The repository ships with [Dockerfile](./Dockerfile), [docker-compose.yml](./docker-compose.yml), [scripts/prisma-prepare.mjs](./scripts/prisma-prepare.mjs), [scripts/sync-exercises.mjs](./scripts/sync-exercises.mjs), and full multi-replica Kubernetes manifests under [deploy/k8s/](./deploy/k8s/) (including `ais-sandbox` Deny-All `NetworkPolicy`, least-privilege RBAC, `/api/health` readiness/liveness probes, `HPA`, and sticky-session `Ingress`). See [deploy/README.md](./deploy/README.md) and [docs/04-implementation-plan.md](./docs/04-implementation-plan.md) for PostgreSQL migration and cluster rollout steps.
+> **Cloud Kubernetes & Docker Compose Deployment**: The repository ships with [Dockerfile](./Dockerfile), [docker-compose.yml](./docker-compose.yml), [scripts/prisma-prepare.mjs](./scripts/prisma-prepare.mjs), [scripts/sync-exercises.ts](./scripts/sync-exercises.ts) (bundled via `esbuild` into `scripts/sync-exercises.mjs` inside production containers), and full multi-replica Kubernetes manifests under [deploy/k8s/](./deploy/k8s/) (including `ais-sandbox` Deny-All `NetworkPolicy`, least-privilege RBAC, `/api/health` readiness/liveness probes, `HPA`, and sticky-session `Ingress`). See [deploy/README.md](./deploy/README.md) and [docs/04-implementation-plan.md](./docs/04-implementation-plan.md) for PostgreSQL migration and cluster rollout steps.
 
 ### Seeded Local Development Credentials (Dev Only — Hidden & Blocked in Strict Production)
 - **Admin**: `admin@studio.local` / `admin123!`

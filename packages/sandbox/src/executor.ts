@@ -20,10 +20,9 @@ import {
   matchesGoTestParentFilter,
   matchesStructuredTestFilter,
   parseGoTestFilter,
-  parseGoTestJsonOutput,
-  parseMarkerOutput,
   resolveAllowedGoPackages,
 } from "./runners.ts";
+import { finalizeSandboxResult } from "./result-finalizer.ts";
 
 export {
   buildGoExactTestRegex,
@@ -584,149 +583,20 @@ export async function executeInSandbox(
       };
     }
 
-    if (request.language === "go") {
-      const parsed = parseGoTestJsonOutput(runResult.stdout);
-      const parsedGoFilter = safeFilter ? parseGoTestFilter(safeFilter) : null;
-      const rootGoTestName =
-        parsedGoFilter && !parsedGoFilter.packageName && parsedGoFilter.testName.includes("/")
-          ? parsedGoFilter.testName.split("/")[0]
-          : null;
-      const ownCasePkgs = (key: string): string[] =>
-        Object.prototype.hasOwnProperty.call(parsed.casePackages, key)
-          ? parsed.casePackages[key]
-          : [];
-      const exactGoHit =
-        !safeFilter ||
-        parsed.cases.some((c) => matchesGoTestFilter(c.name, safeFilter)) ||
-        (parsed.total > 0 &&
-          ownCasePkgs(safeFilter).length > 0 &&
-          parsed.cases.some((c) => matchesGoTestParentFilter(c.name, safeFilter)));
-      const matchedGoPkgs = new Set(
-        safeFilter
-          ? [...ownCasePkgs(safeFilter), ...(rootGoTestName ? ownCasePkgs(rootGoTestName) : [])]
-          : []
-      );
-      const ambiguousGoBareFilter = Boolean(
-        safeFilter && parsedGoFilter && !parsedGoFilter.packageName && matchedGoPkgs.size > 1
-      );
-      const effectiveGoLoadErrors =
-        safeFilter && parsed.total > 0 && exactGoHit
-          ? parsed.loadErrorItems
-              .filter(
-                (e) =>
-                  !e.isBuildFail ||
-                  !e.pkg ||
-                  matchedGoPkgs.size === 0 ||
-                  matchedGoPkgs.has(e.pkg)
-              )
-              .map((e) => e.message)
-          : parsed.loadErrors;
-      const hasGoLoadErrors = effectiveGoLoadErrors.length > 0;
-      const unrelatedPkgBuildFailure =
-        Boolean(safeFilter) &&
-        exactGoHit &&
-        !hasGoLoadErrors &&
-        !ambiguousGoBareFilter &&
-        !runResult.stdoutTruncated &&
-        parsed.loadErrorItems.some((e) => e.isBuildFail);
-      const status =
-        runResult.stdoutTruncated ||
-        parsed.total === 0 ||
-        !exactGoHit ||
-        hasGoLoadErrors ||
-        ambiguousGoBareFilter
-          ? "ERROR"
-          : parsed.passed === parsed.total &&
-              (runResult.exitCode === 0 || unrelatedPkgBuildFailure)
-            ? "PASSED"
-            : "FAILED";
-      const truncatedGoNote = runResult.stdoutTruncated
-        ? "Go structured test output exceeded the 2 MiB capture limit and was truncated; complete test outcomes cannot be verified."
-        : "";
-      const zeroMatchNote =
-        !runResult.stdoutTruncated && (parsed.total === 0 || !exactGoHit) && safeFilter
-          ? `No test matched exact filter "${safeFilter}".`
-          : "";
-      const ambiguityGoNote = ambiguousGoBareFilter
-        ? `Ambiguous exact filter "${safeFilter}" matched ${matchedGoPkgs.size} packages (${[...matchedGoPkgs].sort().join(", ")}); use a package-qualified filter (<pkg>::<TestName>).`
-        : "";
-      const goLoadErrText = hasGoLoadErrors ? effectiveGoLoadErrors.join("\n") : "";
-      return {
-        status,
-        sandboxMode,
-        passedCount: parsed.passed,
-        totalCount: parsed.total,
-        exitCode: runResult.exitCode,
-        durationMs,
-        stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
-        stderr: [truncatedGoNote, zeroMatchNote, ambiguityGoNote, goLoadErrText, displayStderr]
-          .filter(Boolean)
-          .join("\n"),
-        testCases: parsed.cases,
-      };
-    }
-
-    const parsed = parseMarkerOutput(runResult.stdout, resultMarker);
-    if (!parsed) {
-      return {
-        status: "ERROR",
-        sandboxMode,
-        passedCount: 0,
-        totalCount: 0,
-        exitCode: runResult.exitCode,
-        durationMs,
-        stdout: displayStdout,
-        stderr: displayStderr || "Runner did not produce structured test output.",
-        testCases: [],
-      };
-    }
-
-    const hasLoadErrors = (parsed.loadErrors?.length ?? 0) > 0;
-    const filterMismatch = Boolean(
-      safeFilter &&
-        parsed.total > 0 &&
-        (parsed.cases.length === 0 ||
-          parsed.cases.some(
-            (c) =>
-              !matchesStructuredTestFilter(
-                request.language as "python" | "typescript",
-                c.name,
-                safeFilter
-              )
-          ))
-    );
-    const status =
-      parsed.total === 0 || hasLoadErrors || filterMismatch
-        ? "ERROR"
-        : parsed.passed === parsed.total && runResult.exitCode === 0
-          ? "PASSED"
-          : "FAILED";
-    const zeroMatchNote =
-      parsed.total === 0 && safeFilter
-        ? `No test matched exact filter "${safeFilter}".`
-        : "";
-    const mismatchNote = filterMismatch
-      ? `Filtered test run returned case identifier(s) that did not match exact filter "${safeFilter}".`
-      : "";
-    const loadErrText = hasLoadErrors ? parsed.loadErrors!.join("\n") : "";
-    const truncatedCasesNote =
-      (parsed.truncatedCases ?? 0) > 0
-        ? `Case list truncated: ${parsed.truncatedCases} additional test case(s) omitted to stay within the 768 KiB structured result budget (failing cases prioritized).`
-        : "";
-
-    return {
-      status,
+    return finalizeSandboxResult({
+      language: request.language,
       sandboxMode,
-      passedCount: parsed.passed,
-      totalCount: parsed.total,
+      rawStdout: runResult.stdout,
+      displayStdout,
+      displayStderr,
       exitCode: runResult.exitCode,
       durationMs,
-      stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
-      stderr: [zeroMatchNote, mismatchNote, loadErrText, truncatedCasesNote, displayStderr]
-        .filter(Boolean)
-        .join("\n"),
-      testCases: parsed.cases,
-    };
+      stdoutTruncated: runResult.stdoutTruncated,
+      resultMarker,
+      safeFilter,
+      maxOutputBytes: MAX_OUTPUT_BYTES,
+      formatOutput: preserveHeadAndTailOutput,
+    });
   } finally {
     await fs.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
   }

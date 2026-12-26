@@ -1,20 +1,18 @@
-#!/usr/bin/env node
+#!/usr/bin/env tsx
 /**
- * Idempotent, pure-Node exercise catalog synchronization CLI.
- * Runs cleanly in local dev, CI, and production containers (zero tsx required).
+ * Idempotent exercise catalog synchronization CLI.
+ * Uses `@ais/shared` directly in dev/CI and compiles via esbuild into a zero-tsx
+ * single-file `scripts/sync-exercises.mjs` bundle during production Docker image builds.
  *
  * Usage:
- *   node scripts/sync-exercises.mjs [--dir ./exercises] [--dry-run]
+ *   npm run exercises:sync [-- --dir ./exercises] [--dry-run]
  */
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PrismaClient } from "@prisma/client";
-import {
-  computeExerciseHash,
-  loadAllExercises,
-  validateNormalizedExercise,
-} from "./exercise-loader.mjs";
+import { normalizeAndValidateExercise } from "@ais/shared";
+import { computeExerciseHash, loadAllExercises } from "./exercise-loader.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -26,7 +24,7 @@ if (!process.env.DATABASE_URL) {
   }
 }
 
-function parseArgs(argv) {
+function parseArgs(argv: string[]) {
   let exercisesDir = path.join(repoRoot, "exercises");
   let dryRun = false;
   for (let i = 0; i < argv.length; i++) {
@@ -46,15 +44,31 @@ function parseArgs(argv) {
   return { exercisesDir, dryRun };
 }
 
-function hashExistingDbProblem(row) {
+function hashExistingDbProblem(row: {
+  slug: string;
+  title: string;
+  descriptionMd: string;
+  assistantContext: string;
+  language: string;
+  difficulty: string;
+  defaultDurationMin: number;
+  starterFilesJson: string;
+  visibleTestsJson: string;
+  hiddenTestsJson: string;
+  hiddenPhasesJson: string;
+  rubricJson: string;
+  defaultSystemPrompt: string;
+  defaultMaxAiTurns: number;
+  defaultMaxAiTokens: number;
+}): string | null {
   try {
-    const existing = {
+    const existing = normalizeAndValidateExercise({
       slug: row.slug,
       title: row.title,
       descriptionMd: row.descriptionMd,
       assistantContext: row.assistantContext,
-      language: row.language,
-      difficulty: row.difficulty,
+      language: row.language as "python" | "typescript" | "go",
+      difficulty: row.difficulty as "EASY" | "MEDIUM" | "HARD",
       defaultDurationMin: row.defaultDurationMin,
       starterFiles: JSON.parse(row.starterFilesJson),
       visibleTests: JSON.parse(row.visibleTestsJson),
@@ -64,10 +78,7 @@ function hashExistingDbProblem(row) {
       defaultSystemPrompt: row.defaultSystemPrompt,
       defaultMaxAiTurns: row.defaultMaxAiTurns,
       defaultMaxAiTokens: row.defaultMaxAiTokens,
-    };
-    // Re-validate persisted DB payload so an invalid legacy record can never be
-    // falsely treated as unchanged through hash equivalence during a correcting sync.
-    validateNormalizedExercise(existing);
+    });
     return computeExerciseHash(existing);
   } catch {
     return null;
@@ -83,7 +94,9 @@ async function main() {
 
   if (dryRun) {
     for (const ex of exercises) {
-      console.log(`  [dry-run] ${ex.slug} (${ex.language}, ${ex.difficulty}) hash=${computeExerciseHash(ex).slice(0, 12)}`);
+      console.log(
+        `  [dry-run] ${ex.slug} (${ex.language}, ${ex.difficulty}) hash=${computeExerciseHash(ex).slice(0, 12)}`
+      );
     }
     return;
   }

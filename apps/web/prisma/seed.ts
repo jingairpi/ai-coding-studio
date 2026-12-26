@@ -7,7 +7,7 @@ import {
   computeExerciseHash,
   loadAllExercises,
   validateNormalizedExercise,
-} from "../../../scripts/exercise-loader.mjs";
+} from "../../../scripts/exercise-loader.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../..");

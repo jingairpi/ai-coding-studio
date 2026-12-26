@@ -3,16 +3,8 @@ import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import type { Language } from "@ais/shared";
-import {
-  createBoundedOutputCapture,
-  encodeFilterJson,
-  matchesGoTestFilter,
-  matchesGoTestParentFilter,
-  matchesStructuredTestFilter,
-  parseGoTestFilter,
-  parseGoTestJsonOutput,
-  parseMarkerOutput,
-} from "./runners.ts";
+import { createBoundedOutputCapture, encodeFilterJson } from "./runners.ts";
+import { finalizeSandboxResult } from "./result-finalizer.ts";
 import type { SandboxExecutionResult } from "./types.ts";
 
 const SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token";
@@ -704,152 +696,20 @@ export async function executeInK8sPod(params: {
       };
     }
 
-    if (params.language === "go") {
-      const parsed = parseGoTestJsonOutput(rawLogs);
-      const parsedGoFilter = params.safeFilter ? parseGoTestFilter(params.safeFilter) : null;
-      const rootGoTestName =
-        parsedGoFilter && !parsedGoFilter.packageName && parsedGoFilter.testName.includes("/")
-          ? parsedGoFilter.testName.split("/")[0]
-          : null;
-      const ownCasePkgs = (key: string): string[] =>
-        Object.prototype.hasOwnProperty.call(parsed.casePackages, key)
-          ? parsed.casePackages[key]
-          : [];
-      const exactGoHit =
-        !params.safeFilter ||
-        parsed.cases.some((c) => matchesGoTestFilter(c.name, params.safeFilter!)) ||
-        (parsed.total > 0 &&
-          ownCasePkgs(params.safeFilter).length > 0 &&
-          parsed.cases.some((c) => matchesGoTestParentFilter(c.name, params.safeFilter!)));
-      const matchedGoPkgs = new Set(
-        params.safeFilter
-          ? [
-              ...ownCasePkgs(params.safeFilter),
-              ...(rootGoTestName ? ownCasePkgs(rootGoTestName) : []),
-            ]
-          : []
-      );
-      const ambiguousGoBareFilter = Boolean(
-        params.safeFilter && parsedGoFilter && !parsedGoFilter.packageName && matchedGoPkgs.size > 1
-      );
-      const effectiveGoLoadErrors =
-        params.safeFilter && parsed.total > 0 && exactGoHit
-          ? parsed.loadErrorItems
-              .filter(
-                (e) =>
-                  !e.isBuildFail ||
-                  !e.pkg ||
-                  matchedGoPkgs.size === 0 ||
-                  matchedGoPkgs.has(e.pkg)
-              )
-              .map((e) => e.message)
-          : parsed.loadErrors;
-      const hasGoLoadErrors = effectiveGoLoadErrors.length > 0;
-      const unrelatedPkgBuildFailure =
-        Boolean(params.safeFilter) &&
-        exactGoHit &&
-        !hasGoLoadErrors &&
-        !ambiguousGoBareFilter &&
-        !logsTruncated &&
-        parsed.loadErrorItems.some((e) => e.isBuildFail);
-      const status =
-        logsTruncated ||
-        parsed.total === 0 ||
-        !exactGoHit ||
-        hasGoLoadErrors ||
-        ambiguousGoBareFilter
-          ? "ERROR"
-          : parsed.passed === parsed.total &&
-              (terminatedExitCode === 0 || unrelatedPkgBuildFailure)
-            ? "PASSED"
-            : "FAILED";
-      const truncatedGoNote = logsTruncated
-        ? "Go structured test output exceeded the 2 MiB capture limit and was truncated; complete test outcomes cannot be verified."
-        : "";
-      const zeroMatchNote =
-        !logsTruncated && (parsed.total === 0 || !exactGoHit) && params.safeFilter
-          ? `No test matched exact filter "${params.safeFilter}".`
-          : "";
-      const ambiguityGoNote = ambiguousGoBareFilter
-        ? `Ambiguous exact filter "${params.safeFilter}" matched ${matchedGoPkgs.size} packages (${[...matchedGoPkgs].sort().join(", ")}); use a package-qualified filter (<pkg>::<TestName>).`
-        : "";
-      const goLoadErrText = hasGoLoadErrors ? effectiveGoLoadErrors.join("\n") : "";
-      return {
-        status,
-        sandboxMode: "K8S_POD",
-        passedCount: parsed.passed,
-        totalCount: parsed.total,
-        exitCode: terminatedExitCode,
-        durationMs,
-        stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
-        stderr: [truncatedGoNote, zeroMatchNote, ambiguityGoNote, goLoadErrText]
-          .filter(Boolean)
-          .join("\n"),
-        testCases: parsed.cases,
-      };
-    }
-
-    const parsed = parseMarkerOutput(rawLogs, params.resultMarker);
-    if (!parsed) {
-      return {
-        status: "ERROR",
-        sandboxMode: "K8S_POD",
-        passedCount: 0,
-        totalCount: 0,
-        exitCode: terminatedExitCode,
-        durationMs,
-        stdout: combinedLogs.trim(),
-        stderr: "Runner did not produce structured test output.",
-        testCases: [],
-      };
-    }
-
-    const hasLoadErrors = (parsed.loadErrors?.length ?? 0) > 0;
-    const filterMismatch = Boolean(
-      params.safeFilter &&
-        parsed.total > 0 &&
-        (parsed.cases.length === 0 ||
-          parsed.cases.some(
-            (c) =>
-              !matchesStructuredTestFilter(
-                params.language as "python" | "typescript",
-                c.name,
-                params.safeFilter!
-              )
-          ))
-    );
-    const status =
-      parsed.total === 0 || hasLoadErrors || filterMismatch
-        ? "ERROR"
-        : parsed.passed === parsed.total && terminatedExitCode === 0
-          ? "PASSED"
-          : "FAILED";
-    const zeroMatchNote =
-      parsed.total === 0 && params.safeFilter
-        ? `No test matched exact filter "${params.safeFilter}".`
-        : "";
-    const mismatchNote = filterMismatch
-      ? `Filtered test run returned case identifier(s) that did not match exact filter "${params.safeFilter}".`
-      : "";
-    const loadErrText = hasLoadErrors ? parsed.loadErrors!.join("\n") : "";
-    const truncatedCasesNote =
-      (parsed.truncatedCases ?? 0) > 0
-        ? `Case list truncated: ${parsed.truncatedCases} additional test case(s) omitted to stay within the 768 KiB structured result budget (failing cases prioritized).`
-        : "";
-
-    return {
-      status,
+    return finalizeSandboxResult({
+      language: params.language,
       sandboxMode: "K8S_POD",
-      passedCount: parsed.passed,
-      totalCount: parsed.total,
+      rawStdout: rawLogs,
+      displayStdout: combinedLogs.trim(),
+      displayStderr: "",
       exitCode: terminatedExitCode,
       durationMs,
-      stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
-      stderr: [zeroMatchNote, mismatchNote, loadErrText, truncatedCasesNote]
-        .filter(Boolean)
-        .join("\n"),
-      testCases: parsed.cases,
-    };
+      stdoutTruncated: logsTruncated,
+      resultMarker: params.resultMarker,
+      safeFilter: params.safeFilter,
+      maxOutputBytes: MAX_OUTPUT_BYTES,
+      formatOutput: preserveHeadAndTailOutput,
+    });
   } catch (err) {
     return {
       status: "UNAVAILABLE",
