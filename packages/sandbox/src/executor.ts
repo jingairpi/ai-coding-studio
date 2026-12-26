@@ -93,6 +93,7 @@ function runSubprocess(
     cwd: string;
     env: Record<string, string | undefined>;
     timeoutMs: number;
+    markerPrefix?: string;
     onTimeout?: () => void;
   }
 ): Promise<{
@@ -104,7 +105,12 @@ function runSubprocess(
 }> {
   return new Promise((resolve) => {
     const CAP_BYTES = 2 * 1024 * 1024;
-    const stdoutCapture = createBoundedOutputCapture(CAP_BYTES, 64 * 1024, 1024 * 1024);
+    const stdoutCapture = createBoundedOutputCapture(
+      CAP_BYTES,
+      64 * 1024,
+      1024 * 1024,
+      options.markerPrefix
+    );
     const stderrCapture = createBoundedOutputCapture(CAP_BYTES, 64 * 1024, 256 * 1024);
     let timedOut = false;
 
@@ -491,6 +497,7 @@ export async function executeInSandbox(
       cwd: workDir,
       env,
       timeoutMs,
+      markerPrefix: request.language === "go" ? undefined : resultMarker,
       onTimeout: dockerContainerName
         ? () => {
             try {

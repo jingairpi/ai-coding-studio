@@ -184,7 +184,7 @@ def main():
         print(f"[{status}] {c['name']} ({c['durationMs']}ms)")
         if not c["passed"] and c.get("error"):
             err_text = c["error"].strip()
-            print(err_text)
+            print(err_text.encode("utf-8", "backslashreplace").decode("utf-8"))
             c["error"] = (err_text[:65536] + "\\n... [error truncated]") if len(err_text) > 65536 else err_text
     load_error_msgs = [
         (f"{e['name']}: {e['error']}"[:8192] + "... [error truncated]")
@@ -194,7 +194,7 @@ def main():
     ]
     effective_load_errors = [] if (test_filter and total > 0) else load_error_msgs
     for msg in effective_load_errors:
-        print("[LOAD_ERROR] " + msg)
+        print("[LOAD_ERROR] " + msg.encode("utf-8", "backslashreplace").decode("utf-8"))
     payload = {"passed": passed, "total": total, "cases": result.cases, "loadErrors": effective_load_errors}
     def _fit_payload(p, limit=786432):
         s = json.dumps(p)
@@ -211,9 +211,29 @@ def main():
         for item in p["cases"]:
             item.pop("error", None)
         p["loadErrors"] = p["loadErrors"][:16]
+        s = json.dumps(p)
+        if len(s.encode("utf-8")) <= limit:
+            return s
+        orig = p["cases"]
+        lo, hi = 0, len(orig)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            p["cases"] = orig[:mid]
+            if len(json.dumps(p).encode("utf-8")) <= limit:
+                lo = mid
+            else:
+                hi = mid - 1
+        p["cases"] = orig[:lo]
+        s = json.dumps(p)
+        if len(s.encode("utf-8")) <= limit:
+            return s
+        p["cases"] = []
+        p["loadErrors"] = [m[:128] for m in p["loadErrors"][:4]]
         return json.dumps(p)
     print("${marker}" + _fit_payload(payload), flush=True)
-    sys.exit(0 if total > 0 and passed == total and result.wasSuccessful() and not effective_load_errors else 1)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0 if total > 0 and passed == total and result.wasSuccessful() and not effective_load_errors else 1)
 
 if __name__ == "__main__":
     main()
@@ -491,21 +511,26 @@ const passed = cases.filter((c) => c.passed).length;
 const total = cases.length;
 const effectiveLoadErrors = loadErrorItems.map((item) => item.message);
 const fitPayload = (p) => {
-  let s = JSON.stringify(p);
-  if (Buffer.byteLength(s, "utf8") <= 786432) return s;
+  const fit = (obj) => { const s = JSON.stringify(obj); return Buffer.byteLength(s, "utf8") <= 786432 ? s : null; };
+  let s = fit(p); if (s) return s;
   for (const cap of [16384, 4096, 1024, 256, 64, 0]) {
     for (const c of p.cases) if (c.error) c.error = cap > 0 ? c.error.slice(0, cap) + "..." : "[truncated]";
     p.loadErrors = p.loadErrors.map((m) => (cap > 0 ? m.slice(0, cap) + "..." : "[truncated]"));
-    s = JSON.stringify(p);
-    if (Buffer.byteLength(s, "utf8") <= 786432) return s;
+    s = fit(p); if (s) return s;
   }
   for (const c of p.cases) delete c.error;
   p.loadErrors = p.loadErrors.slice(0, 16);
+  s = fit(p); if (s) return s;
+  const orig = p.cases; let lo = 0, hi = orig.length;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; p.cases = orig.slice(0, mid); if (fit(p)) lo = mid; else hi = mid - 1; }
+  p.cases = orig.slice(0, lo);
+  s = fit(p); if (s) return s;
+  p.cases = []; p.loadErrors = p.loadErrors.slice(0, 4).map((m) => m.slice(0, 128));
   return JSON.stringify(p);
 };
 console.log("${marker}" + fitPayload({ passed, total, cases, loadErrors: effectiveLoadErrors }));
 process.exitCode = total > 0 && passed === total && effectiveLoadErrors.length === 0 ? 0 : 1;
-`.trimStart();
+`.split("\n").map((l) => l.trim()).filter(Boolean).join("\n") + "\n";
 }
 
 export const NODE_RUNNER_SCRIPT = buildNodeRunnerScript(RESULT_MARKER);
@@ -930,11 +955,15 @@ export function parseGoTestJsonOutput(stdout: string): {
  * Preserves 100% of bytes up to `capBytes` (default 2 MiB); once exceeded, flags
  * `truncated = true` and retains an exact, chunk-size-independent `headCapBytes` head
  * plus `"\n"` line boundary plus exact `tailCapBytes` trailing bytes with O(1) per-push cost.
+ * When `markerPrefix` is supplied (Python/Node runner nonce marker), also preserves the last
+ * complete line matching `markerPrefix` (up to 800 KiB) in a zero-overhead sideband so
+ * post-marker shutdown noise (e.g. `atexit` or `process.on("exit")`) can never displace it.
  */
 export function createBoundedOutputCapture(
   capBytes = 2 * 1024 * 1024,
   headCapBytes = 64 * 1024,
-  tailCapBytes = 1024 * 1024
+  tailCapBytes = 1024 * 1024,
+  markerPrefix?: string
 ) {
   let fullChunks: Buffer[] | null = [];
   let headBuf: Buffer = Buffer.alloc(0);
@@ -943,6 +972,87 @@ export function createBoundedOutputCapture(
   let tailFilled = 0;
   let totalBytes = 0;
   let truncated = false;
+
+  // O(1) streaming line scanner for the runner's secret nonce marker (chunk-boundary safe)
+  const markerBuf = markerPrefix ? Buffer.from(markerPrefix, "utf8") : null;
+  const maxMarkerBytes = 800 * 1024;
+  let lineState: "checking" | "capturing" | "skipping" = "checking";
+  let matchedPrefixLen = 0;
+  let capturingChunks: Buffer[] = [];
+  let capturingLen = 0;
+  let capturedMarkerLine: string | null = null;
+
+  const finalizeCapturingLine = () => {
+    if (lineState === "capturing" && capturingLen > 0) {
+      let line = Buffer.concat(capturingChunks).toString("utf8");
+      if (line.endsWith("\r")) line = line.slice(0, -1);
+      capturedMarkerLine = line;
+    }
+    lineState = "checking";
+    matchedPrefixLen = 0;
+    capturingChunks = [];
+    capturingLen = 0;
+  };
+
+  const scanForMarker = (chunk: Buffer) => {
+    if (!markerBuf) return;
+    let pos = 0;
+    const len = chunk.length;
+    while (pos < len) {
+      if (lineState === "skipping") {
+        const nl = chunk.indexOf(0x0a, pos);
+        if (nl === -1) return;
+        pos = nl + 1;
+        lineState = "checking";
+        matchedPrefixLen = 0;
+      } else if (lineState === "checking") {
+        const b = chunk[pos];
+        if (b === 0x0a) {
+          pos += 1;
+          matchedPrefixLen = 0;
+          continue;
+        }
+        if (b === markerBuf[matchedPrefixLen]) {
+          matchedPrefixLen += 1;
+          pos += 1;
+          if (matchedPrefixLen === markerBuf.length) {
+            lineState = "capturing";
+            capturingChunks = [markerBuf];
+            capturingLen = markerBuf.length;
+          }
+        } else {
+          lineState = "skipping";
+          matchedPrefixLen = 0;
+          pos += 1;
+        }
+      } else {
+        // lineState === "capturing"
+        const nl = chunk.indexOf(0x0a, pos);
+        const segEnd = nl === -1 ? len : nl;
+        const segLen = segEnd - pos;
+        if (segLen > 0) {
+          if (capturingLen + segLen <= maxMarkerBytes) {
+            capturingChunks.push(Buffer.from(chunk.subarray(pos, segEnd)));
+            capturingLen += segLen;
+          } else {
+            // Exceeds max marker line budget; abort capturing this line
+            lineState = "skipping";
+            capturingChunks = [];
+            capturingLen = 0;
+            pos = nl === -1 ? len : nl + 1;
+            if (nl !== -1) lineState = "checking";
+            continue;
+          }
+        }
+        if (nl !== -1) {
+          finalizeCapturingLine();
+          pos = nl + 1;
+        } else {
+          return;
+        }
+      }
+    }
+  };
 
   const writeTail = (buf: Buffer) => {
     if (!tailRing || tailCapBytes <= 0 || buf.length === 0) return;
@@ -965,6 +1075,7 @@ export function createBoundedOutputCapture(
   return {
     push(chunk: Buffer) {
       if (chunk.length === 0) return;
+      scanForMarker(chunk);
       totalBytes += chunk.length;
       if (fullChunks !== null) {
         if (totalBytes <= capBytes) {
@@ -988,22 +1099,31 @@ export function createBoundedOutputCapture(
       return truncated;
     },
     toString(): string {
+      if (lineState === "capturing" && capturingLen > 0) {
+        finalizeCapturingLine();
+      }
       if (fullChunks !== null) {
         return Buffer.concat(fullChunks).toString("utf8");
       }
+      let out: string;
       if (!tailRing || tailFilled === 0) {
-        return headBuf.toString("utf8");
+        out = headBuf.toString("utf8");
+      } else {
+        const tailBuf =
+          tailFilled < tailCapBytes
+            ? tailRing.subarray(0, tailFilled)
+            : tailWritePos === 0
+              ? tailRing
+              : Buffer.concat([
+                  tailRing.subarray(tailWritePos, tailCapBytes),
+                  tailRing.subarray(0, tailWritePos),
+                ]);
+        out = Buffer.concat([headBuf, Buffer.from("\n"), tailBuf]).toString("utf8");
       }
-      const tailBuf =
-        tailFilled < tailCapBytes
-          ? tailRing.subarray(0, tailFilled)
-          : tailWritePos === 0
-            ? tailRing
-            : Buffer.concat([
-                tailRing.subarray(tailWritePos, tailCapBytes),
-                tailRing.subarray(0, tailWritePos),
-              ]);
-      return Buffer.concat([headBuf, Buffer.from("\n"), tailBuf]).toString("utf8");
+      if (capturedMarkerLine) {
+        return `${out}\n${capturedMarkerLine}\n`;
+      }
+      return out;
     },
   };
 }

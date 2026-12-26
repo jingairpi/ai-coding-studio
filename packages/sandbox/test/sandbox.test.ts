@@ -1675,6 +1675,113 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(hugeAfterRes.totalCount).toBe(1);
     expect(hugeAfterRes.stderr).toContain("boom_");
 
+    // 4,097 long-named Python & Node cases stay strictly <= 768 KiB with authoritative passed/total counts
+    const manyPyRes = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/test_many_names.py",
+          content: [
+            "import unittest",
+            "class T(unittest.TestCase):",
+            "    def test_base(self): pass",
+            'for i in range(4096): setattr(T, "test_" + "a" * 240 + str(i), lambda self: None)',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(manyPyRes.status).toBe("PASSED");
+    expect(manyPyRes.passedCount).toBe(4097);
+    expect(manyPyRes.totalCount).toBe(4097);
+
+    const manyNodeRes = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/many_names.test.ts",
+          content: [
+            'import test from "node:test";',
+            'test("base", () => {});',
+            'for (let i = 0; i < 4096; i++) test("test_" + "a".repeat(240) + i, () => {});',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(manyNodeRes.status).toBe("PASSED");
+    expect(manyNodeRes.passedCount).toBe(4097);
+    expect(manyNodeRes.totalCount).toBe(4097);
+
+    // Python atexit 2.1 MB shutdown output & unpaired surrogate failure never clip/crash structured outcomes
+    const pyAtexitRes = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/test_atexit.py",
+          content: [
+            "import unittest, atexit",
+            'print("x" * 70_000)',
+            'atexit.register(lambda: print("y" * 2_100_000))',
+            "class T(unittest.TestCase):",
+            "    def test_ok(self): pass",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(pyAtexitRes.status).toBe("PASSED");
+    expect(pyAtexitRes.passedCount).toBe(1);
+    expect(pyAtexitRes.totalCount).toBe(1);
+
+    const pySurrogateRes = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/test_surr.py",
+          content: [
+            "import unittest",
+            "class T(unittest.TestCase):",
+            "    def test_ok(self): pass",
+            '    def test_bad(self): self.fail("\\ud800")',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(pySurrogateRes.status).toBe("FAILED");
+    expect(pySurrogateRes.passedCount).toBe(1);
+    expect(pySurrogateRes.totalCount).toBe(2);
+
+    // Marker sideband survives >2.1 MB post-marker shutdown noise across 8 B / 16 KiB / 64 KiB chunks
+    const postNoiseBuf = Buffer.from(
+      "x".repeat(70_000) +
+        "\n" +
+        RESULT_MARKER +
+        '{"passed":1,"total":1,"cases":[{"name":"T.test_ok","passed":true,"durationMs":1}],"loadErrors":[]}\n' +
+        "y".repeat(2_100_000) +
+        "\n",
+      "utf8"
+    );
+    for (const chunkSize of [8, 16 * 1024, 64 * 1024]) {
+      const cap = createBoundedOutputCapture(2 * 1024 * 1024, 64 * 1024, 1024 * 1024, RESULT_MARKER);
+      for (let off = 0; off < postNoiseBuf.length; off += chunkSize) {
+        cap.push(postNoiseBuf.subarray(off, Math.min(off + chunkSize, postNoiseBuf.length)));
+      }
+      expect(cap.isTruncated()).toBe(true);
+      const parsed = parseMarkerOutput(cap.toString(), RESULT_MARKER);
+      expect(parsed?.passed).toBe(1);
+      expect(parsed?.total).toBe(1);
+    }
+
     // Suite with at least one real passing child alongside skipped/todo children still reports PASSED 1/1
     const suiteMixedActive = await executeInSandbox({
       language: "typescript",

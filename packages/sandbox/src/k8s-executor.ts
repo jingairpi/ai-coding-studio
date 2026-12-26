@@ -218,7 +218,8 @@ function k8sRequest(
   apiPath: string,
   bodyObj?: unknown,
   timeoutMs = 10_000,
-  preserveTail = false
+  preserveTail = false,
+  markerPrefix?: string
 ): Promise<K8sHttpResponse> {
   return new Promise((resolve, reject) => {
     const target = new URL(`${cfg.apiUrl}${apiPath}`);
@@ -251,7 +252,8 @@ function k8sRequest(
         const capture = createBoundedOutputCapture(
           capBytes,
           preserveTail ? 64 * 1024 : capBytes,
-          preserveTail ? 1024 * 1024 : 0
+          preserveTail ? 1024 * 1024 : 0,
+          preserveTail ? markerPrefix : undefined
         );
         const finishErr = (err: Error) => {
           if (settled) return;
@@ -618,7 +620,8 @@ export async function executeInK8sPod(params: {
         `/api/v1/namespaces/${nsEncoded}/pods/${encodeURIComponent(runName)}/log?container=runner`,
         undefined,
         10_000,
-        true
+        true,
+        params.language === "go" ? undefined : params.resultMarker
       );
       if (logRes.status >= 200 && logRes.status < 300) {
         rawLogs = logRes.body;
