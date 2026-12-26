@@ -214,6 +214,7 @@ describe("packages/shared — security path sanitization", () => {
     expect(() => sanitizeWorkspacePath("a/../../b")).toThrow();
     expect(() => sanitizeWorkspacePath("_ais_runner.py")).toThrow();
     expect(() => sanitizeWorkspacePath("tests/_ais_runner.mjs")).toThrow();
+    expect(() => sanitizeWorkspacePath("tests/a.test.ts::b.test.ts")).toThrow(/::/);
   });
 
   it("blocks writing to read-only files and hidden test paths", () => {

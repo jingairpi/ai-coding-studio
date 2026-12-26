@@ -26,6 +26,9 @@ export function sanitizeWorkspacePath(rawPath: string): string {
   if (trimmed.includes("\0") || /[\x00-\x1f]/.test(trimmed)) {
     throw new Error("File path contains invalid control characters");
   }
+  if (trimmed.includes("::")) {
+    throw new Error(`File path cannot contain reserved delimiter "::": ${rawPath}`);
+  }
   if (trimmed.startsWith("/") || /^[a-zA-Z]:/.test(trimmed)) {
     throw new Error(`Absolute file paths are not allowed: ${rawPath}`);
   }

@@ -289,11 +289,11 @@ async function executeRun(exactTopTestName) {
 
   // Execute one authoritative official entry file per run() call so helper-registered
   // tests are always attributed to their official entry file and never misrouted.
+  let totalMatchedTopCases = 0;
+  const matchedFilterFiles = new Set();
   for (const entryFile of targetFiles) {
     const relEntryFile = toRelPosix(entryFile);
-    const isSyntheticFileEvent = (data) =>
-      data.name === entryFile &&
-      (data.line == null || (data.line === 1 && data.column === 1));
+    const isSyntheticFileEvent = (data) => data.name === entryFile;
     let matchedTopCasesInFile = 0;
     const unrelatedSuitesExecuted = new Set();
 
@@ -327,12 +327,16 @@ async function executeRun(exactTopTestName) {
       } else if (event.type === "test:pass") {
         if (event.data.nesting === 0 && event.data.name && !isSyntheticFileEvent(event.data)) {
           reportedFiles.add(entryFile);
-          if (event.data.skip || event.data.todo) continue;
-          if (exactTopTestName && event.data.name !== exactTopTestName) {
-            unrelatedSuitesExecuted.add(event.data.name);
-            continue;
+          if (exactTopTestName) {
+            if (event.data.name !== exactTopTestName) {
+              unrelatedSuitesExecuted.add(event.data.name);
+              continue;
+            }
+            matchedTopCasesInFile += 1;
+            totalMatchedTopCases += 1;
+            matchedFilterFiles.add(entryFile);
           }
-          if (exactTopTestName) matchedTopCasesInFile += 1;
+          if (event.data.skip || event.data.todo) continue;
           const qualifiedName = \`\${relEntryFile}::\${event.data.name}\`;
           localCases.push({
             name: qualifiedName,
@@ -348,20 +352,24 @@ async function executeRun(exactTopTestName) {
             || rawErr?.message
             || String(rawErr ?? "Test failed");
           if (isSyntheticFileEvent(event.data)) {
-            // Record EVERY file-level failure (syntax/import error, late uncaught async exception,
-            // process.exit, or SIGKILL mid-suite) — never suppress even if earlier tests passed.
+            // Record EVERY file-level failure (syntax/import error, root after() hook failure,
+            // late uncaught async exception, process.exit, or SIGKILL mid-suite) — never suppress.
             const loadMsg = \`file:\${relEntryFile}: \${errMsg}\`;
             loadErrorItems.push({ file: entryFile, message: loadMsg });
             console.log(\`[LOAD_ERROR] \${loadMsg}\`);
             continue;
           }
           reportedFiles.add(entryFile);
-          if (event.data.skip || event.data.todo) continue;
-          if (exactTopTestName && event.data.name !== exactTopTestName) {
-            unrelatedSuitesExecuted.add(event.data.name);
-            continue;
+          if (exactTopTestName) {
+            if (event.data.name !== exactTopTestName) {
+              unrelatedSuitesExecuted.add(event.data.name);
+              continue;
+            }
+            matchedTopCasesInFile += 1;
+            totalMatchedTopCases += 1;
+            matchedFilterFiles.add(entryFile);
           }
-          if (exactTopTestName) matchedTopCasesInFile += 1;
+          if (event.data.skip || event.data.todo) continue;
           const qualifiedName = \`\${relEntryFile}::\${event.data.name}\`;
           localCases.push({
             name: qualifiedName,
@@ -375,7 +383,7 @@ async function executeRun(exactTopTestName) {
     }
 
     // Reject ambiguous exact-filter execution explicitly so nested same-name collisions or
-    // duplicate top-level test names can never yield a false pass or conflated result.
+    // duplicate top-level test names (including todo/skipped duplicates) never yield a false pass.
     if (exactTopTestName && unrelatedSuitesExecuted.size > 0) {
       const suites = [...unrelatedSuitesExecuted].join(", ");
       const msg = \`file:\${relEntryFile}: Ambiguous exact filter "\${exactTopTestName}" also executed unrelated suite(s): \${suites}\`;
@@ -387,6 +395,13 @@ async function executeRun(exactTopTestName) {
       loadErrorItems.push({ file: entryFile, message: msg });
       console.log(\`[LOAD_ERROR] \${msg}\`);
     }
+  }
+
+  // Reject cross-file bare-filter duplicates so bare single-case filters cannot silently run multiple tests.
+  if (exactTopTestName && totalMatchedTopCases > 1 && matchedFilterFiles.size > 1) {
+    const msg = \`Ambiguous exact filter "\${exactTopTestName}" matched \${totalMatchedTopCases} top-level tests across \${matchedFilterFiles.size} file(s); use a file-qualified filter (<file>::<testName>)\`;
+    loadErrorItems.push({ file: "", message: msg });
+    console.log(\`[LOAD_ERROR] \${msg}\`);
   }
 
   // Detect premature exit (e.g. async/delayed process.exit(0)) where enqueued test(s) never completed

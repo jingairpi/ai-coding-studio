@@ -1135,7 +1135,120 @@ describe("packages/sandbox — execution & security isolation", () => {
     });
     expect(dupTopRes.status).toBe("ERROR");
     expect(dupTopRes.stderr).toContain("Ambiguous exact filter");
-  });
+
+    // Cross-file bare filter matching duplicate top-level names across files -> explicit ambiguity ERROR
+    const bareCrossDup = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "works",
+      workspaceFiles,
+      testFiles: [
+        { path: "tests/a.test.ts", content: 'import test from "node:test";\ntest("works", () => {});\n', readOnly: true },
+        { path: "tests/b.test.ts", content: 'import test from "node:test";\ntest("works", () => {});\n', readOnly: true },
+      ],
+    });
+    expect(bareCrossDup.status).toBe("ERROR");
+    expect(bareCrossDup.stderr).toContain("Ambiguous exact filter");
+
+    // Side-effecting describe.todo, test.todo, and dynamic t.skip() collisions -> explicit ambiguity ERROR (never false PASSED)
+    const todoNestedCollision = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/todo_col.test.ts::works",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/todo_col.test.ts",
+          content: [
+            'import test, { describe, it } from "node:test";',
+            "let ready = false;",
+            'describe.todo("group", () => { it("works", () => { ready = true; }); });',
+            'test("works", () => { if (!ready) throw new Error("broken"); });',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(todoNestedCollision.status).toBe("ERROR");
+    expect(todoNestedCollision.stderr).toContain("Ambiguous exact filter");
+
+    const todoTopCollision = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/todo_top.test.ts::works",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/todo_top.test.ts",
+          content: [
+            'import test from "node:test";',
+            "let ready = false;",
+            'test.todo("works", () => { ready = true; });',
+            'test("works", () => { if (!ready) throw new Error("broken"); });',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(todoTopCollision.status).toBe("ERROR");
+    expect(todoTopCollision.stderr).toContain("Ambiguous exact filter");
+
+    const dynSkipCollision = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/skip_col.test.ts::works",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/skip_col.test.ts",
+          content: [
+            'import test from "node:test";',
+            "let ready = false;",
+            'test("works", (t) => { ready = true; t.skip(); });',
+            'test("works", () => { if (!ready) throw new Error("broken"); });',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(dynSkipCollision.status).toBe("ERROR");
+    expect(dynSkipCollision.stderr).toContain("Ambiguous exact filter");
+
+    // Root after() hook failure MUST stay LOAD_ERROR in both unfiltered and filtered runs (no phantom case, no host path leak)
+    const rootAfterTests = [
+      {
+        path: "tests/after_fail.test.ts",
+        content: [
+          'import test, { after } from "node:test";',
+          'after(() => { throw new Error("cleanup boom"); });',
+          'test("ok", () => {});',
+        ].join("\n"),
+        readOnly: true,
+      },
+    ];
+    const rootAfterFull = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: rootAfterTests,
+    });
+    expect(rootAfterFull.status).toBe("ERROR");
+    expect(rootAfterFull.passedCount).toBe(1);
+    expect(rootAfterFull.totalCount).toBe(1);
+    expect(rootAfterFull.testCases.map((c) => c.name)).toEqual(["tests/after_fail.test.ts::ok"]);
+    expect(rootAfterFull.stderr).toContain("cleanup boom");
+
+    const rootAfterFiltered = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/after_fail.test.ts::ok",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: rootAfterTests,
+    });
+    expect(rootAfterFiltered.status).toBe("ERROR");
+    expect(rootAfterFiltered.stderr).toContain("cleanup boom");
+    expect(rootAfterFiltered.stderr).not.toContain("Ambiguous exact filter");
+  }, 45_000);
 
   it("handles native node:test filtering across CJS, .only/.describe aliases, async suites, callback (t, done), named exports, todo failures, and leading-space names", async () => {
     const noopWs = [{ path: "src/noop.ts", content: "export const ok = true;\n", readOnly: false }];
