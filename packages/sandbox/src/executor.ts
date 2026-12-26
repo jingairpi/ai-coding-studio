@@ -41,6 +41,7 @@ import type {
 
 const MAX_OUTPUT_BYTES = 65_536;
 const DEFAULT_TIMEOUT_MS = 12_000;
+const DEFAULT_GO_TIMEOUT_MS = 30_000;
 
 /**
  * Docker CLI returns 125 (daemon/run error), 126 (cannot invoke container command),
@@ -270,7 +271,10 @@ export async function executeInSandbox(
   request: SandboxExecutionRequest
 ): Promise<SandboxExecutionResult> {
   const startedAt = Date.now();
-  const timeoutMs = request.timeoutMs ?? (Number(process.env.SANDBOX_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS);
+  const timeoutMs =
+    request.timeoutMs ??
+    (Number(process.env.SANDBOX_TIMEOUT_MS) ||
+      (request.language === "go" ? DEFAULT_GO_TIMEOUT_MS : DEFAULT_TIMEOUT_MS));
   const safeFilter = sanitizeTestNameFilter(request.testNameFilter);
   const resolved = resolveMode(request.language, request.mode);
   const sandboxMode = resolved.mode;
@@ -399,13 +403,17 @@ export async function executeInSandbox(
           : request.language === "typescript"
             ? ["node", "--experimental-strip-types", "_ais_runner.mjs"]
             : resolvedGoFilter
-              ? ["go", "test", "-json", "-run", resolvedGoFilter.regex, resolvedGoFilter.pkgTarget]
-              : ["go", "test", "-json", "./..."];
+              ? ["go", "test", "-vet=off", "-json", "-run", resolvedGoFilter.regex, resolvedGoFilter.pkgTarget]
+              : ["go", "test", "-vet=off", "-json", "./..."];
 
       const uidGidFlags =
         typeof process.getuid === "function" && typeof process.getgid === "function"
           ? ["--user", `${process.getuid()}:${process.getgid()}`]
           : [];
+      const isGo = request.language === "go";
+      const dockerMem = isGo ? "512m" : "256m";
+      const dockerCpus = isGo ? "2" : "0.5";
+      const dockerPids = isGo ? "128" : "64";
 
       command = "docker";
       args = [
@@ -415,10 +423,10 @@ export async function executeInSandbox(
         dockerContainerName!,
         ...uidGidFlags,
         "--network=none",
-        "--memory=256m",
-        "--memory-swap=256m",
-        "--cpus=0.5",
-        "--pids-limit=64",
+        `--memory=${dockerMem}`,
+        `--memory-swap=${dockerMem}`,
+        `--cpus=${dockerCpus}`,
+        `--pids-limit=${dockerPids}`,
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
         "-e",
@@ -429,6 +437,7 @@ export async function executeInSandbox(
         "GOCACHE=/work/.gocache",
         "-e",
         "GOPATH=/work/.gopath",
+        ...(isGo ? ["-e", "GOMAXPROCS=2"] : []),
         ...(safeFilter && request.language !== "go"
           ? ["-e", `AIS_TEST_FILTER_JSON=${encodeFilterJson(safeFilter)}`]
           : []),
@@ -492,8 +501,8 @@ export async function executeInSandbox(
         }
         command = "go";
         args = resolvedGoFilter
-          ? ["test", "-json", "-run", resolvedGoFilter.regex, resolvedGoFilter.pkgTarget]
-          : ["test", "-json", "./..."];
+          ? ["test", "-vet=off", "-json", "-run", resolvedGoFilter.regex, resolvedGoFilter.pkgTarget]
+          : ["test", "-vet=off", "-json", "./..."];
       }
     }
 

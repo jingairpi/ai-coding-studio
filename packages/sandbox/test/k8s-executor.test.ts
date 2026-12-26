@@ -371,8 +371,13 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       const container = (mock.createdPods[0].spec.containers as Array<Record<string, unknown>>)[0];
       const cmdStr = (container.command as string[]).join(" ");
       expect(cmdStr).toContain("mkdir -p /work/.tmp");
+      expect(cmdStr).toContain("go test -vet=off -json");
       const envList = container.env as Array<{ name: string; value: string }>;
       expect(envList.find((e) => e.name === "TMPDIR")?.value).toBe("/work/.tmp");
+      expect(envList.find((e) => e.name === "GOMAXPROCS")?.value).toBe("2");
+      const resources = container.resources as { limits: { cpu: string; memory: string } };
+      expect(resources.limits.cpu).toBe("2000m");
+      expect(resources.limits.memory).toBe("512Mi");
     } finally {
       await mock.close();
     }

@@ -341,8 +341,8 @@ export async function executeInK8sPod(params: {
       : params.language === "typescript"
         ? "mkdir -p /work/.tmp && tar -xf /bundle/workspace.tar -C /work && cd /work && exec node --experimental-strip-types _ais_runner.mjs"
         : params.safeFilter
-          ? 'mkdir -p /work/.tmp && tar -xf /bundle/workspace.tar -C /work && cd /work && exec go test -json -run "$AIS_GO_RUN_REGEX" "$AIS_GO_PKG"'
-          : "mkdir -p /work/.tmp && tar -xf /bundle/workspace.tar -C /work && cd /work && exec go test -json ./...";
+          ? 'mkdir -p /work/.tmp && tar -xf /bundle/workspace.tar -C /work && cd /work && exec go test -vet=off -json -run "$AIS_GO_RUN_REGEX" "$AIS_GO_PKG"'
+          : "mkdir -p /work/.tmp && tar -xf /bundle/workspace.tar -C /work && cd /work && exec go test -vet=off -json ./...";
 
   const envVars: Array<{ name: string; value: string }> = [
     { name: "HOME", value: "/work" },
@@ -364,9 +364,12 @@ export async function executeInK8sPod(params: {
 
   // Give Go enough ephemeral storage/memory/CPU for compilation without breaking isolation
   const isGo = params.language === "go";
+  if (isGo) {
+    envVars.push({ name: "GOMAXPROCS", value: "2" });
+  }
   const workSizeLimit = isGo ? "256Mi" : "64Mi";
   const memLimit = isGo ? "512Mi" : "256Mi";
-  const cpuLimit = isGo ? "1000m" : "500m";
+  const cpuLimit = isGo ? "2000m" : "500m";
 
   let cmCreated = false;
   let podCreated = false;

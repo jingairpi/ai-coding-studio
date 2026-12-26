@@ -53,10 +53,10 @@ Each workstream contains only essential deliverables, upstream dependencies, and
   7. `docker compose config --quiet` and `kubectl kustomize deploy/k8s` — configuration and manifest rendering pass.
 
 ### 4.2 Pre-Production Live Environment Gates (Covering `Partial` Items in `03-design-verification.md`)
-- **Live Docker Compose Smoke**: Run `docker compose up --build` against an empty Postgres volume with required secrets and `AIS_SANDBOX_TMPDIR`, verify `db-init` exits `0`, log in as the bootstrapped Admin, and execute a real Python/TypeScript/Go test run inside a sibling Docker container.
-- **Live Cloud Kubernetes + PostgreSQL Smoke**: Deploy `deploy/k8s/` onto a target cluster with a `NetworkPolicy`-enforcing CNI (Calico, Cilium, GKE Dataplane, AWS VPC CNI) and PostgreSQL:
-  - Verify `04b-db-init-job.yaml` completes, `/api/health?live=1` and `/api/health` return `200`, and `05b-sandbox-gc-cronjob.yaml` succeeds.
-  - Verify `ais-sandbox` `NetworkPolicy` blocks egress (internet and cloud metadata `169.254.169.254`) from candidate Pods.
-  - Execute live Python, TypeScript, and Go single-test runs, timeout cleanup, and OOM handling in `SANDBOX_MODE=k8s`.
-  - Verify multi-replica cross-pod SSE delivery, concurrent admin role mutation serialization on PostgreSQL, and 20-concurrent-session latency against PRD §7 baselines.
-- **Additional Integration Tests**: Same-path `REVEAL_PHASE` conflict skip, concurrent save/submit interleaving, mid-evaluation resume + resubmission interleaving, live binding-reset SSE disconnect, post-`DECIDED` concurrent `409` rejection, and offline browser inspection of exported `viewer.html`.
+- **Verified Locally on Live Containers & `kind` + Cilium eBPF Cluster (see `05-verification-report.md` §3)**:
+  - Live Docker sandbox (`SANDBOX_MODE=docker`, `python:3.12-alpine`, `node:22-alpine`, `golang:1.23-alpine`): 4/4 exercises validated, `--network=none`, OOM `137 -> TIMEOUT`, exact filtering & crash handling.
+  - Live `kind` (`v1.37.0`) + Cilium eBPF CNI (`v1.20.3`) + PostgreSQL 16 (`deploy/k8s/`): `04b-db-init-job.yaml` bootstrap + idempotent re-sync, 2/2 app replicas `/api/health`, `restricted` PSS enforcement, least-privilege RBAC, Cilium `sandbox-deny-all` `NetworkPolicy` egress blocking (internet, PostgreSQL, App Service, kube-apiserver, DNS), live 3-language ephemeral Pod runs + 6-stage hidden evaluation + decision lock, OOM `137 -> TIMEOUT`, zero leaked sandbox resources, `05b-sandbox-gc-cronjob.yaml` execution, and Playwright browser smoke test.
+- **Remaining Staging / Cloud Pre-Cutover Gates**:
+  - **Live Docker Compose Smoke**: Run `docker compose up --build` against an empty Postgres volume with required secrets and `AIS_SANDBOX_TMPDIR`, verify `db-init` exits `0`, and execute a real Python/TypeScript/Go test run inside a sibling Docker container.
+  - **Multi-Node Cloud Kubernetes Staging**: Verify cloud metadata `169.254.169.254` blocking, multi-node cross-pod SSE delivery, HPA/PDB rollout behavior, Ingress TLS termination, managed PostgreSQL failover, and 20-concurrent-session latency against PRD §7 baselines.
+  - **Additional Integration Tests**: Same-path `REVEAL_PHASE` conflict skip, concurrent save/submit interleaving, mid-evaluation resume + resubmission interleaving, live binding-reset SSE disconnect, post-`DECIDED` concurrent `409` rejection, and offline browser inspection of exported `viewer.html`.
