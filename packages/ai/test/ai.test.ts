@@ -250,6 +250,59 @@ describe("packages/ai — crypto, zero-leakage prompt, streaming errors, and gro
     expect(timeoutEval.output.risks.join(" ")).not.toMatch(/large paste/i);
   });
 
+  it("reports exact hidden pass rate separately from visible pass rate in mock evaluation summary", async () => {
+    const rubric = RubricSchema.parse([
+      {
+        key: "correctness",
+        name: "Correctness",
+        description: "Passes tests",
+        weight: 100,
+        anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+      },
+    ]);
+    const res = await evaluateInterviewWithRubric(mockModel, {
+      problemTitle: "Rate Limiter",
+      problemDescriptionMd: "Implement rate limiter",
+      rubric,
+      metrics: {
+        visiblePassed: 1,
+        visibleTotal: 2,
+        visiblePassRate: 0.5,
+        visibleStatus: "FAILED",
+        hiddenApplicable: true,
+        hiddenStatus: "PASSED",
+        hiddenPassed: 4,
+        hiddenTotal: 4,
+        hiddenPassRate: 1,
+        sandboxUnavailable: false,
+        totalRuns: 2,
+        timeSpentSec: 300,
+        filesModified: 1,
+        linesAdded: 10,
+        linesRemoved: 2,
+        aiTurnsUsed: 0,
+        aiTokensUsed: 0,
+        estimatedCodingCostUsd: 0,
+        aiApplyCount: 0,
+        hunksKept: 0,
+        hunksUndone: 0,
+        planModeTurns: 0,
+        postApplyEditCount: 0,
+        largePasteCount: 0,
+        tabBlurCount: 0,
+      },
+      unifiedDiff: "--- a/a.py\n+++ b/a.py\n+1: x",
+      finalFilePaths: ["a.py"],
+      chatTranscript: [],
+      runs: [
+        { id: "run_v1", kind: "VISIBLE", status: "FAILED", passedCount: 1, totalCount: 2 },
+        { id: "run_h1", kind: "HIDDEN_EVAL", status: "PASSED", passedCount: 4, totalCount: 4 },
+      ],
+    });
+    expect(res.output.summary).toContain("50% visible");
+    expect(res.output.summary).toContain("100% hidden test pass rates");
+  });
+
   it("strips hallucinated evidence references, checks snapshot line bounds, and redacts secrets", () => {
     const check = verifyEvidenceRefs(
       [

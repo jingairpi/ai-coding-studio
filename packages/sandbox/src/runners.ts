@@ -177,17 +177,19 @@ def main():
         suite = discovered
     result = AisTestResult()
     suite.run(result)
-    all_cases = result.cases + ([] if test_filter else load_errors)
-    passed = sum(1 for c in all_cases if c["passed"])
-    total = len(all_cases)
-    for c in all_cases:
+    passed = sum(1 for c in result.cases if c["passed"])
+    total = len(result.cases)
+    for c in result.cases:
         status = "PASS" if c["passed"] else "FAIL"
         print(f"[{status}] {c['name']} ({c['durationMs']}ms)")
         if not c["passed"] and c.get("error"):
             print(c["error"].strip())
-    payload = {"passed": passed, "total": total, "cases": all_cases}
+    load_error_msgs = [f"{e['name']}: {e['error']}" for e in load_errors]
+    for msg in load_error_msgs:
+        print("[LOAD_ERROR] " + msg)
+    payload = {"passed": passed, "total": total, "cases": result.cases, "loadErrors": load_error_msgs}
     print("${marker}" + json.dumps(payload), flush=True)
-    sys.exit(0 if total > 0 and passed == total and result.wasSuccessful() and not (not test_filter and load_errors) else 1)
+    sys.exit(0 if total > 0 and passed == total and result.wasSuccessful() and not load_errors else 1)
 
 if __name__ == "__main__":
     main()
@@ -290,10 +292,16 @@ export function parseMarkerOutput(
   passed: number;
   total: number;
   cases: TestCaseResult[];
+  loadErrors?: string[];
   cleanedStdout: string;
 } | null {
   const lines = stdout.split(/\r?\n/);
-  let parsed: { passed: number; total: number; cases: TestCaseResult[] } | null = null;
+  let parsed: {
+    passed: number;
+    total: number;
+    cases: TestCaseResult[];
+    loadErrors?: string[];
+  } | null = null;
   const keptLines: string[] = [];
 
   for (const line of lines) {

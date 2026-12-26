@@ -85,6 +85,21 @@ export async function PUT(req: Request) {
         where: { sessionId: latest.id },
         select: { path: true, content: true, readOnly: true },
       });
+      // Re-validate path collision INSIDE the locked transaction against live workspace rows
+      // so concurrent creates of `util` and `util/a.ts` cannot both succeed.
+      assertCandidateCanWritePath(
+        safePath,
+        [
+          ...problemSnapshot.starterFiles,
+          ...problemSnapshot.visibleTests.map((t) => ({ ...t, readOnly: true })),
+        ],
+        problemSnapshot.hiddenTests,
+        unrevealedPhaseFiles,
+        [
+          ...allCurrentFiles.map((r) => r.path),
+          ...allPhaseFiles.map((f) => f.path),
+        ]
+      );
       const existingFile = allCurrentFiles.find((f) => f.path === safePath) ?? null;
       if (existingFile?.readOnly) {
         return { kind: "READ_ONLY" as const };
@@ -92,18 +107,21 @@ export async function PUT(req: Request) {
       if (body.createOnly && existingFile) {
         return { kind: "ALREADY_EXISTS" as const };
       }
-      const nextFileCount = existingFile ? allCurrentFiles.length : allCurrentFiles.length + 1;
+      // Count only candidate-editable (!readOnly) files toward candidate quotas so interviewer-revealed
+      // read-only phase briefs never lock a candidate out of saving existing files.
+      const editableFiles = allCurrentFiles.filter((f) => !f.readOnly);
+      const nextFileCount = existingFile ? editableFiles.length : editableFiles.length + 1;
       if (nextFileCount > MAX_WORKSPACE_FILES) {
-        return { kind: "LIMIT_EXCEEDED" as const, reason: `Workspace cannot exceed ${MAX_WORKSPACE_FILES} files.` };
+        return { kind: "LIMIT_EXCEEDED" as const, reason: `Workspace cannot exceed ${MAX_WORKSPACE_FILES} editable files.` };
       }
-      const otherBytes = allCurrentFiles
+      const otherBytes = editableFiles
         .filter((f) => f.path !== safePath)
         .reduce((acc, f) => acc + Buffer.byteLength(f.content, "utf8"), 0);
       const nextTotalBytes = otherBytes + Buffer.byteLength(body.content, "utf8");
       if (nextTotalBytes > MAX_WORKSPACE_TOTAL_BYTES) {
         return {
           kind: "LIMIT_EXCEEDED" as const,
-          reason: `Workspace total size cannot exceed ${Math.round(MAX_WORKSPACE_TOTAL_BYTES / 1000)} KB.`,
+          reason: `Workspace editable content cannot exceed ${Math.round(MAX_WORKSPACE_TOTAL_BYTES / 1000)} KB.`,
         };
       }
       const row = await tx.workspaceFile.upsert({

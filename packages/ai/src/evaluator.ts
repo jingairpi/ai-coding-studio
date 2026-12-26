@@ -406,7 +406,7 @@ function buildMockEvaluation(input: EvaluationPipelineInput): AiEvaluationOutput
     ? "N/A hidden (none applicable)"
     : metrics.hiddenTotal === 0
       ? `0% hidden (${metrics.hiddenStatus ?? "ERROR"} 0/0)`
-      : `${Math.round(effectiveRate * 100)}% hidden`;
+      : `${Math.round((effectiveHiddenRate ?? 0) * 100)}% hidden`;
 
   return {
     dimensions,

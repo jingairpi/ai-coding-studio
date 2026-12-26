@@ -1,5 +1,11 @@
 import crypto from "node:crypto";
-import { CreateSessionSchema, type CodeFile } from "@ais/shared";
+import {
+  AiPolicySnapshotSchema,
+  CreateSessionSchema,
+  ProblemSnapshotSchema,
+  RubricSchema,
+  type CodeFile,
+} from "@ais/shared";
 import { decryptSecret, encryptSecret, sha256Hex } from "@ais/ai";
 import { requireStaff } from "@/lib/auth";
 import { appendTimelineEvent } from "@/lib/event-bus";
@@ -26,6 +32,7 @@ export async function GET(req: Request) {
       codingModel: { select: { id: true, name: true, provider: true, modelId: true } },
       evaluation: {
         select: {
+          evaluationEpoch: true,
           status: true,
           aiWeightedScore: true,
           finalWeightedScore: true,
@@ -78,7 +85,8 @@ export async function GET(req: Request) {
       aiTurnsUsed: s.aiTurnsUsed,
       aiTokensUsed: s.aiTokensUsed,
       estimatedCodingCostUsd: s.estimatedCodingCostUsd,
-      evaluation: s.evaluation,
+      evaluation:
+        s.evaluation && s.evaluation.evaluationEpoch === s.evaluationEpoch ? s.evaluation : null,
       counts: s._count,
       inviteToken:
         s.status === "SCHEDULED" || s.status === "LOBBY" || s.status === "ACTIVE"
@@ -185,7 +193,7 @@ export async function POST(req: Request) {
     const inviteTokenHash = sha256Hex(rawInviteToken);
     const inviteTokenEncrypted = encryptSecret(rawInviteToken);
 
-    const problemSnapshot = {
+    const problemSnapshot = ProblemSnapshotSchema.parse({
       title: problem.title,
       slug: problem.slug,
       descriptionMd: problem.descriptionMd,
@@ -197,7 +205,8 @@ export async function POST(req: Request) {
       visibleTests,
       hiddenTests,
       hiddenPhases: JSON.parse(problem.hiddenPhasesJson || "[]"),
-    };
+    });
+    RubricSchema.parse(JSON.parse(problem.rubricJson));
 
     const freezeModel = (m: typeof codingModel) => ({
       id: m.id,
@@ -211,14 +220,14 @@ export async function POST(req: Request) {
       outputCostPer1k: m.outputCostPer1k,
     });
 
-    const aiPolicySnapshot = {
+    const aiPolicySnapshot = AiPolicySnapshotSchema.parse({
       systemPrompt: data.systemPrompt || problem.defaultSystemPrompt,
       maxTurns: data.maxAiTurns ?? problem.defaultMaxAiTurns,
       maxTokens: data.maxAiTokens ?? problem.defaultMaxAiTokens,
       allowFileContext: true,
       codingModel: freezeModel(codingModel),
       evaluatorModel: freezeModel(evaluatorModel),
-    };
+    });
 
     const durationSec = (data.durationMin ?? problem.defaultDurationMin) * 60;
 

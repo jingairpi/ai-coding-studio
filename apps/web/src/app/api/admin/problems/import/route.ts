@@ -95,7 +95,10 @@ export async function POST(req: Request) {
         defaultMaxAiTokens: existing.defaultMaxAiTokens,
       });
       const nextCanonical = canonicalizeExerciseForHash(normalized);
-      action = prevCanonical === nextCanonical ? "UNCHANGED" : "UPDATE";
+      const modelChanged =
+        explicitDefaultModelProvided &&
+        normalized.defaultCodingModelId !== existing.defaultCodingModelId;
+      action = prevCanonical === nextCanonical && !modelChanged ? "UNCHANGED" : "UPDATE";
     }
 
     const summary = {

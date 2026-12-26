@@ -575,16 +575,18 @@ export async function executeInSandbox(
       };
     }
 
+    const hasLoadErrors = (parsed.loadErrors?.length ?? 0) > 0;
     const status =
-      parsed.total === 0
+      parsed.total === 0 || (hasLoadErrors && parsed.passed === parsed.total)
         ? "ERROR"
-        : parsed.passed === parsed.total && runResult.exitCode === 0
+        : parsed.passed === parsed.total && runResult.exitCode === 0 && !hasLoadErrors
           ? "PASSED"
           : "FAILED";
     const zeroMatchNote =
       parsed.total === 0 && safeFilter
         ? `No test matched exact filter "${safeFilter}".`
         : "";
+    const loadErrText = hasLoadErrors ? parsed.loadErrors!.join("\n") : "";
 
     return {
       status,
@@ -594,7 +596,7 @@ export async function executeInSandbox(
       exitCode: runResult.exitCode,
       durationMs,
       stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
-      stderr: [zeroMatchNote, displayStderr].filter(Boolean).join("\n"),
+      stderr: [zeroMatchNote, loadErrText, displayStderr].filter(Boolean).join("\n"),
       testCases: parsed.cases,
     };
   } finally {

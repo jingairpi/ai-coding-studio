@@ -67,32 +67,37 @@ export async function buildSessionExportPacket(
       }
     : session.evaluatorModel;
 
-  const evalData = session.evaluation
+  const currentEval =
+    session.evaluation && session.evaluation.evaluationEpoch === session.evaluationEpoch
+      ? session.evaluation
+      : null;
+
+  const evalData = currentEval
     ? {
-        status: session.evaluation.status,
-        aiWeightedScore: session.evaluation.aiWeightedScore,
-        finalWeightedScore: session.evaluation.finalWeightedScore,
-        humanAiDelta: session.evaluation.humanAiDelta,
-        decision: session.evaluation.decision,
-        decisionRationale: session.evaluation.decisionRationale,
-        decidedBy: session.evaluation.decidedBy?.name ?? null,
-        decidedAt: session.evaluation.decidedAt?.toISOString() ?? null,
-        aiSummary: session.evaluation.aiSummary,
-        aiStrengths: JSON.parse(session.evaluation.aiStrengthsJson || "[]") as string[],
-        aiRisks: JSON.parse(session.evaluation.aiRisksJson || "[]") as string[],
-        openQuestionsForDebrief: JSON.parse(session.evaluation.openQuestionsJson || "[]") as string[],
-        interviewerSummary: session.evaluation.interviewerSummary,
+        status: currentEval.status,
+        aiWeightedScore: currentEval.aiWeightedScore,
+        finalWeightedScore: currentEval.finalWeightedScore,
+        humanAiDelta: currentEval.humanAiDelta,
+        decision: currentEval.decision,
+        decisionRationale: currentEval.decisionRationale,
+        decidedBy: currentEval.decidedBy?.name ?? null,
+        decidedAt: currentEval.decidedAt?.toISOString() ?? null,
+        aiSummary: currentEval.aiSummary,
+        aiStrengths: JSON.parse(currentEval.aiStrengthsJson || "[]") as string[],
+        aiRisks: JSON.parse(currentEval.aiRisksJson || "[]") as string[],
+        openQuestionsForDebrief: JSON.parse(currentEval.openQuestionsJson || "[]") as string[],
+        interviewerSummary: currentEval.interviewerSummary,
         metrics:
-          session.evaluation.status === "COMPLETED"
-            ? parseJsonWithSchema(session.evaluation.deterministicMetricsJson, DeterministicMetricsSchema)
+          currentEval.status === "COMPLETED"
+            ? parseJsonWithSchema(currentEval.deterministicMetricsJson, DeterministicMetricsSchema)
             : null,
         aiDimensions:
-          session.evaluation.status === "COMPLETED"
-            ? parseJsonWithSchema(session.evaluation.aiDimensionScoresJson, z.array(AiDimensionScoreSchema))
+          currentEval.status === "COMPLETED"
+            ? parseJsonWithSchema(currentEval.aiDimensionScoresJson, z.array(AiDimensionScoreSchema))
             : [],
-        interviewerOverrides: session.evaluation.interviewerOverridesJson
+        interviewerOverrides: currentEval.interviewerOverridesJson
           ? parseJsonWithSchema(
-              session.evaluation.interviewerOverridesJson,
+              currentEval.interviewerOverridesJson,
               z.array(InterviewerOverrideSchema)
             )
           : [],

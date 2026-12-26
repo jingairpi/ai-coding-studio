@@ -349,7 +349,7 @@ async function main() {
     }
 
     // =========================================================================
-    // SCENE 5 (~10s): INTERVIEWER — Grounded Auto-Eval (Hidden 6/6), Evidence Jump & Decision
+    // SCENE 5 (~10s): INTERVIEWER — Grounded Auto-Eval (Hidden 7/7), Evidence Jump & Decision
     // =========================================================================
     {
       const { ctx, page } = await createRecordedContext(browser, "05-interviewer-eval", interviewerStorage);
@@ -358,7 +358,7 @@ async function main() {
         timeout: 20_000,
       });
       await page.getByTestId("console-tab-evaluation").click();
-      await attachDemoOverlay(page, "INTERVIEWER", "#0284c7", "6/7 • Grounded Auto-Eval (Hidden 6/6) — Click Evidence to Jump to Code");
+      await attachDemoOverlay(page, "INTERVIEWER", "#0284c7", "6/7 • Grounded Auto-Eval (Hidden 7/7) — Click Evidence to Jump to Code");
       await pause(1600);
 
       const firstEvBtn = page.getByTestId("evidence-ref-btn").first();

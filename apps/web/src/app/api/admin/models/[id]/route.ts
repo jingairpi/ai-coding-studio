@@ -61,6 +61,23 @@ export async function PATCH(
       (data.baseUrl !== undefined && (data.baseUrl || null) !== existing.baseUrl) ||
       (data.provider !== undefined && data.provider !== existing.provider);
 
+    if (endpointChanged) {
+      const openSessionCount = await prisma.interviewSession.count({
+        where: {
+          status: { not: "DECIDED" },
+          OR: [{ codingModelId: id }, { evaluatorModelId: id }],
+        },
+      });
+      if (openSessionCount > 0) {
+        return Response.json(
+          {
+            error: `Cannot change provider or baseUrl while ${openSessionCount} open (undecided) session(s) reference this model profile. Create a new model profile instead.`,
+          },
+          { status: 409 }
+        );
+      }
+    }
+
     const updateData: Record<string, unknown> = {};
     if (data.name !== undefined) updateData.name = data.name.trim();
     if (data.provider !== undefined) updateData.provider = data.provider;

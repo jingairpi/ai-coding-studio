@@ -166,33 +166,52 @@ async function main() {
       );
     }
 
-    // 3. All-phases-revealed check (when phase-scoped hidden tests exist)
-    if (ex.hiddenPhases.length > 0 && ex.hiddenTests.length > baseHiddenTests.length) {
+    // 3. All-phases-revealed check for EVERY exercise that defines hiddenPhases
+    if (ex.hiddenPhases.length > 0) {
       const phaseFiles = ex.hiddenPhases.flatMap((ph) => ph.files);
       const phasedWorkspace = mergeFiles(
         mergeFiles(ex.starterFiles, phaseFiles),
         ex.referenceSolution
       );
-      const refAllHidden = await executeInSandbox({
+      const refPhasedVisible = await executeInSandbox({
         language: ex.language,
         workspaceFiles: phasedWorkspace,
-        testFiles: ex.hiddenTests,
+        testFiles: ex.visibleTests,
         timeoutMs: 15_000,
       });
       if (
-        refAllHidden.status !== "PASSED" ||
-        refAllHidden.totalCount === 0 ||
-        refAllHidden.passedCount !== refAllHidden.totalCount
+        refPhasedVisible.status !== "PASSED" ||
+        refPhasedVisible.totalCount === 0 ||
+        refPhasedVisible.passedCount !== refPhasedVisible.totalCount
       ) {
         console.error(
-          `  [FAIL] Reference solution failed phased hidden tests (${refAllHidden.passedCount}/${refAllHidden.totalCount}, status=${refAllHidden.status}):\n${refAllHidden.stdout}\n${refAllHidden.stderr}`
+          `  [FAIL] Reference solution failed visible tests with phases revealed (${refPhasedVisible.passedCount}/${refPhasedVisible.totalCount}, status=${refPhasedVisible.status}):\n${refPhasedVisible.stdout}\n${refPhasedVisible.stderr}`
         );
         failures += 1;
         continue;
       }
-      console.log(
-        `  [OK] Reference solution passes all-phases hidden tests (${refAllHidden.passedCount}/${refAllHidden.totalCount})`
-      );
+      if (ex.hiddenTests.length > 0) {
+        const refAllHidden = await executeInSandbox({
+          language: ex.language,
+          workspaceFiles: phasedWorkspace,
+          testFiles: ex.hiddenTests,
+          timeoutMs: 15_000,
+        });
+        if (
+          refAllHidden.status !== "PASSED" ||
+          refAllHidden.totalCount === 0 ||
+          refAllHidden.passedCount !== refAllHidden.totalCount
+        ) {
+          console.error(
+            `  [FAIL] Reference solution failed phased hidden tests (${refAllHidden.passedCount}/${refAllHidden.totalCount}, status=${refAllHidden.status}):\n${refAllHidden.stdout}\n${refAllHidden.stderr}`
+          );
+          failures += 1;
+          continue;
+        }
+        console.log(
+          `  [OK] Reference solution passes all-phases visible (${refPhasedVisible.passedCount}/${refPhasedVisible.totalCount}) + hidden (${refAllHidden.passedCount}/${refAllHidden.totalCount})`
+        );
+      }
     }
   }
 

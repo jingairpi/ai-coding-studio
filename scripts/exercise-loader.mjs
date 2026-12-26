@@ -269,6 +269,15 @@ export function validateNormalizedExercise(ex) {
 
   const phaseIds = new Set();
   for (const ph of ex.hiddenPhases) {
+    if (typeof ph.id !== "string" || ph.id.length < 1 || ph.id.length > 64) {
+      throw new Error(`Invalid hiddenPhase id "${ph.id}" in exercise "${ex.slug}" (must be 1..64 chars)`);
+    }
+    if (typeof ph.title !== "string" || ph.title.length < 1 || ph.title.length > 160) {
+      throw new Error(`Invalid hiddenPhase title for "${ph.id}" in exercise "${ex.slug}" (must be 1..160 chars)`);
+    }
+    if (!Array.isArray(ph.files) || ph.files.length === 0) {
+      throw new Error(`hiddenPhase "${ph.id}" in exercise "${ex.slug}" must include at least one file`);
+    }
     if (phaseIds.has(ph.id)) {
       throw new Error(`Duplicate hiddenPhase id "${ph.id}" in exercise "${ex.slug}"`);
     }

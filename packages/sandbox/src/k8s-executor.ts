@@ -27,6 +27,15 @@ const INFRA_WAITING_REASONS = new Set([
   "StartError",
 ]);
 
+const NODE_PRESSURE_RE = /\bnode was low on resource\b/i;
+const CONTAINER_STORAGE_LIMIT_RE =
+  /(ephemeral local storage usage exceeds|emptydir volume.*exceeds the limit|container.*ephemeral-storage.*exceeds)/i;
+
+function isCandidateStorageLimitEviction(podMessage: string): boolean {
+  if (NODE_PRESSURE_RE.test(podMessage)) return false;
+  return CONTAINER_STORAGE_LIMIT_RE.test(podMessage);
+}
+
 const INFRA_TERMINATED_REASONS = new Set([
   "StartError",
   "ContainerCannotRun",
@@ -553,8 +562,7 @@ export async function executeInK8sPod(params: {
         if (INFRA_TERMINATED_REASONS.has(terminatedReason)) {
           infraError = `Sandbox container failed to start (${terminatedReason}): ${cState?.terminated?.message || image}`;
         } else if (podReason === "Evicted") {
-          const isEphemeralStorageLimit = /ephemeral-storage|local storage/i.test(podMessage);
-          if (!isEphemeralStorageLimit) {
+          if (!isCandidateStorageLimitEviction(podMessage)) {
             infraError = `Sandbox Pod was evicted by cluster node pressure: ${podMessage || "Evicted"}`;
           }
         }
@@ -628,7 +636,7 @@ export async function executeInK8sPod(params: {
     if (
       terminatedReason === "OOMKilled" ||
       terminatedExitCode === 137 ||
-      (podReason === "Evicted" && /ephemeral-storage|local storage/i.test(podMessage))
+      (podReason === "Evicted" && isCandidateStorageLimitEviction(podMessage))
     ) {
       return {
         status: "TIMEOUT",
@@ -703,16 +711,18 @@ export async function executeInK8sPod(params: {
       };
     }
 
+    const hasLoadErrors = (parsed.loadErrors?.length ?? 0) > 0;
     const status =
-      parsed.total === 0
+      parsed.total === 0 || (hasLoadErrors && parsed.passed === parsed.total)
         ? "ERROR"
-        : parsed.passed === parsed.total && terminatedExitCode === 0
+        : parsed.passed === parsed.total && terminatedExitCode === 0 && !hasLoadErrors
           ? "PASSED"
           : "FAILED";
     const zeroMatchNote =
       parsed.total === 0 && params.safeFilter
         ? `No test matched exact filter "${params.safeFilter}".`
         : "";
+    const loadErrText = hasLoadErrors ? parsed.loadErrors!.join("\n") : "";
 
     return {
       status,
@@ -722,7 +732,7 @@ export async function executeInK8sPod(params: {
       exitCode: terminatedExitCode,
       durationMs,
       stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
-      stderr: zeroMatchNote,
+      stderr: [zeroMatchNote, loadErrText].filter(Boolean).join("\n"),
       testCases: parsed.cases,
     };
   } catch (err) {

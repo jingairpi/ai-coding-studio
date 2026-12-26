@@ -20,7 +20,7 @@ const CJK_RE = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/;
 const VENDOR_RE = new RegExp("neo" + "cloud", "i");
 const VERSION_TAG_RE = /\b(V[12](?:\.\d+)?|MVP|Iteration\s*\d+|Stage\s*[1-6]|DV-0\d)\b/;
 const PRD_TECH_RE =
-  /\b(Next\.js|Prisma|SQLite|PostgreSQL|Postgres|Docker|Kubernetes|K8s|Zod|Vitest|Playwright|Monaco|Tailwind|React|Node\.js|SSE|EventSource|HTTP|REST|JSON|JWT|HMAC|AES-256|scrypt|RBAC|SQL|multi-replica|tokenizer|cross-replica|\/api\/)\b/i;
+  /(?:\b(?:Next\.js|Prisma|SQLite|PostgreSQL|Postgres|Docker|Kubernetes|K8s|Zod|Vitest|Playwright|Monaco|Tailwind|React|Node\.js|SSE|EventSource|HTTP|REST|JSON|JWT|HMAC|AES-256|scrypt|RBAC|SQL|multi-replica|tokenizer|cross-replica)\b|\/api\/[a-z0-9_/-]*)/i;
 
 function walk(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {

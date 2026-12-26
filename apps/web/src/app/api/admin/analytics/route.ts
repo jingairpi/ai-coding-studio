@@ -158,7 +158,7 @@ export async function GET(req: Request) {
     };
     iEntry.sessionCount += 1;
 
-    if (s.evaluation) {
+    if (s.evaluation && s.evaluation.evaluationEpoch === s.evaluationEpoch) {
       const hasCompletedAi = s.evaluation.status === "COMPLETED";
       const aiScore = hasCompletedAi ? s.evaluation.aiWeightedScore : null;
       if (aiScore !== null) {

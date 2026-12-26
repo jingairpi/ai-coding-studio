@@ -254,6 +254,29 @@ export function AdminProblemsView() {
                 ]
               : [{ path: starterPath, content: starterContent, readOnly: false }];
 
+        const visibleTests =
+          existing && existing.visibleTests.length > 0
+            ? existing.visibleTests.map((f, i) =>
+                i === 0 ? { ...f, content: visibleTestContent, readOnly: true } : f
+              )
+            : [{ path: visPath, content: visibleTestContent, readOnly: true }];
+
+        const hiddenTests =
+          existing && existing.hiddenTests.length > 1
+            ? existing.hiddenTests.map((f, i) =>
+                i === 0 ? { ...f, content: hiddenTestContent, readOnly: true } : f
+              )
+            : hiddenTestContent.trim()
+              ? [
+                  {
+                    ...(existing?.hiddenTests[0] ?? {}),
+                    path: existing?.hiddenTests[0]?.path ?? hidPath,
+                    content: hiddenTestContent,
+                    readOnly: true,
+                  },
+                ]
+              : [];
+
         const res = await fetch(`/api/admin/problems/${editingProblemId}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
@@ -266,32 +289,8 @@ export function AdminProblemsView() {
             descriptionMd,
             assistantContext,
             starterFiles,
-            ...(existing && existing.visibleTests.length <= 1
-              ? {
-                  visibleTests: [
-                    {
-                      ...(existing.visibleTests[0] ?? {}),
-                      path: existing.visibleTests[0]?.path ?? visPath,
-                      content: visibleTestContent,
-                      readOnly: true,
-                    },
-                  ],
-                }
-              : {}),
-            ...(existing && existing.hiddenTests.length <= 1
-              ? {
-                  hiddenTests: hiddenTestContent.trim()
-                    ? [
-                        {
-                          ...(existing.hiddenTests[0] ?? {}),
-                          path: existing.hiddenTests[0]?.path ?? hidPath,
-                          content: hiddenTestContent,
-                          readOnly: true,
-                        },
-                      ]
-                    : [],
-                }
-              : {}),
+            visibleTests,
+            hiddenTests,
             rubric,
           }),
         });
@@ -689,6 +688,12 @@ export function AdminProblemsView() {
                 <div>
                   <label className="block font-medium text-slate-700 mb-1">
                     Visible Test Suite
+                    {editingProblemId &&
+                      problems.find((p) => p.id === editingProblemId)?.visibleTests[0]?.path && (
+                        <span className="ml-1 font-mono text-[10px] text-slate-500">
+                          ({problems.find((p) => p.id === editingProblemId)?.visibleTests[0]?.path})
+                        </span>
+                      )}
                   </label>
                   <textarea
                     rows={4}
@@ -700,6 +705,16 @@ export function AdminProblemsView() {
                 <div>
                   <label className="block font-medium text-slate-700 mb-1">
                     Hidden Test Suite (Protected)
+                    {editingProblemId &&
+                      problems.find((p) => p.id === editingProblemId)?.hiddenTests[0]?.path && (
+                        <span className="ml-1 font-mono text-[10px] text-slate-500">
+                          ({problems.find((p) => p.id === editingProblemId)?.hiddenTests[0]?.path}
+                          {(problems.find((p) => p.id === editingProblemId)?.hiddenTests.length ?? 0) > 1
+                            ? ` + ${(problems.find((p) => p.id === editingProblemId)?.hiddenTests.length ?? 1) - 1} more preserved`
+                            : ""}
+                          )
+                        </span>
+                      )}
                   </label>
                   <textarea
                     rows={4}

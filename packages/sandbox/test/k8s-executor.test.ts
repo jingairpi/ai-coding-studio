@@ -438,4 +438,58 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       await mock.close();
     }
   });
+
+  it("classifies node-pressure eviction as UNAVAILABLE and container/EmptyDir storage-limit eviction as TIMEOUT", async () => {
+    const nodePressureMock = await startMockK8sServer({
+      onPodGet: () => ({
+        body: {
+          status: {
+            phase: "Failed",
+            reason: "Evicted",
+            message: "The node was low on resource: ephemeral-storage. Container runner was using 12Mi.",
+          },
+        },
+      }),
+      onPodLogs: () => ({ body: "" }),
+    });
+    try {
+      process.env.K8S_API_URL = nodePressureMock.apiUrl;
+      const res = await executeInSandbox({
+        language: "python",
+        mode: "k8s",
+        workspaceFiles: [{ path: "solution.py", content: "pass\n", readOnly: false }],
+        testFiles: [{ path: "test_solution.py", content: "", readOnly: true }],
+      });
+      expect(res.status).toBe("UNAVAILABLE");
+      expect(res.stderr).toContain("node pressure");
+    } finally {
+      await nodePressureMock.close();
+    }
+
+    const storageLimitMock = await startMockK8sServer({
+      onPodGet: () => ({
+        body: {
+          status: {
+            phase: "Failed",
+            reason: "Evicted",
+            message: "Pod ephemeral local storage usage exceeds the total limit of containers 512Mi.",
+          },
+        },
+      }),
+      onPodLogs: () => ({ body: "writing huge file..." }),
+    });
+    try {
+      process.env.K8S_API_URL = storageLimitMock.apiUrl;
+      const res = await executeInSandbox({
+        language: "python",
+        mode: "k8s",
+        workspaceFiles: [{ path: "solution.py", content: "pass\n", readOnly: false }],
+        testFiles: [{ path: "test_solution.py", content: "", readOnly: true }],
+      });
+      expect(res.status).toBe("TIMEOUT");
+      expect(res.stderr).toContain("memory/resource limit");
+    } finally {
+      await storageLimitMock.close();
+    }
+  });
 });

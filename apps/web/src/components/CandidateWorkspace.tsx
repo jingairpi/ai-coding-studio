@@ -1345,6 +1345,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                 onChange={handleCodeChange}
                 onSelectionChange={setSelectedCode}
                 onKeepHunk={(_hunkId, nextBaseline) => {
+                  setUndoApply((prev) => (prev && prev.path === activeFile.path ? null : prev));
                   if (activeDiffEntry) {
                     void logHunkReview(activeFile.path, activeDiffEntry.messageId, "KEEP", 1);
                     setDiffBaselines((prev) => {
@@ -1362,6 +1363,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                 }}
                 onUndoHunk={(nextContent) => {
                   if (submitting) return;
+                  setUndoApply((prev) => (prev && prev.path === activeFile.path ? null : prev));
                   handleCodeChange(nextContent);
                   const t = saveTimersRef.current.get(activeFile.path);
                   if (t) {
@@ -1371,6 +1373,13 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                   void persistFile(activeFile.path, nextContent, false);
                   if (activeDiffEntry) {
                     void logHunkReview(activeFile.path, activeDiffEntry.messageId, "UNDO", 1);
+                    if (nextContent === activeDiffEntry.baseline) {
+                      setDiffBaselines((prev) => {
+                        const next = { ...prev };
+                        delete next[activeFile.path];
+                        return next;
+                      });
+                    }
                   }
                 }}
                 onKeepAllHunks={(count) => {

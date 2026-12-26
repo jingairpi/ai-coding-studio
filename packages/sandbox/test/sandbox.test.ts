@@ -487,5 +487,29 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(res.status).toBe("PASSED");
     expect(res.passedCount).toBe(1);
     expect(res.totalCount).toBe(1);
+  }, 20_000);
+
+  it("reports Python test import/syntax load failures as ERROR instead of synthetic FAILED test cases", async () => {
+    const res = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "broken.py", content: "def bad(:\n    pass\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/test_broken.py",
+          content: [
+            "import unittest",
+            "import broken",
+            "class TestBroken(unittest.TestCase):",
+            "    def test_one(self): self.assertTrue(True)",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(res.status).toBe("ERROR");
+    expect(res.passedCount).toBe(0);
+    expect(res.totalCount).toBe(0);
+    expect(res.stderr).toContain("SyntaxError");
   });
 });

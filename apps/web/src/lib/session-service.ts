@@ -58,14 +58,18 @@ export function toRuntimeModelConfig(
   model: ModelProfile,
   frozen?: FrozenModelConfig | null
 ): RuntimeModelConfig {
+  const endpointMatches =
+    !frozen ||
+    (frozen.provider === model.provider && (frozen.baseUrl ?? null) === (model.baseUrl ?? null));
   return {
     id: frozen?.id ?? model.id,
     name: frozen?.name ?? model.name,
     provider: (frozen?.provider ?? model.provider) as RuntimeModelConfig["provider"],
     modelId: frozen?.modelId ?? model.modelId,
     baseUrl: frozen ? (frozen.baseUrl ?? null) : model.baseUrl,
-    apiKeyEnvVar: model.apiKeyEnvVar,
-    encryptedApiKey: model.encryptedApiKey,
+    // Never forward live credentials from a mutated profile to a different frozen provider/baseUrl
+    apiKeyEnvVar: endpointMatches ? model.apiKeyEnvVar : null,
+    encryptedApiKey: endpointMatches ? model.encryptedApiKey : null,
     temperature: frozen?.temperature ?? model.temperature,
     maxOutputTokens: frozen?.maxOutputTokens ?? model.maxOutputTokens,
     inputCostPer1k: frozen?.inputCostPer1k ?? model.inputCostPer1k,
@@ -296,11 +300,14 @@ export async function freezeSubmissionAndCreateSnapshot(
     });
     if (!session) return false;
 
-    // For TIMED_OUT, record the authoritative deadline as submittedAt so delayed recovery never inflates duration
-    if (targetStatus === "TIMED_OUT" && session.expiresAt && session.expiresAt < now) {
+    // Resolve overdue ACTIVE sessions consistently to TIMED_OUT with authoritative deadline
+    if (session.expiresAt && session.expiresAt <= now) {
       await tx.interviewSession.update({
         where: { id: sessionId },
-        data: { submittedAt: session.expiresAt },
+        data: {
+          status: "TIMED_OUT",
+          submittedAt: session.expiresAt,
+        },
       });
     }
 
@@ -488,12 +495,16 @@ export function recoverInterruptedSessionsOnce(force = false): Promise<void> {
               evaluationEpoch: s.evaluationEpoch,
               status: "FAILED",
               errorMessage: "Evaluation was interrupted by a server restart or worker timeout. Retry or complete manually.",
+              deterministicMetricsJson: "{}",
               aiDimensionScoresJson: "[]",
               aiWeightedScore: null,
               aiSummary: "",
               aiStrengthsJson: "[]",
               aiRisksJson: "[]",
               openQuestionsJson: "[]",
+              evaluatorInputTokens: 0,
+              evaluatorOutputTokens: 0,
+              evaluatorCostUsd: 0,
               interviewerOverridesJson: null,
               finalWeightedScore: null,
               humanAiDelta: null,
@@ -559,14 +570,19 @@ export function triggerEvaluationAsync(
 ): void {
   if (activeEvaluations.has(sessionId)) return;
   activeEvaluations.add(sessionId);
+  let pipelineSucceeded = false;
   void recoverInterruptedSessionsOnce()
     .catch(() => undefined)
-    .then(() => runEvaluationPipeline(sessionId, options))
+    .then(async () => {
+      await runEvaluationPipeline(sessionId, options);
+      pipelineSucceeded = true;
+    })
     .catch((err) => {
       console.error(`[Evaluator] Failed for session ${sessionId}:`, err);
     })
     .finally(() => {
       activeEvaluations.delete(sessionId);
+      if (!pipelineSucceeded) return;
       // If session was resumed & resubmitted while the stale evaluation was still running,
       // immediately kick off evaluation for the new submission so it never stalls in SUBMITTED.
       void prisma.interviewSession
@@ -609,7 +625,28 @@ export async function runEvaluationPipeline(
       where: { id: sessionId },
       select: { evaluationEpoch: true },
     });
-    return row?.evaluationEpoch ?? null;
+    if (!row) return null;
+    // Invalidate any stale pre-decision report immediately so exports/analytics/dashboards
+    // never publish a prior epoch's score while a rerun is EVALUATING.
+    await tx.evaluationReport.updateMany({
+      where: { sessionId, decidedAt: null },
+      data: {
+        evaluationEpoch: row.evaluationEpoch,
+        status: "RUNNING",
+        errorMessage: null,
+        deterministicMetricsJson: "{}",
+        aiDimensionScoresJson: "[]",
+        aiWeightedScore: null,
+        aiSummary: "",
+        aiStrengthsJson: "[]",
+        aiRisksJson: "[]",
+        openQuestionsJson: "[]",
+        evaluatorInputTokens: 0,
+        evaluatorOutputTokens: 0,
+        evaluatorCostUsd: 0,
+      },
+    });
+    return row.evaluationEpoch;
   });
 
   if (evaluationEpoch === null) return;
@@ -812,11 +849,22 @@ export async function runEvaluationPipeline(
     let postApplyEditCount = 0;
     let largePasteCount = 0;
     let tabBlurCount = 0;
+    let hunksKept = 0;
+    let hunksUndone = 0;
 
     for (const evt of frozenTimeline) {
       if (evt.type === "AI_CODE_APPLIED") {
         aiApplyCount += 1;
         if (evt.seq < firstApplySeq) firstApplySeq = evt.seq;
+      } else if (evt.type === "AI_HUNK_REVIEWED") {
+        try {
+          const p = JSON.parse(evt.payloadJson) as { action?: string; count?: number };
+          const cnt = typeof p.count === "number" && p.count > 0 ? p.count : 1;
+          if (p.action === "KEEP") hunksKept += cnt;
+          else if (p.action === "UNDO") hunksUndone += cnt;
+        } catch {
+          // ignore
+        }
       } else if (evt.type === "FILE_SAVED" && evt.seq > firstApplySeq) {
         postApplyEditCount += 1;
       } else if (evt.type === "INTEGRITY_SIGNAL") {
@@ -835,10 +883,9 @@ export async function runEvaluationPipeline(
         ? Math.max(0, Math.round((session.submittedAt.getTime() - session.startedAt.getTime()) / 1000))
         : 0;
 
-    const hunksKept = frozenMessages.reduce((acc, m) => acc + (m.hunksKept || 0), 0);
-    const hunksUndone = frozenMessages.reduce((acc, m) => acc + (m.hunksUndone || 0), 0);
-    const planModeTurns = frozenMessages.filter((m) => m.role === "USER" && m.planMode).length;
-    const frozenAiTurnsUsed = frozenMessages.filter((m) => m.role === "USER").length;
+    // Count completed turns (ASSISTANT responses) so refunded failed prompts never inflate AI turn counts
+    const planModeTurns = frozenMessages.filter((m) => m.role === "ASSISTANT" && m.planMode).length;
+    const frozenAiTurnsUsed = frozenMessages.filter((m) => m.role === "ASSISTANT").length;
     const frozenAiTokensUsed = frozenMessages.reduce(
       (acc, m) => acc + (m.inputTokens || 0) + (m.outputTokens || 0),
       0
