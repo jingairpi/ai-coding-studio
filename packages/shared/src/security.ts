@@ -10,7 +10,7 @@ const RESERVED_FILENAMES = new Set([
 const RESERVED_TOP_SEGMENTS = new Set([".tmp", ".gocache", ".gopath"]);
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
-const TEST_FILTER_RE = /^[^\x00-\x1f\x7f;|&`$]{1,320}$/;
+const TEST_FILTER_RE = /^[^\x00-\x1f\x7f;|&`$]{1,1024}$/;
 const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
 const MAX_LOGO_DATA_URI_BYTES = 262_144;
 

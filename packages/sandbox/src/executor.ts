@@ -16,6 +16,7 @@ import {
   createBoundedOutputCapture,
   matchesGoTestFilter,
   matchesGoTestParentFilter,
+  matchesStructuredTestFilter,
   parseGoTestFilter,
   parseGoTestJsonOutput,
   parseMarkerOutput,
@@ -26,6 +27,7 @@ export {
   buildGoExactTestRegex,
   matchesGoTestFilter,
   matchesGoTestParentFilter,
+  matchesStructuredTestFilter,
   parseGoTestFilter,
   resolveAllowedGoPackages,
 };
@@ -82,7 +84,7 @@ function buildSanitizedEnv(workDir: string, testNameFilter?: string): Record<str
     GOPATH: path.join(workDir, ".gopath"),
     PYTHONDONTWRITEBYTECODE: "1",
     NODE_NO_WARNINGS: "1",
-    ...(testNameFilter ? { AIS_TEST_FILTER: testNameFilter } : {}),
+    ...(testNameFilter ? { AIS_TEST_FILTER_JSON: JSON.stringify(testNameFilter) } : {}),
   };
 }
 
@@ -426,7 +428,9 @@ export async function executeInSandbox(
         "GOCACHE=/work/.gocache",
         "-e",
         "GOPATH=/work/.gopath",
-        ...(safeFilter ? ["-e", `AIS_TEST_FILTER=${safeFilter}`] : []),
+        ...(safeFilter && request.language !== "go"
+          ? ["-e", `AIS_TEST_FILTER_JSON=${JSON.stringify(safeFilter)}`]
+          : []),
         "-v",
         `${workDir}:/work:rw`,
         "-w",
@@ -665,8 +669,21 @@ export async function executeInSandbox(
     }
 
     const hasLoadErrors = (parsed.loadErrors?.length ?? 0) > 0;
+    const filterMismatch = Boolean(
+      safeFilter &&
+        parsed.total > 0 &&
+        (parsed.cases.length === 0 ||
+          parsed.cases.some(
+            (c) =>
+              !matchesStructuredTestFilter(
+                request.language as "python" | "typescript",
+                c.name,
+                safeFilter
+              )
+          ))
+    );
     const status =
-      parsed.total === 0 || hasLoadErrors
+      parsed.total === 0 || hasLoadErrors || filterMismatch
         ? "ERROR"
         : parsed.passed === parsed.total && runResult.exitCode === 0
           ? "PASSED"
@@ -675,6 +692,9 @@ export async function executeInSandbox(
       parsed.total === 0 && safeFilter
         ? `No test matched exact filter "${safeFilter}".`
         : "";
+    const mismatchNote = filterMismatch
+      ? `Filtered test run returned case identifier(s) that did not match exact filter "${safeFilter}".`
+      : "";
     const loadErrText = hasLoadErrors ? parsed.loadErrors!.join("\n") : "";
     const truncatedCasesNote =
       (parsed.truncatedCases ?? 0) > 0
@@ -689,7 +709,7 @@ export async function executeInSandbox(
       exitCode: runResult.exitCode,
       durationMs,
       stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
-      stderr: [zeroMatchNote, loadErrText, truncatedCasesNote, displayStderr]
+      stderr: [zeroMatchNote, mismatchNote, loadErrText, truncatedCasesNote, displayStderr]
         .filter(Boolean)
         .join("\n"),
       testCases: parsed.cases,

@@ -1805,6 +1805,104 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(pySurrogateRes.passedCount).toBe(1);
     expect(pySurrogateRes.totalCount).toBe(2);
 
+    // Lossless exact single-test reruns for unpaired surrogates, trailing spaces, and long (>320 char) valid IDs
+    const pyCollisionFiles = [{ path: "app.py", content: "x = 1\n", readOnly: false }];
+    const pyCollisionTests = [
+      {
+        path: `tests/${"d".repeat(64)}/test_exact_id.py`,
+        content: [
+          "import unittest",
+          "class T(unittest.TestCase): pass",
+          'setattr(T, "test_value\\ud800", lambda self: self.fail("only failure"))',
+          'setattr(T, "test_value\\ufffd", lambda self: None)',
+          'setattr(T, "test_space ", lambda self: self.fail("space failure"))',
+          'setattr(T, "test_space", lambda self: None)',
+          'setattr(T, "test_" + "q" * 240, lambda self: self.fail("long failure"))',
+        ].join("\n"),
+        readOnly: true,
+      },
+    ];
+    const pyCollFull = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: pyCollisionFiles,
+      testFiles: pyCollisionTests,
+    });
+    expect(pyCollFull.status).toBe("FAILED");
+    expect(pyCollFull.passedCount).toBe(2);
+    expect(pyCollFull.totalCount).toBe(5);
+    const pySurrId = pyCollFull.testCases.find((c) => c.name.endsWith("test_value\ud800"))!.name;
+    const pySpaceId = pyCollFull.testCases.find((c) => c.name.endsWith("test_space "))!.name;
+    const pyLongId = pyCollFull.testCases.find((c) => c.name.includes("q".repeat(240)))!.name;
+    expect(pyLongId.length).toBeGreaterThan(320);
+
+    for (const [id, msg] of [
+      [pySurrId, "only failure"],
+      [pySpaceId, "space failure"],
+      [pyLongId, "long failure"],
+    ] as const) {
+      const rr = await executeInSandbox({
+        language: "python",
+        mode: "local-fallback",
+        workspaceFiles: pyCollisionFiles,
+        testFiles: pyCollisionTests,
+        testNameFilter: id,
+      });
+      expect(rr.status).toBe("FAILED");
+      expect(rr.passedCount).toBe(0);
+      expect(rr.totalCount).toBe(1);
+      expect(rr.testCases[0].name).toBe(id);
+      expect(rr.testCases[0].error).toContain(msg);
+    }
+
+    const nodeCollisionFiles = [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }];
+    const nodeCollisionTests = [
+      {
+        path: `tests/${"d".repeat(64)}/exact_id.test.ts`,
+        content: [
+          'import test from "node:test";',
+          'test("test_value\\uD800", () => { throw new Error("node surr failure"); });',
+          'test("test_value\\uFFFD", () => {});',
+          'test("test_space ", () => { throw new Error("node space failure"); });',
+          'test("test_space", () => {});',
+          'test("q".repeat(245), () => { throw new Error("node long failure"); });',
+        ].join("\n"),
+        readOnly: true,
+      },
+    ];
+    const nodeCollFull = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: nodeCollisionFiles,
+      testFiles: nodeCollisionTests,
+    });
+    expect(nodeCollFull.status).toBe("FAILED");
+    expect(nodeCollFull.passedCount).toBe(2);
+    expect(nodeCollFull.totalCount).toBe(5);
+    const nodeSurrId = nodeCollFull.testCases.find((c) => c.name.endsWith("test_value\ud800"))!.name;
+    const nodeSpaceId = nodeCollFull.testCases.find((c) => c.name.endsWith("test_space "))!.name;
+    const nodeLongId = nodeCollFull.testCases.find((c) => c.name.includes("q".repeat(245)))!.name;
+    expect(nodeLongId.length).toBeGreaterThan(320);
+
+    for (const [id, msg] of [
+      [nodeSurrId, "node surr failure"],
+      [nodeSpaceId, "node space failure"],
+      [nodeLongId, "node long failure"],
+    ] as const) {
+      const rr = await executeInSandbox({
+        language: "typescript",
+        mode: "local-fallback",
+        workspaceFiles: nodeCollisionFiles,
+        testFiles: nodeCollisionTests,
+        testNameFilter: id,
+      });
+      expect(rr.status).toBe("FAILED");
+      expect(rr.passedCount).toBe(0);
+      expect(rr.totalCount).toBe(1);
+      expect(rr.testCases[0].name).toBe(id);
+      expect(rr.testCases[0].error).toContain(msg);
+    }
+
     // Marker sideband survives >2.1 MB post-marker shutdown noise across 8 B / 16 KiB / 64 KiB chunks
     const postNoiseBuf = Buffer.from(
       "x".repeat(70_000) +

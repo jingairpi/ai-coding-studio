@@ -1008,5 +1008,46 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
     } finally {
       await protoMock.close();
     }
+
+    // K8s Pod env transports Python/TS filters losslessly via ASCII AIS_TEST_FILTER_JSON and fails closed on mismatched returned case IDs
+    const mismatchMock = await startMockK8sServer({
+      onPodGet: () => ({
+        body: {
+          status: {
+            phase: "Succeeded",
+            containerStatuses: [{ state: { terminated: { exitCode: 0 } } }],
+          },
+        },
+      }),
+      onPodLogs: (_podName, marker) => ({
+        body: `${marker}${JSON.stringify({
+          passed: 1,
+          total: 1,
+          cases: [{ name: "_ais_test_0_test_a_py.T.test_value\ufffd", passed: true, durationMs: 1 }],
+          loadErrors: [],
+        })}\n`,
+      }),
+    });
+    try {
+      process.env.K8S_API_URL = mismatchMock.apiUrl;
+      const requestedId = "_ais_test_0_test_a_py.T.test_value\ud800";
+      const mismatchRes = await executeInSandbox({
+        language: "python",
+        mode: "k8s",
+        testNameFilter: requestedId,
+        workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
+        testFiles: [{ path: "tests/test_a.py", content: "import unittest\n", readOnly: true }],
+      });
+      expect(mismatchRes.status).toBe("ERROR");
+      expect(mismatchRes.stderr).toContain("did not match exact filter");
+      const container = (mismatchMock.createdPods[0].spec.containers as Array<Record<string, unknown>>)[0];
+      const envList = container.env as Array<{ name: string; value: string }>;
+      const filterJsonEnv = envList.find((e) => e.name === "AIS_TEST_FILTER_JSON");
+      expect(filterJsonEnv?.value).toBe(JSON.stringify(requestedId));
+      expect(/^[\x20-\x7e]+$/.test(filterJsonEnv?.value ?? "")).toBe(true);
+      expect(envList.find((e) => e.name === "AIS_TEST_FILTER")).toBeUndefined();
+    } finally {
+      await mismatchMock.close();
+    }
   });
 });

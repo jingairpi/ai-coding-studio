@@ -161,7 +161,15 @@ def main():
     else:
         target_dir = "tests" if os.path.isdir("tests") else "."
         discovered = loader.discover(start_dir=target_dir, pattern="test_*.py")
-    test_filter = os.environ.get("AIS_TEST_FILTER", "").strip()
+    raw_filter_json = os.environ.get("AIS_TEST_FILTER_JSON")
+    if raw_filter_json is not None:
+        try:
+            raw_filter = json.loads(raw_filter_json)
+        except Exception:
+            raw_filter = ""
+    else:
+        raw_filter = os.environ.get("AIS_TEST_FILTER", "")
+    test_filter = raw_filter if isinstance(raw_filter, str) and raw_filter.strip() else ""
     if test_filter:
         all_tests = list(_flatten_tests(discovered))
         exact_full = [t for t in all_tests if t.id() == test_filter]
@@ -291,7 +299,12 @@ const files = EXPLICIT_TEST_FILES.length > 0
     })
   : collectTestFiles(path.join(process.cwd(), "tests"));
 const toRelPosix = (f) => path.relative(process.cwd(), f).split(path.sep).join("/");
-const rawEnv = process.env.AIS_TEST_FILTER || "";
+const rawEnv = (() => {
+  if (process.env.AIS_TEST_FILTER_JSON) {
+    try { const v = JSON.parse(process.env.AIS_TEST_FILTER_JSON); return typeof v === "string" ? v : ""; } catch { return ""; }
+  }
+  return process.env.AIS_TEST_FILTER || "";
+})();
 const rawFilter = rawEnv.trim().length > 0 ? rawEnv : "";
 const sepIdx = rawFilter.indexOf("::");
 const hasFileFilter = sepIdx > 0;
@@ -308,7 +321,7 @@ const missingTargetFiles = invalidEmptyQualified
   : hasFileFilter
     ? missingExplicitFiles.filter((f) => toRelPosix(f) === filterFileRel)
     : missingExplicitFiles;
-const escapeRe = (s) => s.replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&");
+const escapeRe = (s) => s.replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&").replace(/[\\uD800-\\uDFFF]/g, (c) => "\\\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 const EXIT_TOKEN = ${JSON.stringify(`${marker}FORCED_EXIT:`)};
 const EXIT_PRELOAD = "data:text/javascript," + encodeURIComponent(
   'import fs from "node:fs"; const _aisOrigExit = process.exit.bind(process); process.exit = function(code) { try { fs.writeSync(2, "\\\\n" + ' +
@@ -545,6 +558,23 @@ process.exitCode = total > 0 && passed === total && effectiveLoadErrors.length =
 }
 
 export const NODE_RUNNER_SCRIPT = buildNodeRunnerScript(RESULT_MARKER);
+
+export function matchesStructuredTestFilter(
+  language: "python" | "typescript",
+  caseName: string,
+  filter: string
+): boolean {
+  if (language === "python") {
+    return caseName === filter || caseName.endsWith(`.${filter}`);
+  }
+  const sepIdx = filter.indexOf("::");
+  if (sepIdx > 0) {
+    const fileRel = filter.slice(0, sepIdx).trim().replace(/\\/g, "/");
+    const testName = filter.slice(sepIdx + 2);
+    return caseName === `${fileRel}::${testName}`;
+  }
+  return caseName.endsWith(`::${filter}`);
+}
 
 export function parseMarkerOutput(
   stdout: string,

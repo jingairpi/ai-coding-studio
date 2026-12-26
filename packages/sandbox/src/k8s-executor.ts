@@ -7,6 +7,7 @@ import {
   createBoundedOutputCapture,
   matchesGoTestFilter,
   matchesGoTestParentFilter,
+  matchesStructuredTestFilter,
   parseGoTestFilter,
   parseGoTestJsonOutput,
   parseMarkerOutput,
@@ -350,8 +351,8 @@ export async function executeInK8sPod(params: {
     { name: "PYTHONDONTWRITEBYTECODE", value: "1" },
     { name: "NODE_NO_WARNINGS", value: "1" },
   ];
-  if (params.safeFilter) {
-    envVars.push({ name: "AIS_TEST_FILTER", value: params.safeFilter });
+  if (params.safeFilter && params.language !== "go") {
+    envVars.push({ name: "AIS_TEST_FILTER_JSON", value: JSON.stringify(params.safeFilter) });
   }
   if (params.goRegex) {
     envVars.push({ name: "AIS_GO_RUN_REGEX", value: params.goRegex });
@@ -786,8 +787,21 @@ export async function executeInK8sPod(params: {
     }
 
     const hasLoadErrors = (parsed.loadErrors?.length ?? 0) > 0;
+    const filterMismatch = Boolean(
+      params.safeFilter &&
+        parsed.total > 0 &&
+        (parsed.cases.length === 0 ||
+          parsed.cases.some(
+            (c) =>
+              !matchesStructuredTestFilter(
+                params.language as "python" | "typescript",
+                c.name,
+                params.safeFilter!
+              )
+          ))
+    );
     const status =
-      parsed.total === 0 || hasLoadErrors
+      parsed.total === 0 || hasLoadErrors || filterMismatch
         ? "ERROR"
         : parsed.passed === parsed.total && terminatedExitCode === 0
           ? "PASSED"
@@ -796,6 +810,9 @@ export async function executeInK8sPod(params: {
       parsed.total === 0 && params.safeFilter
         ? `No test matched exact filter "${params.safeFilter}".`
         : "";
+    const mismatchNote = filterMismatch
+      ? `Filtered test run returned case identifier(s) that did not match exact filter "${params.safeFilter}".`
+      : "";
     const loadErrText = hasLoadErrors ? parsed.loadErrors!.join("\n") : "";
     const truncatedCasesNote =
       (parsed.truncatedCases ?? 0) > 0
@@ -810,7 +827,9 @@ export async function executeInK8sPod(params: {
       exitCode: terminatedExitCode,
       durationMs,
       stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
-      stderr: [zeroMatchNote, loadErrText, truncatedCasesNote].filter(Boolean).join("\n"),
+      stderr: [zeroMatchNote, mismatchNote, loadErrText, truncatedCasesNote]
+        .filter(Boolean)
+        .join("\n"),
       testCases: parsed.cases,
     };
   } catch (err) {

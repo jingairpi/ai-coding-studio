@@ -263,6 +263,10 @@ describe("packages/shared — workspace diff", () => {
       "tests/a.test.ts::doesn't crash? 50% <anonymous>"
     );
     expect(sanitizeTestNameFilter("tests/a.test.ts:: works")).toBe("tests/a.test.ts:: works");
+    const longValidFilter = `tests/${"a".repeat(64)}/test_many_names.py::${"b".repeat(250)}`;
+    expect(longValidFilter.length).toBeGreaterThan(320);
+    expect(sanitizeTestNameFilter(longValidFilter)).toBe(longValidFilter);
+    expect(() => sanitizeTestNameFilter("x".repeat(1025))).toThrow();
     expect(() => sanitizeTestNameFilter("test; rm -rf /")).toThrow();
     expect(() => sanitizeTestNameFilter("test && whoami")).toThrow();
     expect(validateLogoUrl("https://example.com/logo.png")).toBe("https://example.com/logo.png");
