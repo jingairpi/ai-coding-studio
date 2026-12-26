@@ -1476,6 +1476,50 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(emptyNestedFiltered.status).toBe("ERROR");
     expect(emptyNestedFiltered.totalCount).toBe(0);
 
+    // Empty top-level suite MUST return ERROR 0/0 (and award 0 credit alongside a failing sibling)
+    const emptyTopFiles = [
+      {
+        path: "tests/empty_top.test.ts",
+        content: 'import { describe } from "node:test";\ndescribe("S", () => {});\n',
+        readOnly: true,
+      },
+    ];
+    const emptyTopUnfiltered = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: emptyTopFiles,
+    });
+    expect(emptyTopUnfiltered.status).toBe("ERROR");
+    expect(emptyTopUnfiltered.totalCount).toBe(0);
+
+    const emptyTopFiltered = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/empty_top.test.ts::S",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: emptyTopFiles,
+    });
+    expect(emptyTopFiltered.status).toBe("ERROR");
+    expect(emptyTopFiltered.totalCount).toBe(0);
+
+    const emptyTopMixedFail = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/empty_top_mix.test.ts",
+          content:
+            'import test, { describe } from "node:test";\ndescribe("S", () => {});\ntest("bad", () => { throw new Error("fail"); });\n',
+          readOnly: true,
+        },
+      ],
+    });
+    expect(emptyTopMixedFail.status).toBe("FAILED");
+    expect(emptyTopMixedFail.passedCount).toBe(0);
+    expect(emptyTopMixedFail.totalCount).toBe(1);
+
     // Root after() registered through helper module MUST report LOAD_ERROR (no phantom case, no false ambiguity)
     const helperAfterWs = [
       {
@@ -1514,32 +1558,63 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(helperAfterFiltered.stderr).toContain("helper cleanup boom");
     expect(helperAfterFiltered.stderr).not.toContain("Ambiguous exact filter");
 
-    // Byte-bounded rolling tail retains a 600 KB Python result marker across >2 MiB stdout at 16 KiB and 64 KiB chunks
-    const hugeMarkerPayload =
-      "x".repeat(1_700_000) +
-      "\n" +
+    // Ring-buffer rolling tail is bit-for-bit chunk-size-independent (exact 1 MiB marker boundary + tiny 8-byte chunks O(1))
+    const exact1MiBPrefix =
       RESULT_MARKER +
-      JSON.stringify({
-        passed: 1,
-        total: 2,
-        cases: [
-          { name: "T.test_ok", passed: true, durationMs: 1 },
-          { name: "T.test_big", passed: false, durationMs: 2, error: "e".repeat(600_000) },
-        ],
-      }) +
-      "\n";
-    const hugeBuf = Buffer.from(hugeMarkerPayload, "utf8");
+      '{"passed":1,"total":2,"cases":[{"name":"T.ok","passed":true,"durationMs":1},{"name":"T.big","passed":false,"durationMs":2,"error":"';
+    const exact1MiBSuffix = '"}]}\n';
+    const padLen = 1024 * 1024 - Buffer.byteLength(exact1MiBPrefix + exact1MiBSuffix, "utf8");
+    const exact1MiBMarker = exact1MiBPrefix + "e".repeat(padLen) + exact1MiBSuffix;
+    expect(Buffer.byteLength(exact1MiBMarker, "utf8")).toBe(1024 * 1024);
+    const hugeBuf = Buffer.from("x".repeat(2_113_535) + "\n" + exact1MiBMarker, "utf8");
+    let baselineCapture = "";
     for (const chunkSize of [16 * 1024, 64 * 1024]) {
       const cap = createBoundedOutputCapture();
       for (let off = 0; off < hugeBuf.length; off += chunkSize) {
         cap.push(hugeBuf.subarray(off, Math.min(off + chunkSize, hugeBuf.length)));
       }
       expect(cap.isTruncated()).toBe(true);
-      const parsed = parseMarkerOutput(cap.toString(), RESULT_MARKER);
+      const out = cap.toString();
+      if (!baselineCapture) baselineCapture = out;
+      expect(out).toBe(baselineCapture);
+      const parsed = parseMarkerOutput(out, RESULT_MARKER);
       expect(parsed).not.toBeNull();
       expect(parsed?.passed).toBe(1);
       expect(parsed?.total).toBe(2);
     }
+
+    // Tiny 8-byte chunks over 2.5 MiB must complete in O(1) per push without event-loop stall
+    const tinyStart = Date.now();
+    const tinyCap = createBoundedOutputCapture();
+    const eightBytes = Buffer.from("yyyyyyyy");
+    for (let i = 0; i < 320_000; i++) {
+      tinyCap.push(eightBytes);
+    }
+    const tinyElapsedMs = Date.now() - tinyStart;
+    expect(tinyCap.isTruncated()).toBe(true);
+    expect(tinyElapsedMs).toBeLessThan(2_000);
+
+    // Oversized Python failure (>1 MB assertion message + >1 MB stdout) stays cleanly FAILED 1/2 (never clipped)
+    const hugePyRes = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/test_huge.py",
+          content: [
+            "import unittest",
+            "class T(unittest.TestCase):",
+            "    def test_ok(self): pass",
+            '    def test_bad(self): print("x" * 1_180_000); self.fail("e" * 1_060_000)',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(hugePyRes.status).toBe("FAILED");
+    expect(hugePyRes.passedCount).toBe(1);
+    expect(hugePyRes.totalCount).toBe(2);
 
     // Suite with at least one real passing child alongside skipped/todo children still reports PASSED 1/1
     const suiteMixedActive = await executeInSandbox({

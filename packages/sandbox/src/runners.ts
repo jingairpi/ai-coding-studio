@@ -183,8 +183,16 @@ def main():
         status = "PASS" if c["passed"] else "FAIL"
         print(f"[{status}] {c['name']} ({c['durationMs']}ms)")
         if not c["passed"] and c.get("error"):
-            print(c["error"].strip())
-    load_error_msgs = [f"{e['name']}: {e['error']}" for e in load_errors]
+            err_text = c["error"].strip()
+            print(err_text)
+            if len(err_text) > 65536:
+                c["error"] = err_text[:65536] + "\\n... [error truncated]"
+    load_error_msgs = [
+        (f"{e['name']}: {e['error']}"[:8192] + "... [error truncated]")
+        if len(f"{e['name']}: {e['error']}") > 8192
+        else f"{e['name']}: {e['error']}"
+        for e in load_errors
+    ]
     effective_load_errors = [] if (test_filter and total > 0) else load_error_msgs
     for msg in effective_load_errors:
         print("[LOAD_ERROR] " + msg)
@@ -315,7 +323,7 @@ async function executeRun(exactTopTestName) {
     const isSyntheticFail = (data, errMsg) => {
       if (!userTestEnqueued) return true;
       const err = data.details?.error;
-      if (err?.failureType === "hookFailed" && !data.details?.type) return true;
+      if (err?.failureType === "hookFailed" && !data.details?.type && (!data.file || data.name === data.file)) return true;
       const isEntry = data.name === entryFile || data.name === realEntryFile;
       if (!isEntry || data.details?.type === "suite") return false;
       if (data.entryFile) return false;
@@ -386,7 +394,7 @@ async function executeRun(exactTopTestName) {
               matchedFilterFiles.add(entryFile);
             }
             const allExcludedSuite = Boolean(
-              d.details?.type === "suite" && topStats && topStats.total > 0 && topStats.active === 0
+              d.details?.type === "suite" && (!topStats || topStats.active === 0)
             );
             if (isSkippedOrTodo(d) || allExcludedSuite) continue;
             const qName = \`\${relEntryFile}::\${d.name}\`;
@@ -418,13 +426,14 @@ async function executeRun(exactTopTestName) {
             }
             if (isSkippedOrTodo(d)) continue;
             const qName = \`\${relEntryFile}::\${d.name}\`;
+            const boundedErr = errMsg.length > 65536 ? errMsg.slice(0, 65536) + "\\n... [error truncated]" : errMsg;
             localCases.push({
               name: qName,
               passed: false,
               durationMs: Math.round((d.details?.duration_ms ?? 0) * 100) / 100,
-              error: errMsg,
+              error: boundedErr,
             });
-            console.log(\`[FAIL] \${qName}: \${errMsg}\`);
+            console.log(\`[FAIL] \${qName}: \${boundedErr}\`);
           }
         }
       }
@@ -665,7 +674,9 @@ export function parseGoTestJsonOutput(stdout: string): {
   // package diagnostic can never suppress a subsequent genuine test-level unrecovered panic.
   const pkgLevelPanicByPkg = new Map<string, string>();
   const testLevelPanicByPkg = new Map<string, { test: string; message: string }>();
-  const buildFailedPackages = new Set<string>();
+  const structuredBuildFailedPackages = new Set<string>();
+  const textualBuildFailedPackages = new Set<string>();
+  const runtimeFailedPackages = new Set<string>();
   const rawCases: Array<TestCaseResult & { _pkg: string }> = [];
   const loadErrorItems: Array<{ pkg: string; message: string; isBuildFail: boolean }> = [];
   const prettyLines: string[] = [];
@@ -673,7 +684,7 @@ export function parseGoTestJsonOutput(stdout: string): {
   const GO_PANIC_RE = /(?:^|\n)\s*(?:panic:|fatal error:)/;
   const GO_STACK_RE = /(?:^|\n)\s*goroutine\s+\d+\s+\[/;
   const GO_EXIT2_RE = /(?:^|\n)\s*exit status 2\s*(?:\n|$)/;
-  const GO_BUILD_SUMMARY_RE = /^FAIL\t[^\s]+\s+\[(?:build|setup) failed\]$/;
+  const GO_TIMED_FAIL_RE = /^FAIL\t[^\s]+\t\d/;
 
   const pushLoadError = (pkg: string, message: string, isBuildFail = false) => {
     if (!loadErrorItems.some((e) => e.pkg === pkg && e.message === message)) {
@@ -701,7 +712,7 @@ export function parseGoTestJsonOutput(stdout: string): {
         arr.push(evt.Output.trimEnd());
         packageBuildOutput.set(pkgKey, arr);
       } else if (evt.Action === "build-fail") {
-        if (pkgKey) buildFailedPackages.add(pkgKey);
+        if (pkgKey) structuredBuildFailedPackages.add(pkgKey);
         const detail = packageBuildOutput.get(pkgKey)?.join("\n") || "build failed";
         pushLoadError(pkgKey, `build:${pkgKey || "package"}: ${detail}`, true);
       } else if (!evt.Test && evt.Action === "pass" && pkgKey) {
@@ -711,29 +722,44 @@ export function parseGoTestJsonOutput(stdout: string): {
         const arr = packageBuildOutput.get(pkgKey) ?? [];
         arr.push(evt.Output.trimEnd());
         packageBuildOutput.set(pkgKey, arr);
+        const trimmedOut = evt.Output.trim();
         // Go's testing.M.Run() prints bare "FAIL\n" / "PASS\n" ONLY when the test binary finishes
         // running all scheduled tests normally (never emitted when an unrecovered panic crashes the binary).
-        if (evt.Output.trim() === "FAIL" || evt.Output.trim() === "PASS") {
+        if (trimmedOut === "FAIL" || trimmedOut === "PASS") {
           pkgCompletedNormally.add(pkgKey);
         }
-        if (GO_BUILD_SUMMARY_RE.test(evt.Output.trim())) {
-          buildFailedPackages.add(pkgKey);
+        if (
+          trimmedOut === `FAIL\t${pkgKey} [build failed]` ||
+          trimmedOut === `FAIL\t${pkgKey} [setup failed]`
+        ) {
+          textualBuildFailedPackages.add(pkgKey);
+        }
+        if (GO_TIMED_FAIL_RE.test(trimmedOut)) {
+          runtimeFailedPackages.add(pkgKey);
         }
         if (GO_EXIT2_RE.test(evt.Output)) {
           pkgAbnormalExit.add(pkgKey);
+          runtimeFailedPackages.add(pkgKey);
         }
         if (GO_PANIC_RE.test(evt.Output) && !pkgLevelPanicByPkg.has(pkgKey)) {
-          pkgLevelPanicByPkg.set(pkgKey, `panic:${pkgKey}: ${evt.Output.trim()}`);
+          pkgLevelPanicByPkg.set(pkgKey, `panic:${pkgKey}: ${trimmedOut}`);
         }
       } else if (!evt.Test && evt.Action === "fail" && pkgKey) {
         const pkgFailedTests = failedTestsByPackage.get(pkgKey) ?? 0;
         const pkgLogs = (packageBuildOutput.get(pkgKey) ?? []).join("\n");
+        if (typeof evt.Elapsed === "number" && evt.Elapsed > 0) {
+          runtimeFailedPackages.add(pkgKey);
+        }
         // Package failed without any individual test failing -> build/setup failure or uncaught
         // runtime crash/panic/fatal error in a goroutine or TestMain.
         if (pkgFailedTests === 0) {
           if (!loadErrorItems.some((e) => e.pkg === pkgKey)) {
             const isBuildFail =
-              buildFailedPackages.has(pkgKey) && !GO_PANIC_RE.test(pkgLogs);
+              structuredBuildFailedPackages.has(pkgKey) ||
+              (textualBuildFailedPackages.has(pkgKey) &&
+                !runtimeFailedPackages.has(pkgKey) &&
+                !pkgAbnormalExit.has(pkgKey) &&
+                !GO_PANIC_RE.test(pkgLogs));
             pushLoadError(
               pkgKey,
               `pkg:${pkgKey}: ${pkgLogs || "package build, setup, or runtime crash"}`,
@@ -888,9 +914,10 @@ export function parseGoTestJsonOutput(stdout: string): {
 }
 
 /**
- * Byte-bounded stream capture that preserves 100% of bytes up to `capBytes` (default 2 MiB)
- * and, once exceeded, flags `truncated = true` while retaining a fixed head plus a byte-bounded
- * rolling tail (`>= tailCapBytes`, default 1 MiB) independent of incoming transport chunk sizes.
+ * Byte-bounded stream capture using an O(1) fixed ring buffer for the rolling tail.
+ * Preserves 100% of bytes up to `capBytes` (default 2 MiB); once exceeded, flags
+ * `truncated = true` and retains an exact, chunk-size-independent `headCapBytes` head
+ * plus `"\n"` line boundary plus exact `tailCapBytes` trailing bytes with O(1) per-push cost.
  */
 export function createBoundedOutputCapture(
   capBytes = 2 * 1024 * 1024,
@@ -899,13 +926,33 @@ export function createBoundedOutputCapture(
 ) {
   let fullChunks: Buffer[] | null = [];
   let headBuf: Buffer = Buffer.alloc(0);
-  const tailChunks: Buffer[] = [];
-  let tailBytes = 0;
+  let tailRing: Buffer | null = null;
+  let tailWritePos = 0;
+  let tailFilled = 0;
   let totalBytes = 0;
   let truncated = false;
 
+  const writeTail = (buf: Buffer) => {
+    if (!tailRing || tailCapBytes <= 0 || buf.length === 0) return;
+    if (buf.length >= tailCapBytes) {
+      buf.copy(tailRing, 0, buf.length - tailCapBytes, buf.length);
+      tailWritePos = 0;
+      tailFilled = tailCapBytes;
+      return;
+    }
+    const firstPart = Math.min(buf.length, tailCapBytes - tailWritePos);
+    buf.copy(tailRing, tailWritePos, 0, firstPart);
+    const remaining = buf.length - firstPart;
+    if (remaining > 0) {
+      buf.copy(tailRing, 0, firstPart, buf.length);
+    }
+    tailWritePos = (tailWritePos + buf.length) % tailCapBytes;
+    tailFilled = Math.min(tailCapBytes, tailFilled + buf.length);
+  };
+
   return {
     push(chunk: Buffer) {
+      if (chunk.length === 0) return;
       totalBytes += chunk.length;
       if (fullChunks !== null) {
         if (totalBytes <= capBytes) {
@@ -915,22 +962,15 @@ export function createBoundedOutputCapture(
         truncated = true;
         const combined = Buffer.concat([...fullChunks, chunk]);
         fullChunks = null;
-        headBuf = combined.subarray(0, Math.min(headCapBytes, combined.length));
-        const tailStart = Math.max(headBuf.length, combined.length - tailCapBytes);
-        const tailSlice = combined.subarray(tailStart);
-        if (tailSlice.length > 0) {
-          tailChunks.push(tailSlice);
-          tailBytes = tailSlice.length;
+        headBuf = Buffer.from(combined.subarray(0, Math.min(headCapBytes, combined.length)));
+        if (tailCapBytes > 0) {
+          tailRing = Buffer.allocUnsafe(tailCapBytes);
+          const tailStart = Math.max(headBuf.length, combined.length - tailCapBytes);
+          writeTail(combined.subarray(tailStart));
         }
         return;
       }
-      if (tailCapBytes <= 0) return;
-      tailChunks.push(chunk);
-      tailBytes += chunk.length;
-      while (tailChunks.length > 1 && tailBytes - tailChunks[0].length >= tailCapBytes) {
-        tailBytes -= tailChunks[0].length;
-        tailChunks.shift();
-      }
+      writeTail(chunk);
     },
     isTruncated(): boolean {
       return truncated;
@@ -939,7 +979,19 @@ export function createBoundedOutputCapture(
       if (fullChunks !== null) {
         return Buffer.concat(fullChunks).toString("utf8");
       }
-      return Buffer.concat([headBuf, ...tailChunks]).toString("utf8");
+      if (!tailRing || tailFilled === 0) {
+        return headBuf.toString("utf8");
+      }
+      const tailBuf =
+        tailFilled < tailCapBytes
+          ? tailRing.subarray(0, tailFilled)
+          : tailWritePos === 0
+            ? tailRing
+            : Buffer.concat([
+                tailRing.subarray(tailWritePos, tailCapBytes),
+                tailRing.subarray(0, tailWritePos),
+              ]);
+      return Buffer.concat([headBuf, Buffer.from("\n"), tailBuf]).toString("utf8");
     },
   };
 }
