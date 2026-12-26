@@ -177,11 +177,17 @@ export function buildTarBuffer(entries: Array<{ path: string; content: string }>
  * is never lost to verbose candidate prints.
  */
 export function preserveHeadAndTailOutput(raw: string, maxBytes = MAX_OUTPUT_BYTES): string {
-  if (raw.length <= maxBytes) return raw;
-  const half = Math.floor(maxBytes / 2);
-  const head = raw.slice(0, half);
-  const tail = raw.slice(raw.length - half);
-  return `${head}\n...[middle output truncated]...\n${tail}`;
+  const buf = Buffer.from(raw, "utf8");
+  if (buf.length <= maxBytes) return raw;
+  const marker = "\n...[middle output truncated]...\n";
+  const markerBytes = Buffer.byteLength(marker, "utf8");
+  const budget = Math.max(0, maxBytes - markerBytes);
+  if (budget === 0) return buf.subarray(0, maxBytes).toString("utf8");
+  const headBytes = Math.floor(budget / 2);
+  const tailBytes = budget - headBytes;
+  const head = buf.subarray(0, headBytes).toString("utf8");
+  const tail = buf.subarray(buf.length - tailBytes).toString("utf8");
+  return `${head}${marker}${tail}`;
 }
 
 interface K8sHttpResponse {
@@ -223,23 +229,36 @@ function k8sRequest(
         timeout: timeoutMs,
       },
       (res) => {
+        let settled = false;
         const chunks: Buffer[] = [];
         let totalBytes = 0;
         const capBytes = preserveTail ? 2 * 1024 * 1024 : MAX_OUTPUT_BYTES * 2;
+        const finishErr = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          reject(err);
+        };
         res.on("data", (chunk: Buffer) => {
           if (totalBytes < capBytes) {
             chunks.push(chunk);
             totalBytes += chunk.length;
           } else if (preserveTail) {
-            // Keep rolling tail chunks if stream is huge (>2MB)
             chunks.push(chunk);
             if (chunks.length > 64) {
-              // Keep first chunk (head) and last 32 chunks (tail)
               chunks.splice(1, chunks.length - 33);
             }
           }
         });
+        res.on("error", (err) => finishErr(err));
+        res.on("aborted", () => finishErr(new Error("Kubernetes API response aborted")));
+        res.on("close", () => {
+          if (!settled && !res.complete) {
+            finishErr(new Error("Kubernetes API response closed prematurely"));
+          }
+        });
         res.on("end", () => {
+          if (settled) return;
+          settled = true;
           const text = Buffer.concat(chunks).toString("utf8");
           resolve({ status: res.statusCode ?? 0, body: text });
         });
@@ -298,16 +317,16 @@ export async function executeInK8sPod(params: {
 
   const execCommand =
     params.language === "python"
-      ? "tar -xf /bundle/workspace.tar -C /work && cd /work && exec python3 _ais_runner.py"
+      ? "mkdir -p /work/.tmp && tar -xf /bundle/workspace.tar -C /work && cd /work && exec python3 -I _ais_runner.py"
       : params.language === "typescript"
-        ? "tar -xf /bundle/workspace.tar -C /work && cd /work && exec node --experimental-strip-types _ais_runner.mjs"
+        ? "mkdir -p /work/.tmp && tar -xf /bundle/workspace.tar -C /work && cd /work && exec node --experimental-strip-types _ais_runner.mjs"
         : params.safeFilter
-          ? 'tar -xf /bundle/workspace.tar -C /work && cd /work && exec go test -json -run "$AIS_GO_RUN_REGEX" ./...'
-          : "tar -xf /bundle/workspace.tar -C /work && cd /work && exec go test -json ./...";
+          ? 'mkdir -p /work/.tmp && tar -xf /bundle/workspace.tar -C /work && cd /work && exec go test -json -run "$AIS_GO_RUN_REGEX" ./...'
+          : "mkdir -p /work/.tmp && tar -xf /bundle/workspace.tar -C /work && cd /work && exec go test -json ./...";
 
   const envVars: Array<{ name: string; value: string }> = [
     { name: "HOME", value: "/work" },
-    { name: "TMPDIR", value: "/work" },
+    { name: "TMPDIR", value: "/work/.tmp" },
     { name: "GOCACHE", value: "/work/.gocache" },
     { name: "GOPATH", value: "/work/.gopath" },
     { name: "PYTHONDONTWRITEBYTECODE", value: "1" },
@@ -445,12 +464,15 @@ export async function executeInK8sPod(params: {
     let terminatedExitCode = 1;
     let terminatedReason = "";
     let infraError: string | null = null;
+    let lastUnschedulableMsg: string | null = null;
     let consecutiveApiErrors = 0;
 
     while (true) {
       const now = Date.now();
       if (execDeadline === null && now >= startupDeadline) {
-        infraError = `Sandbox Pod remained in "${phase}" state past startup deadline (${startupTimeoutMs}ms).`;
+        infraError = lastUnschedulableMsg
+          ? `Sandbox Pod remained unschedulable past startup deadline (${startupTimeoutMs}ms): ${lastUnschedulableMsg}`
+          : `Sandbox Pod remained in "${phase}" state past startup deadline (${startupTimeoutMs}ms).`;
         break;
       }
       if (execDeadline !== null && now >= execDeadline) {
@@ -503,13 +525,15 @@ export async function executeInK8sPod(params: {
       podMessage = pod.status?.message ?? "";
       const cState = pod.status?.containerStatuses?.[0]?.state;
 
-      // Detect immediate unschedulable cluster condition while Pending
+      // Record unschedulable cluster condition while Pending, but wait until startupDeadline
+      // so cloud Cluster Autoscalers have time to provision a node before failing UNAVAILABLE.
       const unschedulable = pod.status?.conditions?.find(
         (c) => c.type === "PodScheduled" && c.status === "False" && c.reason === "Unschedulable"
       );
       if (phase === "Pending" && unschedulable) {
-        infraError = `Sandbox Pod is unschedulable: ${unschedulable.message || "insufficient cluster capacity"}`;
-        break;
+        lastUnschedulableMsg = unschedulable.message || "insufficient cluster capacity";
+      } else {
+        lastUnschedulableMsg = null;
       }
 
       const waitReason = cState?.waiting?.reason;
@@ -564,7 +588,8 @@ export async function executeInK8sPod(params: {
         Date.now() >= execDeadline) ||
       terminatedReason === "DeadlineExceeded";
 
-    // Read container logs (preserve both head and tail so result marker is never lost)
+    // Read raw container logs first; parse structured results BEFORE applying 64KB display truncation
+    let rawLogs = "";
     let combinedLogs = "";
     let logFetchFailed = false;
     try {
@@ -577,7 +602,8 @@ export async function executeInK8sPod(params: {
         true
       );
       if (logRes.status >= 200 && logRes.status < 300) {
-        combinedLogs = preserveHeadAndTailOutput(logRes.body, MAX_OUTPUT_BYTES);
+        rawLogs = logRes.body;
+        combinedLogs = preserveHeadAndTailOutput(rawLogs, MAX_OUTPUT_BYTES);
       } else {
         logFetchFailed = true;
       }
@@ -637,7 +663,7 @@ export async function executeInK8sPod(params: {
     }
 
     if (params.language === "go") {
-      const parsed = parseGoTestJsonOutput(combinedLogs);
+      const parsed = parseGoTestJsonOutput(rawLogs);
       const exactGoHit = !params.safeFilter || parsed.cases.some((c) => c.name === params.safeFilter);
       const status =
         parsed.total === 0 || !exactGoHit
@@ -656,13 +682,13 @@ export async function executeInK8sPod(params: {
         totalCount: parsed.total,
         exitCode: terminatedExitCode,
         durationMs,
-        stdout: parsed.cleanedStdout,
+        stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
         stderr: zeroMatchNote,
         testCases: parsed.cases,
       };
     }
 
-    const parsed = parseMarkerOutput(combinedLogs, params.resultMarker);
+    const parsed = parseMarkerOutput(rawLogs, params.resultMarker);
     if (!parsed) {
       return {
         status: "ERROR",
@@ -695,7 +721,7 @@ export async function executeInK8sPod(params: {
       totalCount: parsed.total,
       exitCode: terminatedExitCode,
       durationMs,
-      stdout: parsed.cleanedStdout,
+      stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
       stderr: zeroMatchNote,
       testCases: parsed.cases,
     };

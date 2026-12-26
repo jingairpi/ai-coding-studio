@@ -44,6 +44,7 @@ spec:
   failedJobsHistoryLimit: 2
   jobTemplate:
     spec:
+      activeDeadlineSeconds: 120
       ttlSecondsAfterFinished: 300
       template:
         spec:
@@ -77,16 +78,19 @@ spec:
                   const cutoff = Date.now() - 10 * 60 * 1000;
                   function req(method, path) {
                     return new Promise((res, rej) => {
-                      const r = https.request({ hostname: host, port, path, method, ca, headers: { Authorization: "Bearer " + token } }, (resp) => {
+                      const r = https.request({ hostname: host, port, path, method, ca, timeout: 10000, headers: { Authorization: "Bearer " + token } }, (resp) => {
                         let b = "";
                         resp.on("data", (d) => b += d);
+                        resp.on("error", rej);
                         resp.on("end", () => {
+                          if (method === "DELETE" && resp.statusCode === 404) return res("");
                           if (!resp.statusCode || resp.statusCode < 200 || resp.statusCode >= 300) {
                             return rej(new Error(`HTTP ${resp.statusCode} on ${method} ${path}: ${b.slice(0, 200)}`));
                           }
                           res(b);
                         });
                       });
+                      r.on("timeout", () => r.destroy(new Error(`Timeout on ${method} ${path}`)));
                       r.on("error", rej);
                       r.end();
                     });
@@ -97,7 +101,11 @@ spec:
                       for (const item of list.items || []) {
                         const created = Date.parse(item.metadata?.creationTimestamp || "");
                         if (created && created < cutoff) {
-                          await req("DELETE", `/api/v1/namespaces/${ns}/${kind}/${encodeURIComponent(item.metadata.name)}`);
+                          try {
+                            await req("DELETE", `/api/v1/namespaces/${ns}/${kind}/${encodeURIComponent(item.metadata.name)}`);
+                          } catch (err) {
+                            console.error(`Failed deleting ${kind}/${item.metadata.name}:`, err.message);
+                          }
                         }
                       }
                     }

@@ -310,6 +310,68 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
     }
   });
 
+  it("sets TMPDIR=/work/.tmp and mkdir -p /work/.tmp for Go K8s Pods and recovers from transient Unschedulable", async () => {
+    const mock = await startMockK8sServer({
+      onPodGet: (_podName, pollCount) => {
+        if (pollCount === 1) {
+          return {
+            body: {
+              status: {
+                phase: "Pending",
+                conditions: [
+                  {
+                    type: "PodScheduled",
+                    status: "False",
+                    reason: "Unschedulable",
+                    message: "waiting for autoscaler",
+                  },
+                ],
+              },
+            },
+          };
+        }
+        return {
+          body: {
+            status: {
+              phase: "Succeeded",
+              containerStatuses: [{ state: { terminated: { exitCode: 0 } } }],
+            },
+          },
+        };
+      },
+      onPodLogs: () => ({
+        status: 200,
+        body: '{"Action":"run","Test":"TestGoK8s"}\n{"Action":"pass","Test":"TestGoK8s","Elapsed":0.01}\n',
+      }),
+    });
+
+    try {
+      process.env.K8S_API_URL = mock.apiUrl;
+      process.env.K8S_SANDBOX_STARTUP_TIMEOUT_MS = "3000";
+      const result = await executeInSandbox({
+        language: "go",
+        mode: "k8s",
+        timeoutMs: 3000,
+        workspaceFiles: [
+          { path: "go.mod", content: "module example/k8s\n\ngo 1.22\n", readOnly: true },
+          { path: "main.go", content: "package k8s\n", readOnly: false },
+        ],
+        testFiles: [{ path: "main_test.go", content: "package k8s\n", readOnly: true }],
+      });
+      expect(result.status).toBe("PASSED");
+      expect(result.passedCount).toBe(1);
+      expect(result.totalCount).toBe(1);
+
+      const container = (mock.createdPods[0].spec.containers as Array<Record<string, unknown>>)[0];
+      const cmdStr = (container.command as string[]).join(" ");
+      expect(cmdStr).toContain("mkdir -p /work/.tmp");
+      const envList = container.env as Array<{ name: string; value: string }>;
+      expect(envList.find((e) => e.name === "TMPDIR")?.value).toBe("/work/.tmp");
+    } finally {
+      await mock.close();
+    }
+  });
+
   it("enforces execution timeout on a Running pod and deletes both Pod and ConfigMap", async () => {
     const mock = await startMockK8sServer({
       onPodGet: () => ({

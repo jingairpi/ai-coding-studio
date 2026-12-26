@@ -200,9 +200,9 @@ model ExecutionRun {
   sessionId       String
   seq             Int
   evaluationEpoch Int      @default(0)
-  kind            String   // VISIBLE | HIDDEN_EVAL
+  kind            String   // VISIBLE | VISIBLE_EVAL | HIDDEN_EVAL
   language      String
-  sandboxMode   String   // DOCKER | LOCAL_FALLBACK
+  sandboxMode   String   // K8S_POD | DOCKER | LOCAL_FALLBACK
   status        String   // PASSED | FAILED | ERROR | TIMEOUT | UNAVAILABLE
   passedCount   Int      @default(0)
   totalCount    Int      @default(0)

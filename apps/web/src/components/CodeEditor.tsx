@@ -3,7 +3,12 @@
 import dynamic from "next/dynamic";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, RotateCcw } from "lucide-react";
-import { computeLineDiffHunks, revertDiffHunk, type DiffHunk } from "@ais/shared";
+import {
+  applyDiffHunk,
+  computeLineDiffHunks,
+  revertDiffHunk,
+  type DiffHunk,
+} from "@ais/shared";
 
 const MonacoEditor = dynamic(() => import("@monaco-editor/react"), {
   ssr: false,
@@ -19,7 +24,7 @@ interface CodeEditorProps {
   onChange?: (val: string) => void;
   onSelectionChange?: (selectedText: string) => void;
   onLargePaste?: (charCount: number) => void;
-  onKeepHunk?: (hunkId: string) => void;
+  onKeepHunk?: (hunkId: string, nextBaseline: string) => void;
   onUndoHunk?: (nextContent: string, hunkId: string) => void;
   onKeepAllHunks?: (count: number) => void;
   onUndoAllHunks?: (restoredBaseline: string, count: number) => void;
@@ -30,7 +35,7 @@ function mapLanguage(lang: string): string {
   if (lang === "python") return "python";
   if (lang === "typescript") return "typescript";
   if (lang === "go") return "go";
-  if (lang.endsWith(".md")) return "markdown";
+  if (lang === "markdown" || lang.endsWith(".md")) return "markdown";
   return "plaintext";
 }
 
@@ -182,8 +187,11 @@ export function CodeEditor({
   }, [highlightLine, value, plainMode, monacoReady]);
 
   function handleKeepSingle(hunk: DiffHunk) {
-    setKeptHunkIds((prev) => new Set(prev).add(hunk.id));
-    onKeepHunk?.(hunk.id);
+    if (diffBaseline === null) return;
+    const rawIndex = allHunks.findIndex((h) => h.id === hunk.id);
+    if (rawIndex < 0) return;
+    const nextBaseline = applyDiffHunk(diffBaseline, value, rawIndex);
+    onKeepHunk?.(hunk.id, nextBaseline);
   }
 
   function handleUndoSingle(hunk: DiffHunk) {
@@ -197,12 +205,13 @@ export function CodeEditor({
   function handleKeepAll() {
     const count = activeHunks.length;
     if (count === 0) return;
-    setKeptHunkIds(new Set(allHunks.map((h) => h.id)));
     onKeepAllHunks?.(count);
   }
 
   function handleUndoAll() {
     if (diffBaseline === null || activeHunks.length === 0) return;
+    // Because Keep advances diffBaseline immediately, restoring diffBaseline
+    // reverts ONLY unresolved hunks while preserving every previously-Kept hunk.
     onUndoAllHunks?.(diffBaseline, activeHunks.length);
   }
 

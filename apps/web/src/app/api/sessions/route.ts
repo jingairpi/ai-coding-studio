@@ -40,21 +40,29 @@ export async function GET(req: Request) {
     orderBy: { createdAt: "desc" },
   });
 
-  // Lazily enforce timeouts on any expired ACTIVE sessions
+  // Lazily enforce timeouts on any expired ACTIVE sessions and reflect updated status in response
+  let enforcedAny = false;
   for (const s of sessions) {
     if (s.status === "ACTIVE" && s.expiresAt && s.expiresAt.getTime() <= Date.now()) {
-      await checkAndEnforceTimeout(s.id);
+      const updated = await checkAndEnforceTimeout(s.id);
+      if (updated && updated.status !== s.status) {
+        s.status = updated.status;
+        s.submittedAt = updated.submittedAt;
+        enforcedAny = true;
+      }
     }
   }
+  const statusFiltered =
+    enforcedAny && status ? sessions.filter((s) => s.status === status) : sessions;
 
   const filtered = search
-    ? sessions.filter(
+    ? statusFiltered.filter(
         (s) =>
           s.candidateName.toLowerCase().includes(search) ||
           s.candidateEmail.toLowerCase().includes(search) ||
           s.problem.title.toLowerCase().includes(search)
       )
-    : sessions;
+    : statusFiltered;
 
   return Response.json({
     sessions: filtered.map((s) => ({
@@ -97,16 +105,41 @@ export async function POST(req: Request) {
       return Response.json({ error: "Problem not found" }, { status: 404 });
     }
 
-    const fallbackModel = await prisma.modelProfile.findFirst({
+    const enabledModels = await prisma.modelProfile.findMany({
       where: { enabled: true },
       orderBy: { createdAt: "asc" },
     });
-    if (!fallbackModel) {
+    if (enabledModels.length === 0) {
       return Response.json({ error: "No enabled model profile configured" }, { status: 400 });
     }
+    const isStrictProd =
+      process.env.NODE_ENV === "production" &&
+      process.env.AIS_ALLOW_TRUSTED_LOCAL_FALLBACK !== "true";
 
-    const codingModelId = data.codingModelId || problem.defaultCodingModelId || fallbackModel.id;
-    const evaluatorModelId = data.evaluatorModelId || codingModelId;
+    const pickDefault = (role: "CODING" | "EVALUATOR") => {
+      const eligible = enabledModels.filter(
+        (m) => m.roleScope === role || m.roleScope === "BOTH"
+      );
+      const nonMock = eligible.find((m) => m.provider !== "MOCK");
+      return nonMock ?? eligible[0] ?? null;
+    };
+
+    const defaultCoding = pickDefault("CODING");
+    const defaultEvaluator = pickDefault("EVALUATOR");
+    const validProblemDefault = enabledModels.find(
+      (m) =>
+        m.id === problem.defaultCodingModelId &&
+        (m.roleScope === "CODING" || m.roleScope === "BOTH")
+    );
+    const codingModelId = data.codingModelId || validProblemDefault?.id || defaultCoding?.id;
+    const evaluatorModelId = data.evaluatorModelId || defaultEvaluator?.id || codingModelId;
+
+    if (!codingModelId || !evaluatorModelId) {
+      return Response.json(
+        { error: "No eligible coding or evaluator model profile is enabled" },
+        { status: 400 }
+      );
+    }
 
     const [codingModel, evaluatorModel] = await Promise.all([
       prisma.modelProfile.findUnique({ where: { id: codingModelId } }),
@@ -114,6 +147,34 @@ export async function POST(req: Request) {
     ]);
     if (!codingModel || !evaluatorModel) {
       return Response.json({ error: "Selected model profile not found" }, { status: 400 });
+    }
+    if (!codingModel.enabled || (codingModel.roleScope !== "CODING" && codingModel.roleScope !== "BOTH")) {
+      return Response.json(
+        { error: `Model "${codingModel.name}" is disabled or not permitted for CODING scope.` },
+        { status: 400 }
+      );
+    }
+    if (
+      !evaluatorModel.enabled ||
+      (evaluatorModel.roleScope !== "EVALUATOR" && evaluatorModel.roleScope !== "BOTH")
+    ) {
+      return Response.json(
+        { error: `Model "${evaluatorModel.name}" is disabled or not permitted for EVALUATOR scope.` },
+        { status: 400 }
+      );
+    }
+    if (
+      isStrictProd &&
+      evaluatorModel.provider === "MOCK" &&
+      process.env.AIS_ALLOW_MOCK_EVALUATOR_IN_PROD !== "true"
+    ) {
+      return Response.json(
+        {
+          error:
+            "MOCK evaluator cannot be used for production interviews. Configure an enabled LLM evaluator profile in Admin -> AI Models.",
+        },
+        { status: 400 }
+      );
     }
 
     const starterFiles = JSON.parse(problem.starterFilesJson) as CodeFile[];

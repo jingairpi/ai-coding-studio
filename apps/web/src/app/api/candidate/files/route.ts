@@ -12,6 +12,9 @@ import {
   requireCandidateSession,
 } from "@/lib/session-service";
 
+const MAX_WORKSPACE_FILES = 50;
+const MAX_WORKSPACE_TOTAL_BYTES = 700_000;
+
 const SaveFileSchema = z.object({
   path: z.string().min(1).max(200),
   content: z.string().max(500_000),
@@ -45,11 +48,23 @@ export async function PUT(req: Request) {
       .flatMap((ph) => ph.files)
       .filter((f) => !starterPaths.has(f.path));
 
+    const existingWorkspaceRows = await prisma.workspaceFile.findMany({
+      where: { sessionId: latest.id },
+      select: { path: true },
+    });
+    const allPhaseFiles = (problemSnapshot.hiddenPhases ?? []).flatMap((ph) => ph.files);
     const safePath = assertCandidateCanWritePath(
       body.path,
-      problemSnapshot.starterFiles,
+      [
+        ...problemSnapshot.starterFiles,
+        ...problemSnapshot.visibleTests.map((t) => ({ ...t, readOnly: true })),
+      ],
       problemSnapshot.hiddenTests,
-      unrevealedPhaseFiles
+      unrevealedPhaseFiles,
+      [
+        ...existingWorkspaceRows.map((r) => r.path),
+        ...allPhaseFiles.map((f) => f.path),
+      ]
     );
 
     const saved = await prisma.$transaction(async (tx) => {
@@ -66,15 +81,30 @@ export async function PUT(req: Request) {
       if (activeLock.count === 0) {
         return { kind: "NOT_ACTIVE" as const };
       }
-      const existingFile = await tx.workspaceFile.findUnique({
-        where: { sessionId_path: { sessionId: latest.id, path: safePath } },
-        select: { readOnly: true },
+      const allCurrentFiles = await tx.workspaceFile.findMany({
+        where: { sessionId: latest.id },
+        select: { path: true, content: true, readOnly: true },
       });
+      const existingFile = allCurrentFiles.find((f) => f.path === safePath) ?? null;
       if (existingFile?.readOnly) {
         return { kind: "READ_ONLY" as const };
       }
       if (body.createOnly && existingFile) {
         return { kind: "ALREADY_EXISTS" as const };
+      }
+      const nextFileCount = existingFile ? allCurrentFiles.length : allCurrentFiles.length + 1;
+      if (nextFileCount > MAX_WORKSPACE_FILES) {
+        return { kind: "LIMIT_EXCEEDED" as const, reason: `Workspace cannot exceed ${MAX_WORKSPACE_FILES} files.` };
+      }
+      const otherBytes = allCurrentFiles
+        .filter((f) => f.path !== safePath)
+        .reduce((acc, f) => acc + Buffer.byteLength(f.content, "utf8"), 0);
+      const nextTotalBytes = otherBytes + Buffer.byteLength(body.content, "utf8");
+      if (nextTotalBytes > MAX_WORKSPACE_TOTAL_BYTES) {
+        return {
+          kind: "LIMIT_EXCEEDED" as const,
+          reason: `Workspace total size cannot exceed ${Math.round(MAX_WORKSPACE_TOTAL_BYTES / 1000)} KB.`,
+        };
       }
       const row = await tx.workspaceFile.upsert({
         where: { sessionId_path: { sessionId: latest.id, path: safePath } },
@@ -97,7 +127,7 @@ export async function PUT(req: Request) {
     }
     if (saved.kind === "READ_ONLY") {
       return Response.json(
-        { error: `Cannot modify read-only file: ${safePath}` },
+        { error: `Cannot modify protected path: ${safePath}` },
         { status: 403 }
       );
     }
@@ -106,6 +136,9 @@ export async function PUT(req: Request) {
         { error: `File already exists: ${safePath}` },
         { status: 409 }
       );
+    }
+    if (saved.kind === "LIMIT_EXCEEDED") {
+      return Response.json({ error: saved.reason }, { status: 413 });
     }
 
     await appendTimelineEvent({

@@ -20,6 +20,27 @@ spec:
         runAsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:16-alpine
+          command:
+            - sh
+            - -c
+            - "until pg_isready -d \"$DATABASE_URL\"; do echo 'Waiting for PostgreSQL...'; sleep 2; done"
+          envFrom:
+            - secretRef:
+                name: ai-coding-studio-secrets
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
       containers:
         - name: db-init
           image: ghcr.io/jingairpi/ai-coding-studio:latest
@@ -27,7 +48,7 @@ spec:
           command:
             - sh
             - -c
-            - "node /opt/prisma-cli/node_modules/prisma/build/index.js db push --schema=apps/web/prisma/schema.prisma --skip-generate && node scripts/bootstrap-db.mjs"
+            - "node /opt/prisma-cli/node_modules/prisma/build/index.js db push --schema=apps/web/prisma/schema.prisma --skip-generate && node scripts/bootstrap-db.mjs && node scripts/sync-exercises.mjs"
           envFrom:
             - secretRef:
                 name: ai-coding-studio-secrets

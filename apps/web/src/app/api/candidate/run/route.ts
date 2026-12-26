@@ -13,10 +13,31 @@ import {
   requireCandidateSession,
 } from "@/lib/session-service";
 
+const globalForRuns = globalThis as unknown as {
+  __aisActiveRuns?: Set<string>;
+};
+
+function getActiveRuns(): Set<string> {
+  if (!globalForRuns.__aisActiveRuns) {
+    globalForRuns.__aisActiveRuns = new Set();
+  }
+  return globalForRuns.__aisActiveRuns;
+}
+
 export async function POST(req: Request) {
   const auth = await requireCandidateSession();
   if ("error" in auth) return auth.error;
 
+  const activeRuns = getActiveRuns();
+  if (activeRuns.has(auth.session.id)) {
+    return Response.json(
+      { error: "A test execution is already in progress for this session. Please wait for it to finish." },
+      { status: 409 }
+    );
+  }
+  activeRuns.add(auth.session.id);
+
+  try {
   const latest = await checkAndEnforceTimeout(auth.session.id);
   if (!latest || latest.status !== "ACTIVE") {
     return Response.json(
@@ -119,4 +140,7 @@ export async function POST(req: Request) {
       createdAt: runRecord.createdAt.toISOString(),
     },
   });
+  } finally {
+    activeRuns.delete(auth.session.id);
+  }
 }

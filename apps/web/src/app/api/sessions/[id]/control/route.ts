@@ -21,7 +21,7 @@ const ControlSchema = z.discriminatedUnion("action", [
   }),
   z.object({
     action: z.literal("SEND_FOLLOWUP"),
-    text: z.string().min(2).max(2000),
+    text: z.string().trim().min(2).max(2000),
   }),
   z.object({
     action: z.literal("REVEAL_PHASE"),
@@ -70,16 +70,43 @@ export async function POST(
 
     if (cmd.action === "EXTEND_TIME") {
       const addSec = cmd.minutes * 60;
-      const newExpiresAt = session.expiresAt
-        ? new Date(session.expiresAt.getTime() + addSec * 1000)
-        : null;
-      await prisma.interviewSession.update({
-        where: { id },
-        data: {
-          extraTimeSec: { increment: addSec },
-          ...(newExpiresAt ? { expiresAt: newExpiresAt } : {}),
-        },
+      const now = new Date();
+      const extendResult = await prisma.$transaction(async (tx) => {
+        const activeLock = await tx.interviewSession.updateMany({
+          where: {
+            id,
+            OR: [
+              { status: { in: ["SCHEDULED", "LOBBY"] } },
+              {
+                status: "ACTIVE",
+                OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+              },
+            ],
+          },
+          data: { extraTimeSec: { increment: addSec } },
+        });
+        if (activeLock.count === 0) return { notAllowed: true as const, newExpiresAt: null };
+        const current = await tx.interviewSession.findUnique({
+          where: { id },
+          select: { expiresAt: true },
+        });
+        const newExpiresAt = current?.expiresAt
+          ? new Date(current.expiresAt.getTime() + addSec * 1000)
+          : null;
+        if (newExpiresAt) {
+          await tx.interviewSession.update({
+            where: { id },
+            data: { expiresAt: newExpiresAt },
+          });
+        }
+        return { notAllowed: false as const, newExpiresAt };
       });
+      if (extendResult.notAllowed) {
+        return Response.json(
+          { error: "Time can only be extended before submission or expiration" },
+          { status: 409 }
+        );
+      }
       await appendTimelineEvent({
         sessionId: id,
         type: "TIME_EXTENDED",
@@ -87,28 +114,58 @@ export async function POST(
         visibility: "ALL",
         payload: {
           addedMinutes: cmd.minutes,
-          newExpiresAt: newExpiresAt?.toISOString() ?? null,
+          newExpiresAt: extendResult.newExpiresAt?.toISOString() ?? null,
         },
       });
-      return Response.json({ ok: true, newExpiresAt: newExpiresAt?.toISOString() ?? null });
+      return Response.json({
+        ok: true,
+        newExpiresAt: extendResult.newExpiresAt?.toISOString() ?? null,
+      });
     }
 
     if (cmd.action === "SEND_FOLLOWUP") {
-      const existing = parseJsonWithSchema(
-        session.followUpPromptsJson || "[]",
-        z.array(FollowUpPromptSchema)
-      );
-      const item = {
+      const now = new Date();
+      const item = FollowUpPromptSchema.parse({
         id: crypto.randomUUID(),
         text: cmd.text.trim(),
-        sentAt: new Date().toISOString(),
+        sentAt: now.toISOString(),
         authorName: auth.staff.name,
-      };
-      const updated = [...existing, item];
-      await prisma.interviewSession.update({
-        where: { id },
-        data: { followUpPromptsJson: JSON.stringify(updated) },
       });
+      const followUpResult = await prisma.$transaction(async (tx) => {
+        const lock = await tx.interviewSession.updateMany({
+          where: {
+            id,
+            OR: [
+              { status: { in: ["SCHEDULED", "LOBBY"] } },
+              {
+                status: "ACTIVE",
+                OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+              },
+            ],
+          },
+          data: { updatedAt: now },
+        });
+        if (lock.count === 0) return false;
+        const current = await tx.interviewSession.findUnique({
+          where: { id },
+          select: { followUpPromptsJson: true },
+        });
+        const existing = parseJsonWithSchema(
+          current?.followUpPromptsJson || "[]",
+          z.array(FollowUpPromptSchema)
+        );
+        await tx.interviewSession.update({
+          where: { id },
+          data: { followUpPromptsJson: JSON.stringify([...existing, item]) },
+        });
+        return true;
+      });
+      if (!followUpResult) {
+        return Response.json(
+          { error: "Follow-up prompts can only be sent while the session is open" },
+          { status: 409 }
+        );
+      }
       await appendTimelineEvent({
         sessionId: id,
         type: "FOLLOWUP_SENT",
@@ -129,10 +186,15 @@ export async function POST(
         return Response.json({ error: "Hidden phase not found in problem snapshot" }, { status: 404 });
       }
       const revealResult = await prisma.$transaction(async (tx) => {
-        // Lock the ACTIVE session row so PostgreSQL serializes phase reveals against submission freeze
+        const now = new Date();
+        // Lock the ACTIVE non-expired session row so PostgreSQL serializes phase reveals against freeze
         const activeLock = await tx.interviewSession.updateMany({
-          where: { id, status: "ACTIVE" },
-          data: { updatedAt: new Date() },
+          where: {
+            id,
+            status: "ACTIVE",
+            OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+          },
+          data: { updatedAt: now },
         });
         if (activeLock.count === 0) {
           return { notActive: true, applied: false, skippedFiles: [] as string[] };
@@ -217,8 +279,15 @@ export async function POST(
           payload: { endedBy: auth.staff.name },
         });
         triggerEvaluationAsync(id);
+        return Response.json({ ok: true });
       }
-      return Response.json({ ok: true });
+      if (["SUBMITTED", "TIMED_OUT", "EVALUATING", "EVALUATION_FAILED", "REVIEWED"].includes(session.status)) {
+        return Response.json({ ok: true, alreadySubmitted: true });
+      }
+      return Response.json(
+        { error: "Interview can only be ended while ACTIVE" },
+        { status: 409 }
+      );
     }
 
     if (cmd.action === "RESUME_INTERVIEW") {
@@ -245,6 +314,7 @@ export async function POST(
             evaluationLeaseUntil: null,
             expiresAt: nextExpiresAt,
             submittedAt: null,
+            completedAt: null,
           },
         });
         if (resumed.count > 0) {
@@ -300,7 +370,13 @@ export async function POST(
           { status: 409 }
         );
       }
-      triggerEvaluationAsync(id);
+      if (!["SUBMITTED", "TIMED_OUT", "EVALUATION_FAILED", "REVIEWED"].includes(session.status)) {
+        return Response.json(
+          { error: "Evaluation can only be re-run after submission" },
+          { status: 409 }
+        );
+      }
+      triggerEvaluationAsync(id, { allowReviewedRerun: true });
       return Response.json({ ok: true, status: "EVALUATING" });
     }
 

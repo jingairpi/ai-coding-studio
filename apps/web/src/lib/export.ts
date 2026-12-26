@@ -1,5 +1,6 @@
 import {
   AiDimensionScoreSchema,
+  AiPolicySnapshotSchema,
   DeterministicMetricsSchema,
   InterviewerOverrideSchema,
   ProblemSnapshotSchema,
@@ -48,6 +49,23 @@ export async function buildSessionExportPacket(
 
   const problem = parseJsonWithSchema(session.problemSnapshotJson, ProblemSnapshotSchema);
   const rubric = parseJsonWithSchema(session.rubricSnapshotJson, RubricSchema);
+  const aiPolicy = parseJsonWithSchema(session.aiPolicySnapshotJson, AiPolicySnapshotSchema);
+  const codingModelSummary = aiPolicy.codingModel
+    ? {
+        id: aiPolicy.codingModel.id,
+        name: aiPolicy.codingModel.name,
+        provider: aiPolicy.codingModel.provider,
+        modelId: aiPolicy.codingModel.modelId,
+      }
+    : session.codingModel;
+  const evaluatorModelSummary = aiPolicy.evaluatorModel
+    ? {
+        id: aiPolicy.evaluatorModel.id,
+        name: aiPolicy.evaluatorModel.name,
+        provider: aiPolicy.evaluatorModel.provider,
+        modelId: aiPolicy.evaluatorModel.modelId,
+      }
+    : session.evaluatorModel;
 
   const evalData = session.evaluation
     ? {
@@ -89,8 +107,8 @@ export async function buildSessionExportPacket(
       candidateName: session.candidateName,
       candidateEmail: session.candidateEmail,
       interviewer: session.interviewer,
-      codingModel: session.codingModel,
-      evaluatorModel: session.evaluatorModel,
+      codingModel: codingModelSummary,
+      evaluatorModel: evaluatorModelSummary,
       startedAt: session.startedAt?.toISOString() ?? null,
       submittedAt: session.submittedAt?.toISOString() ?? null,
       aiTurnsUsed: session.aiTurnsUsed,
@@ -188,8 +206,12 @@ export function formatPacketAsMarkdown(packet: SessionExportPacket): string {
       `- **AI Weighted Score**: ${packet.evaluation.aiWeightedScore !== null ? `${packet.evaluation.aiWeightedScore} / 100` : "Incomplete / Manual"}`
     );
     if (packet.evaluation.finalWeightedScore !== null) {
+      const deltaLabel =
+        packet.evaluation.humanAiDelta !== null
+          ? String(packet.evaluation.humanAiDelta)
+          : "N/A (Manual)";
       lines.push(
-        `- **Final Weighted Score**: ${packet.evaluation.finalWeightedScore} / 100 (Human-AI Delta: ${packet.evaluation.humanAiDelta})`
+        `- **Final Weighted Score**: ${packet.evaluation.finalWeightedScore} / 100 (Human-AI Delta: ${deltaLabel})`
       );
     }
     lines.push("", `**AI Summary**: ${packet.evaluation.aiSummary}`, "");
@@ -224,7 +246,8 @@ export function formatPacketAsMarkdown(packet: SessionExportPacket): string {
           ? `AI=${aiDim.score}/4`
           : "AI=Insufficient evidence";
       const ovLabel = ov ? ` -> Final=${ov.score}/4` : "";
-      const rationale = aiDim?.rationale || ov?.note || "Manual evaluation";
+      const rationaleParts = [aiDim?.rationale, ov?.note ? `Interviewer note: ${ov.note}` : null].filter(Boolean);
+      const rationale = rationaleParts.length > 0 ? rationaleParts.join(" | ") : "Manual evaluation";
       const evStr =
         aiDim && aiDim.evidenceRefs.length > 0
           ? ` *(Evidence: ${aiDim.evidenceRefs.join(", ")})*`
@@ -263,7 +286,12 @@ export function formatPacketAsMarkdown(packet: SessionExportPacket): string {
   lines.push("## Final Workspace Files", "");
   for (const file of packet.finalFiles) {
     lines.push(`### \`${file.path}\``);
-    lines.push("```", file.content, "```", "");
+    const maxTicks = Math.max(
+      3,
+      ...Array.from(file.content.matchAll(/`+/g), (m) => m[0].length + 1)
+    );
+    const fence = "`".repeat(maxTicks);
+    lines.push(fence, file.content, fence, "");
   }
 
   return lines.join("\n");
@@ -301,7 +329,8 @@ export function formatPacketAsHtml(packet: SessionExportPacket, brand: BrandConf
       const refs = (aiDim?.evidenceRefs ?? [])
         .map((r) => `<code class="chip">${escapeHtml(r)}</code>`)
         .join(" ");
-      const rationale = aiDim?.rationale || ov?.note || "Manual evaluation";
+      const rationaleParts = [aiDim?.rationale, ov?.note ? `Interviewer note: ${ov.note}` : null].filter(Boolean);
+      const rationale = rationaleParts.length > 0 ? rationaleParts.join(" | ") : "Manual evaluation";
       return `<div class="card">
         <div class="row-between">
           <strong>${escapeHtml(rDim.name)} (${rDim.weight}%)</strong>
@@ -322,8 +351,8 @@ export function formatPacketAsHtml(packet: SessionExportPacket, brand: BrandConf
 
   const chatHtml = packet.aiTranscript
     .map(
-      (m) => `<div class="card ${m.role === "USER" ? "user-msg" : ""}">
-        <div class="meta"><b>${escapeHtml(m.role)}</b>${m.planMode ? " [Plan Mode]" : ""} • applied=${m.appliedCount} • kept=${m.hunksKept} • undone=${m.hunksUndone} • ${m.tokens} tok</div>
+      (m) => `<div id="chat-${escapeHtml(m.id)}" class="card ${m.role === "USER" ? "user-msg" : ""}">
+        <div class="meta"><b>${escapeHtml(m.role)}</b> <code class="chip">chat:${escapeHtml(m.id)}</code>${m.planMode ? " [Plan Mode]" : ""} • applied=${m.appliedCount} • kept=${m.hunksKept} • undone=${m.hunksUndone} • ${m.tokens} tok</div>
         <pre class="prose">${escapeHtml(m.content)}</pre>
       </div>`
     )
@@ -407,9 +436,17 @@ export function formatPacketAsHtml(packet: SessionExportPacket, brand: BrandConf
     </div>
 
     <div class="kpis">
-      <div class="kpi"><div class="kpi-label">Final Score</div><div class="kpi-val">${packet.evaluation && (packet.evaluation.finalWeightedScore ?? packet.evaluation.aiWeightedScore) !== null ? `${(packet.evaluation.finalWeightedScore ?? packet.evaluation.aiWeightedScore)!.toFixed(1)} / 100` : "—"}</div></div>
+      <div class="kpi"><div class="kpi-label">Final Score</div><div class="kpi-val">${packet.evaluation && packet.evaluation.finalWeightedScore !== null ? `${packet.evaluation.finalWeightedScore.toFixed(1)} / 100` : "Pending"}</div></div>
       <div class="kpi"><div class="kpi-label">AI Score</div><div class="kpi-val">${packet.evaluation && packet.evaluation.aiWeightedScore !== null ? `${packet.evaluation.aiWeightedScore.toFixed(1)} / 100` : "—"}</div></div>
-      <div class="kpi"><div class="kpi-label">Hidden Tests</div><div class="kpi-val">${packet.evaluation?.metrics ? `${packet.evaluation.metrics.hiddenPassed}/${packet.evaluation.metrics.hiddenTotal}` : "—"}</div></div>
+      <div class="kpi"><div class="kpi-label">Hidden Tests</div><div class="kpi-val">${
+        !packet.evaluation?.metrics
+          ? "—"
+          : packet.evaluation.metrics.hiddenApplicable === false
+            ? "N/A"
+            : packet.evaluation.metrics.hiddenTotal === 0 && packet.evaluation.metrics.hiddenStatus
+              ? escapeHtml(`${packet.evaluation.metrics.hiddenStatus} (0/0)`)
+              : `${packet.evaluation.metrics.hiddenPassed}/${packet.evaluation.metrics.hiddenTotal}`
+      }</div></div>
       <div class="kpi"><div class="kpi-label">AI Turns / Tokens</div><div class="kpi-val">${packet.session.aiTurnsUsed} / ${packet.session.aiTokensUsed.toLocaleString()}</div></div>
     </div>
 

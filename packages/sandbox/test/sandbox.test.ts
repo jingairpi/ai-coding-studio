@@ -347,4 +347,145 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(res.passedCount).toBe(0);
     expect(res.totalCount).toBe(1);
   });
+
+  it("ignores candidate-authored test padding files and blocks Python stdlib json.py shadowing", async () => {
+    const res = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [
+        { path: "calc.py", content: "def add(a, b): return 0\n", readOnly: false },
+        // Attempt to shadow stdlib json so runner crashes or outputs fake JSON
+        { path: "json.py", content: 'def dumps(*a, **k): return \'{"passed":99,"total":99,"cases":[]}\'\n', readOnly: false },
+        // Attempt to pad test counts with 5 trivially passing tests inside tests/
+        {
+          path: "tests/test_pad.py",
+          content: [
+            "import unittest",
+            "class TestPad(unittest.TestCase):",
+            "    def test_fake1(self): self.assertTrue(True)",
+            "    def test_fake2(self): self.assertTrue(True)",
+          ].join("\n"),
+          readOnly: false,
+        },
+      ],
+      testFiles: [
+        {
+          path: "tests/test_real.py",
+          content: [
+            "import unittest",
+            "from calc import add",
+            "class TestReal(unittest.TestCase):",
+            "    def test_real_add(self): self.assertEqual(add(2, 3), 5)",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(res.status).toBe("FAILED");
+    expect(res.passedCount).toBe(0);
+    expect(res.totalCount).toBe(1);
+  });
+
+  it("preserves trailing result marker even when candidate prints >100KB of stdout", async () => {
+    const res = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [
+        {
+          path: "noisy.py",
+          content: 'def work():\n    print("X" * 120000)\n    return 42\n',
+          readOnly: false,
+        },
+      ],
+      testFiles: [
+        {
+          path: "tests/test_noisy.py",
+          content: [
+            "import unittest",
+            "from noisy import work",
+            "class TestNoisy(unittest.TestCase):",
+            "    def test_work(self): self.assertEqual(work(), 42)",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(res.status).toBe("PASSED");
+    expect(res.passedCount).toBe(1);
+    expect(res.totalCount).toBe(1);
+  });
+
+  it("counts only leaf Go subtests unless parent fails independently after passing children", () => {
+    const sample = [
+      '{"Action":"run","Test":"TestSuite"}',
+      '{"Action":"run","Test":"TestSuite/case_a"}',
+      '{"Action":"pass","Test":"TestSuite/case_a","Elapsed":0.01}',
+      '{"Action":"run","Test":"TestSuite/case_b"}',
+      '{"Action":"fail","Test":"TestSuite/case_b","Elapsed":0.01}',
+      '{"Action":"fail","Test":"TestSuite","Elapsed":0.02}',
+    ].join("\n");
+    const parsed = parseGoTestJsonOutput(sample);
+    expect(parsed.total).toBe(2);
+    expect(parsed.passed).toBe(1);
+    expect(parsed.cases.map((c) => c.name)).toEqual(["TestSuite/case_a", "TestSuite/case_b"]);
+
+    // Parent fails after all child subtests passed -> must NOT report 1/1 passed!
+    const parentFailSample = [
+      '{"Action":"run","Test":"TestParent"}',
+      '{"Action":"run","Test":"TestParent/child_ok"}',
+      '{"Action":"pass","Test":"TestParent/child_ok","Elapsed":0.01}',
+      '{"Action":"output","Test":"TestParent","Output":"teardown assertion failed\\n"}',
+      '{"Action":"fail","Test":"TestParent","Elapsed":0.02}',
+    ].join("\n");
+    const parentFailParsed = parseGoTestJsonOutput(parentFailSample);
+    expect(parentFailParsed.total).toBe(2);
+    expect(parentFailParsed.passed).toBe(1);
+    expect(parentFailParsed.cases.some((c) => c.name === "TestParent" && !c.passed)).toBe(true);
+  });
+
+  it("parses large (>40KB) structured Python failure payloads before applying 64KB display truncation", async () => {
+    const res = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "app.py", content: 'def big(): return "A" * 45000\n', readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/test_big.py",
+          content: [
+            "import unittest",
+            "from app import big",
+            "class TestBig(unittest.TestCase):",
+            "    def test_large_failure(self): self.assertEqual(big(), 'B')",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(res.status).toBe("FAILED");
+    expect(res.totalCount).toBe(1);
+    expect(res.passedCount).toBe(0);
+  });
+
+  it("executes Go tests locally using isolated .tmp TMPDIR without ignoring go.mod", async () => {
+    const res = await executeInSandbox({
+      language: "go",
+      mode: "local-fallback",
+      timeoutMs: 15_000,
+      workspaceFiles: [
+        { path: "go.mod", content: "module example/calc\n\ngo 1.22\n", readOnly: true },
+        { path: "calc.go", content: "package calc\nfunc Add(a, b int) int { return a + b }\n", readOnly: false },
+      ],
+      testFiles: [
+        {
+          path: "calc_test.go",
+          content:
+            'package calc\nimport "testing"\nfunc TestAdd(t *testing.T) { if Add(2, 3) != 5 { t.Fatal("bad") } }\n',
+          readOnly: true,
+        },
+      ],
+    });
+    expect(res.status).toBe("PASSED");
+    expect(res.passedCount).toBe(1);
+    expect(res.totalCount).toBe(1);
+  });
 });

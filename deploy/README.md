@@ -1,6 +1,6 @@
 # Deployment Guide (Local, Docker Compose, and Cloud Kubernetes)
 
-AI Coding Studio runs from a single codebase across **local developer laptops**, **single-VM Docker Compose**, and **multi-replica cloud Kubernetes clusters** (GKE, EKS, AKS, k3s, kind) supporting multiple concurrent interviewers and candidate sessions.
+AI Interview Studio runs from a single codebase across **local developer laptops**, **single-VM Docker Compose**, and **multi-replica cloud Kubernetes clusters** (GKE, EKS, AKS, k3s, kind) supporting multiple concurrent interviewers and candidate sessions.
 
 ---
 
@@ -49,7 +49,7 @@ docker compose up --build -d
 
 ### How Multi-User & Multi-Session Concurrency Works on Kubernetes
 - **Stateless Web Replicas (`replicas: 2..6`)**: Any Pod can serve any Admin, Interviewer, or Candidate request. `livenessProbe` hits `/api/health?live=1` (process-only), while `readinessProbe` hits `/api/health` (verifies DB connectivity and initialized tables).
-- **Zero External Brokers**: Cross-pod AI turn mutual exclusion (`activeChatTurnToken` / `activeChatTurnExpiresAt`, renewed every 30s) and evaluation worker ownership (`evaluationLeaseUntil`, renewed every 60s with 30s periodic expired-lease recovery) use atomic PostgreSQL row leases; SSE streams stay strictly ordered and gap-free across Pods because only ordered DB reads (`seq > lastSeq`) advance the stream cursor (with sticky-session Ingress cookies for low-latency same-pod wake-up).
+- **Zero External Brokers**: Cross-pod AI turn mutual exclusion (`activeChatTurnToken` / `activeChatTurnExpiresAt`, renewed every 30s) and evaluation worker ownership (`evaluationLeaseUntil`, renewed every 60s with 30s periodic expired-lease recovery triggered on active traffic/SSE) use atomic PostgreSQL row leases; SSE streams stay strictly ordered and gap-free across Pods because only ordered DB reads (`seq > lastSeq`) advance the stream cursor (with sticky-session Ingress cookies for low-latency same-pod wake-up and in-flight stream replay).
 - **Native Ephemeral Sandbox Pods (`ais-sandbox` Namespace)**: No `/var/run/docker.sock` or privileged DinD required. Each candidate test run spawns a locked-down ephemeral Pod (`runAsNonRoot`, `readOnlyRootFilesystem`, `drop: ["ALL"]`, `RuntimeDefault` seccomp, `automountServiceAccountToken: false`) inside `ais-sandbox`, enforced by a deny-all `NetworkPolicy`, Pod Security Standards `restricted`, and a 10-minute garbage-collection `CronJob` (`05b-sandbox-gc-cronjob.yaml`) that removes any orphaned sandbox Pods or ConfigMaps if a web Pod terminates mid-run.
 
 ### Deployment Steps
@@ -59,15 +59,18 @@ docker compose up --build -d
    docker push ghcr.io/<your-org>/ai-coding-studio:latest
    ```
 2. **Configure secrets & image**:
-   - Update `image:` in `deploy/k8s/04b-db-init-job.yaml` and `deploy/k8s/05-deployment.yaml`
-   - Set strong random secrets, matching `POSTGRES_PASSWORD` & `DATABASE_URL`, and `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` in `deploy/k8s/03-config-and-secret.yaml` (`04-postgres.yaml` reads `POSTGRES_PASSWORD` from the same Secret; for production HA, point `DATABASE_URL` to managed Cloud SQL / RDS and remove `04-postgres.yaml` from `kustomization.yaml`)
-   - Update your hostname & TLS block in `deploy/k8s/06-ingress.yaml`
+   - Update `image:` in `deploy/k8s/04b-db-init-job.yaml` and `deploy/k8s/05-deployment.yaml` (pin immutable image tags or digests in production)
+   - Set strong non-placeholder random secrets (do not leave `CHANGE_ME*`), matching `POSTGRES_PASSWORD` & `DATABASE_URL`, and `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` in `deploy/k8s/03-config-and-secret.yaml` (`04-postgres.yaml` reads `POSTGRES_PASSWORD` from the same Secret; for production HA, point `DATABASE_URL` to managed Cloud SQL / RDS and remove `04-postgres.yaml` from `kustomization.yaml`)
+   - Update your hostname and `tls:` secret in `deploy/k8s/06-ingress.yaml`
+   - After initial sign-in as the bootstrapped Admin, configure an enabled real LLM model profile (`OPENAI`, `ANTHROPIC`, `GOOGLE`, or `OPENAI_COMPATIBLE`) in **Admin -> AI Models** before creating production sessions (strict production blocks using `MOCK` as an evaluator unless `AIS_ALLOW_MOCK_EVALUATOR_IN_PROD=true`).
 3. **Apply manifests & verify**:
    ```bash
    kubectl apply -k deploy/k8s/
    kubectl -n ai-coding-studio wait --for=condition=complete job/ai-coding-studio-db-init --timeout=180s
    kubectl -n ai-coding-studio rollout status deployment/ai-coding-studio
+   # In one terminal:
    kubectl -n ai-coding-studio port-forward svc/ai-coding-studio 3100:80
+   # In a second terminal:
    curl http://127.0.0.1:3100/api/health
    ```
-   Confirm your CNI enforces `NetworkPolicy` (e.g., Calico, Cilium, GKE Dataplane, AWS VPC CNI) so `ais-sandbox/sandbox-deny-all` blocks all egress from candidate Pods. For production upgrades using versioned migrations instead of `db push`, generate and commit migrations against a staging PostgreSQL instance (`PRISMA_PROVIDER=postgresql node scripts/prisma-prepare.mjs && npx prisma migrate dev --name init`) and run `prisma migrate deploy` in `04b-db-init-job.yaml`.
+   Confirm your CNI enforces `NetworkPolicy` (e.g., Calico, Cilium, GKE Dataplane, AWS VPC CNI) so `ais-sandbox/sandbox-deny-all` blocks all egress from candidate Pods. For production upgrades using versioned migrations instead of `db push`, generate and commit migrations against a staging PostgreSQL instance (`PRISMA_PROVIDER=postgresql node scripts/prisma-prepare.mjs && npx prisma migrate dev --schema=apps/web/prisma/schema.prisma --name init`) and run `prisma migrate deploy --schema=apps/web/prisma/schema.prisma` in `04b-db-init-job.yaml`.

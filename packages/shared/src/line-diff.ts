@@ -13,6 +13,10 @@ function splitLines(text: string): string[] {
   return text.replace(/\r\n/g, "\n").split("\n");
 }
 
+function detectEol(text: string): string {
+  return text.includes("\r\n") ? "\r\n" : "\n";
+}
+
 interface EditOp {
   type: "equal" | "delete" | "insert";
   beforeIdx: number;
@@ -21,60 +25,145 @@ interface EditOp {
 }
 
 /**
- * Computes line-level edit operations using LCS dynamic programming
- * (bounded gracefully for large files).
+ * Computes line-level edit operations using prefix/suffix trimming followed by LCS DP
+ * so large files with localized edits (e.g. prepending 1 line to a 5,000-line file)
+ * compute exact minimal diffs without hitting the DP cell bound.
  */
 function computeLineOps(beforeLines: string[], afterLines: string[]): EditOp[] {
-  const m = beforeLines.length;
-  const n = afterLines.length;
+  const totalM = beforeLines.length;
+  const totalN = afterLines.length;
 
-  // Guard against extreme file sizes by falling back to whole-file single hunk
-  if (m * n > 2_000_000) {
-    const ops: EditOp[] = [];
-    for (let i = 0; i < m; i++) {
-      ops.push({ type: "delete", beforeIdx: i, afterIdx: 0, line: beforeLines[i] });
-    }
-    for (let j = 0; j < n; j++) {
-      ops.push({ type: "insert", beforeIdx: m, afterIdx: j, line: afterLines[j] });
-    }
-    return ops;
+  // 1. Strip identical prefix lines
+  let prefix = 0;
+  const minLen = Math.min(totalM, totalN);
+  while (prefix < minLen && beforeLines[prefix] === afterLines[prefix]) {
+    prefix++;
   }
 
-  const dp: Int32Array[] = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
-  for (let i = m - 1; i >= 0; i--) {
-    for (let j = n - 1; j >= 0; j--) {
-      if (beforeLines[i] === afterLines[j]) {
-        dp[i][j] = dp[i + 1][j + 1] + 1;
-      } else {
-        dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+  // 2. Strip identical suffix lines (without overlapping prefix)
+  let suffix = 0;
+  while (
+    suffix < totalM - prefix &&
+    suffix < totalN - prefix &&
+    beforeLines[totalM - 1 - suffix] === afterLines[totalN - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const ops: EditOp[] = [];
+  for (let p = 0; p < prefix; p++) {
+    ops.push({ type: "equal", beforeIdx: p, afterIdx: p, line: afterLines[p] });
+  }
+
+  const midM = totalM - prefix - suffix;
+  const midN = totalN - prefix - suffix;
+
+  if (midM > 0 || midN > 0) {
+    if (midM === 0) {
+      for (let j = 0; j < midN; j++) {
+        ops.push({
+          type: "insert",
+          beforeIdx: prefix,
+          afterIdx: prefix + j,
+          line: afterLines[prefix + j],
+        });
+      }
+    } else if (midN === 0) {
+      for (let i = 0; i < midM; i++) {
+        ops.push({
+          type: "delete",
+          beforeIdx: prefix + i,
+          afterIdx: prefix,
+          line: beforeLines[prefix + i],
+        });
+      }
+    } else if (midM * midN > 2_000_000) {
+      // Guard against extreme multi-thousand-line total rewrites
+      for (let i = 0; i < midM; i++) {
+        ops.push({
+          type: "delete",
+          beforeIdx: prefix + i,
+          afterIdx: prefix,
+          line: beforeLines[prefix + i],
+        });
+      }
+      for (let j = 0; j < midN; j++) {
+        ops.push({
+          type: "insert",
+          beforeIdx: prefix + midM,
+          afterIdx: prefix + j,
+          line: afterLines[prefix + j],
+        });
+      }
+    } else {
+      const dp: Int32Array[] = Array.from({ length: midM + 1 }, () => new Int32Array(midN + 1));
+      for (let i = midM - 1; i >= 0; i--) {
+        for (let j = midN - 1; j >= 0; j--) {
+          if (beforeLines[prefix + i] === afterLines[prefix + j]) {
+            dp[i][j] = dp[i + 1][j + 1] + 1;
+          } else {
+            dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+          }
+        }
+      }
+
+      let i = 0;
+      let j = 0;
+      while (i < midM && j < midN) {
+        if (beforeLines[prefix + i] === afterLines[prefix + j]) {
+          ops.push({
+            type: "equal",
+            beforeIdx: prefix + i,
+            afterIdx: prefix + j,
+            line: afterLines[prefix + j],
+          });
+          i++;
+          j++;
+        } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+          ops.push({
+            type: "delete",
+            beforeIdx: prefix + i,
+            afterIdx: prefix + j,
+            line: beforeLines[prefix + i],
+          });
+          i++;
+        } else {
+          ops.push({
+            type: "insert",
+            beforeIdx: prefix + i,
+            afterIdx: prefix + j,
+            line: afterLines[prefix + j],
+          });
+          j++;
+        }
+      }
+      while (i < midM) {
+        ops.push({
+          type: "delete",
+          beforeIdx: prefix + i,
+          afterIdx: prefix + j,
+          line: beforeLines[prefix + i],
+        });
+        i++;
+      }
+      while (j < midN) {
+        ops.push({
+          type: "insert",
+          beforeIdx: prefix + i,
+          afterIdx: prefix + j,
+          line: afterLines[prefix + j],
+        });
+        j++;
       }
     }
   }
 
-  const ops: EditOp[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < m && j < n) {
-    if (beforeLines[i] === afterLines[j]) {
-      ops.push({ type: "equal", beforeIdx: i, afterIdx: j, line: afterLines[j] });
-      i++;
-      j++;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      ops.push({ type: "delete", beforeIdx: i, afterIdx: j, line: beforeLines[i] });
-      i++;
-    } else {
-      ops.push({ type: "insert", beforeIdx: i, afterIdx: j, line: afterLines[j] });
-      j++;
-    }
+  for (let s = 0; s < suffix; s++) {
+    const bIdx = totalM - suffix + s;
+    const aIdx = totalN - suffix + s;
+    ops.push({ type: "equal", beforeIdx: bIdx, afterIdx: aIdx, line: afterLines[aIdx] });
   }
-  while (i < m) {
-    ops.push({ type: "delete", beforeIdx: i, afterIdx: j, line: beforeLines[i] });
-    i++;
-  }
-  while (j < n) {
-    ops.push({ type: "insert", beforeIdx: i, afterIdx: j, line: afterLines[j] });
-    j++;
-  }
+
   return ops;
 }
 
@@ -141,16 +230,42 @@ export function computeLineDiffHunks(before: string, after: string): DiffHunk[] 
 
 /**
  * Reverts a single diff hunk (by index) in `current` back to its `before` lines,
- * leaving all other hunks intact.
+ * leaving all other hunks intact and preserving original line endings.
  */
 export function revertDiffHunk(before: string, current: string, hunkIndex: number): string {
   const hunks = computeLineDiffHunks(before, current);
   const target = hunks[hunkIndex];
   if (!target) return current;
 
+  const eol = detectEol(current || before);
   const currentLines = splitLines(current);
   const startZero = Math.max(0, target.afterStartLine - 1);
   const deleteCount = target.addedLines.length;
-  currentLines.splice(startZero, deleteCount, ...target.removedLines);
-  return currentLines.join("\n");
+  const result = [
+    ...currentLines.slice(0, startZero),
+    ...target.removedLines,
+    ...currentLines.slice(startZero + deleteCount),
+  ];
+  return result.join(eol);
+}
+
+/**
+ * Applies a single diff hunk (by index) from `current` onto `before` so the baseline
+ * advances cleanly when a reviewer clicks "Keep" on that hunk.
+ */
+export function applyDiffHunk(before: string, current: string, hunkIndex: number): string {
+  const hunks = computeLineDiffHunks(before, current);
+  const target = hunks[hunkIndex];
+  if (!target) return before;
+
+  const eol = detectEol(before || current);
+  const beforeLines = splitLines(before);
+  const startZero = Math.max(0, target.beforeStartLine - 1);
+  const deleteCount = target.removedLines.length;
+  const result = [
+    ...beforeLines.slice(0, startZero),
+    ...target.addedLines,
+    ...beforeLines.slice(startZero + deleteCount),
+  ];
+  return result.join(eol);
 }

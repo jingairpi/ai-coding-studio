@@ -9,7 +9,7 @@
     "db:generate": "prisma generate",
     "db:push": "prisma db push",
     "db:seed": "tsx prisma/seed.ts",
-    "exercises:sync": "tsx prisma/sync-exercises.ts",
+    "exercises:sync": "node ../../scripts/sync-exercises.mjs",
     "db:reset": "rm -f prisma/dev.db prisma/dev.db-wal prisma/dev.db-shm && prisma db push && tsx prisma/seed.ts",
     "test": "vitest run",
     "test:e2e": "playwright test",

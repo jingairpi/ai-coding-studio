@@ -118,6 +118,7 @@ export async function GET(
       runs: session.runs.map((r) => ({
         id: r.id,
         seq: r.seq,
+        evaluationEpoch: r.evaluationEpoch,
         kind: r.kind,
         language: r.language,
         sandboxMode: r.sandboxMode,
@@ -150,8 +151,13 @@ export async function GET(
         payload: JSON.parse(e.payloadJson || "{}"),
         createdAt: e.createdAt.toISOString(),
       })),
-      evaluation: session.evaluation
-        ? {
+      evaluation:
+        session.evaluation &&
+        !(
+          session.status === "EVALUATING" &&
+          session.evaluation.evaluationEpoch !== session.evaluationEpoch
+        )
+          ? {
             id: session.evaluation.id,
             evaluationEpoch: session.evaluation.evaluationEpoch,
             status: session.evaluation.status,

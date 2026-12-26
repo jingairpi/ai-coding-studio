@@ -2,13 +2,27 @@ import type { TestCaseResult } from "@ais/shared";
 
 export const RESULT_MARKER = "__AIS_RESULT__:";
 
-export function buildPythonRunnerScript(marker: string = RESULT_MARKER): string {
+/**
+ * Generates an isolated Python unittest runner.
+ * - Launched with `python3 -I _ais_runner.py` so candidate files (e.g. `json.py` or `unittest.py`)
+ *   cannot shadow stdlib imports before the runner initializes.
+ * - Loads ONLY the explicitly manifest-listed `testFilePaths` (when non-empty), preventing
+ *   candidate-created test files under `tests/` from padding or diluting official scores.
+ */
+export function buildPythonRunnerScript(
+  marker: string = RESULT_MARKER,
+  testFilePaths: ReadonlyArray<string> = []
+): string {
+  const serializedFiles = JSON.stringify(testFilePaths);
   return `
+import importlib.util
 import json
 import os
 import sys
 import time
 import unittest
+
+EXPLICIT_TEST_FILES = ${serializedFiles}
 
 class AisTestResult(unittest.TestResult):
     def __init__(self):
@@ -84,6 +98,16 @@ class AisTestResult(unittest.TestResult):
             "error": self._exc_info_to_string(err, test),
         })
 
+    def addUnexpectedSuccess(self, test):
+        super().addUnexpectedSuccess(test)
+        self._recorded.add(test.id())
+        self.cases.append({
+            "name": test.id(),
+            "passed": False,
+            "durationMs": self._duration_ms(test),
+            "error": "Unexpected success",
+        })
+
 def _flatten_tests(suite):
     for item in suite:
         if isinstance(item, unittest.TestSuite):
@@ -91,11 +115,52 @@ def _flatten_tests(suite):
         else:
             yield item
 
+def _load_explicit_suite(loader, paths):
+    suite = unittest.TestSuite()
+    load_errors = []
+    cwd = os.getcwd()
+    for idx, rel in enumerate(paths):
+        full = os.path.join(cwd, rel)
+        if not os.path.isfile(full):
+            load_errors.append({
+                "name": f"load:{rel}",
+                "passed": False,
+                "durationMs": 0,
+                "error": f"Official test file not found: {rel}",
+            })
+            continue
+        safe_slug = "".join(ch if ch.isalnum() else "_" for ch in rel)
+        mod_name = f"_ais_test_{idx}_{safe_slug}"
+        try:
+            spec = importlib.util.spec_from_file_location(mod_name, full)
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"Could not create module spec for {rel}")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            spec.loader.exec_module(mod)
+            suite.addTests(loader.loadTestsFromModule(mod))
+        except Exception:
+            import traceback
+            load_errors.append({
+                "name": f"import:{rel}",
+                "passed": False,
+                "durationMs": 0,
+                "error": traceback.format_exc(),
+            })
+    return suite, load_errors
+
 def main():
-    sys.path.insert(0, os.getcwd())
+    # Add workspace AFTER stdlib imports are already resolved under -I isolation
+    cwd = os.getcwd()
+    if cwd not in sys.path:
+        sys.path.insert(0, cwd)
     loader = unittest.TestLoader()
-    target_dir = "tests" if os.path.isdir("tests") else "."
-    discovered = loader.discover(start_dir=target_dir, pattern="test_*.py")
+    load_errors = []
+    if EXPLICIT_TEST_FILES:
+        discovered, load_errors = _load_explicit_suite(loader, EXPLICIT_TEST_FILES)
+    else:
+        target_dir = "tests" if os.path.isdir("tests") else "."
+        discovered = loader.discover(start_dir=target_dir, pattern="test_*.py")
     test_filter = os.environ.get("AIS_TEST_FILTER", "").strip()
     if test_filter:
         all_tests = list(_flatten_tests(discovered))
@@ -112,16 +177,17 @@ def main():
         suite = discovered
     result = AisTestResult()
     suite.run(result)
-    passed = sum(1 for c in result.cases if c["passed"])
-    total = len(result.cases)
-    for c in result.cases:
+    all_cases = result.cases + ([] if test_filter else load_errors)
+    passed = sum(1 for c in all_cases if c["passed"])
+    total = len(all_cases)
+    for c in all_cases:
         status = "PASS" if c["passed"] else "FAIL"
         print(f"[{status}] {c['name']} ({c['durationMs']}ms)")
         if not c["passed"] and c.get("error"):
             print(c["error"].strip())
-    payload = {"passed": passed, "total": total, "cases": result.cases}
-    print("${marker}" + json.dumps(payload))
-    sys.exit(0 if total > 0 and passed == total else 1)
+    payload = {"passed": passed, "total": total, "cases": all_cases}
+    print("${marker}" + json.dumps(payload), flush=True)
+    sys.exit(0 if total > 0 and passed == total and result.wasSuccessful() and not (not test_filter and load_errors) else 1)
 
 if __name__ == "__main__":
     main()
@@ -130,11 +196,21 @@ if __name__ == "__main__":
 
 export const PYTHON_RUNNER_SCRIPT = buildPythonRunnerScript(RESULT_MARKER);
 
-export function buildNodeRunnerScript(marker: string = RESULT_MARKER): string {
+/**
+ * Generates an isolated Node `node:test` runner that executes ONLY the explicitly
+ * manifest-listed `testFilePaths` (preventing candidate-created test files from padding scores).
+ */
+export function buildNodeRunnerScript(
+  marker: string = RESULT_MARKER,
+  testFilePaths: ReadonlyArray<string> = []
+): string {
+  const serializedFiles = JSON.stringify(testFilePaths);
   return `
 import { run } from "node:test";
 import fs from "node:fs";
 import path from "node:path";
+
+const EXPLICIT_TEST_FILES = ${serializedFiles};
 
 function collectTestFiles(dir) {
   const out = [];
@@ -150,7 +226,9 @@ function collectTestFiles(dir) {
   return out.sort();
 }
 
-const files = collectTestFiles(path.join(process.cwd(), "tests"));
+const files = EXPLICIT_TEST_FILES.length > 0
+  ? EXPLICIT_TEST_FILES.map((p) => path.join(process.cwd(), p)).filter((p) => fs.existsSync(p))
+  : collectTestFiles(path.join(process.cwd(), "tests"));
 const fileNameSet = new Set(files.flatMap((f) => [f, path.relative(process.cwd(), f), path.basename(f)]));
 const rawFilter = (process.env.AIS_TEST_FILTER || "").trim();
 const escapedFilter = rawFilter.replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&");
@@ -164,6 +242,8 @@ async function executeRun(pattern) {
       if (
         event.data.nesting === 0 &&
         event.data.name &&
+        !event.data.skip &&
+        !event.data.todo &&
         !fileNameSet.has(event.data.name) &&
         event.data.name !== event.data.file
       ) {
@@ -197,7 +277,7 @@ const cases = await executeRun(escapedFilter ? new RegExp("^" + escapedFilter + 
 const passed = cases.filter((c) => c.passed).length;
 const total = cases.length;
 console.log("${marker}" + JSON.stringify({ passed, total, cases }));
-process.exit(total > 0 && passed === total ? 0 : 1);
+process.exitCode = total > 0 && passed === total ? 0 : 1;
 `.trimStart();
 }
 
@@ -238,6 +318,10 @@ export function parseMarkerOutput(
   };
 }
 
+/**
+ * Parses `go test -json` output and normalizes to leaf test cases so parent tests
+ * with subtests (`TestParent` + `TestParent/SubA`) are not double-counted.
+ */
 export function parseGoTestJsonOutput(stdout: string): {
   passed: number;
   total: number;
@@ -245,7 +329,7 @@ export function parseGoTestJsonOutput(stdout: string): {
   cleanedStdout: string;
 } {
   const outputByTest = new Map<string, string[]>();
-  const cases: TestCaseResult[] = [];
+  const rawCases: TestCaseResult[] = [];
   const prettyLines: string[] = [];
 
   for (const rawLine of stdout.split(/\r?\n/)) {
@@ -265,7 +349,7 @@ export function parseGoTestJsonOutput(stdout: string): {
       } else if (evt.Test && (evt.Action === "pass" || evt.Action === "fail")) {
         const passed = evt.Action === "pass";
         const logs = outputByTest.get(evt.Test)?.join("\n");
-        cases.push({
+        rawCases.push({
           name: evt.Test,
           passed,
           durationMs: typeof evt.Elapsed === "number" ? Math.round(evt.Elapsed * 1000) : undefined,
@@ -278,6 +362,19 @@ export function parseGoTestJsonOutput(stdout: string): {
       // Ignore non-JSON lines
     }
   }
+
+  // Filter out parent tests that have child subtests ONLY when the parent's outcome is
+  // explained by its children (keep an independently failed parent whose subtests all passed!).
+  const cases = rawCases.filter((c) => {
+    const children = rawCases.filter(
+      (other) => other.name !== c.name && other.name.startsWith(`${c.name}/`)
+    );
+    if (children.length === 0) return true;
+    if (!c.passed && children.every((ch) => ch.passed)) {
+      return true;
+    }
+    return false;
+  });
 
   const passed = cases.filter((c) => c.passed).length;
   return {

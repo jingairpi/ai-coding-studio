@@ -16,7 +16,7 @@ const PRESETS: Array<{ name: string; config: Partial<BrandConfig> }> = [
     },
   },
   {
-    name: "Neocloud Emerald",
+    name: "Emerald",
     config: {
       primaryColor: "#059669",
       accentColor: "#0284c7",

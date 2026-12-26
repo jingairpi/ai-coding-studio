@@ -6,6 +6,7 @@ metadata:
   annotations:
     # Keep SSE & streaming AI reconnects on the same replica when healthy for <10ms local push
     # (cross-pod failover and state sync remain guaranteed via PostgreSQL DB catch-up & atomic leases).
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
     nginx.ingress.kubernetes.io/affinity: "cookie"
     nginx.ingress.kubernetes.io/session-cookie-name: "ais_ingress_affinity"
     nginx.ingress.kubernetes.io/session-cookie-samesite: "Lax"
@@ -14,6 +15,10 @@ metadata:
     nginx.ingress.kubernetes.io/proxy-buffering: "off"
 spec:
   ingressClassName: nginx
+  tls:
+    - hosts:
+        - interviews.example.com
+      secretName: ai-coding-studio-tls
   rules:
     - host: interviews.example.com
       http:

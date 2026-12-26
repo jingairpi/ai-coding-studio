@@ -4,7 +4,11 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { sanitizeTestNameFilter, sanitizeWorkspacePath, type Language } from "@ais/shared";
-import { executeInK8sPod, isK8sSandboxConfigured } from "./k8s-executor.ts";
+import {
+  executeInK8sPod,
+  isK8sSandboxConfigured,
+  preserveHeadAndTailOutput,
+} from "./k8s-executor.ts";
 import {
   buildNodeRunnerScript,
   buildPythonRunnerScript,
@@ -66,7 +70,7 @@ function buildSanitizedEnv(workDir: string, testNameFilter?: string): Record<str
   return {
     PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin",
     HOME: workDir,
-    TMPDIR: workDir,
+    TMPDIR: path.join(workDir, ".tmp"),
     GOCACHE: path.join(workDir, ".gocache"),
     GOPATH: path.join(workDir, ".gopath"),
     PYTHONDONTWRITEBYTECODE: "1",
@@ -86,10 +90,11 @@ function runSubprocess(
   }
 ): Promise<{ exitCode: number; stdout: string; stderr: string; timedOut: boolean }> {
   return new Promise((resolve) => {
-    let stdout = "";
-    let stderr = "";
-    let stdoutTruncated = false;
-    let stderrTruncated = false;
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const CAP_BYTES = 2 * 1024 * 1024;
     let timedOut = false;
 
     const child = spawn(command, args, {
@@ -119,35 +124,33 @@ function runSubprocess(
       killTree();
     }, options.timeoutMs);
 
-    child.stdout.on("data", (chunk: Buffer) => {
-      if (stdout.length < MAX_OUTPUT_BYTES) {
-        stdout += chunk.toString("utf8");
-        if (stdout.length >= MAX_OUTPUT_BYTES) {
-          stdout = stdout.slice(0, MAX_OUTPUT_BYTES) + "\n...[stdout truncated]";
-          stdoutTruncated = true;
-        }
-      } else if (!stdoutTruncated) {
-        stdoutTruncated = true;
+    const pushChunk = (chunks: Buffer[], currentBytes: number, chunk: Buffer): number => {
+      if (currentBytes < CAP_BYTES) {
+        chunks.push(chunk);
+        return currentBytes + chunk.length;
       }
+      // Keep head chunk + rolling tail chunks so trailing result markers are never clipped
+      chunks.push(chunk);
+      if (chunks.length > 64) {
+        chunks.splice(1, chunks.length - 33);
+      }
+      return currentBytes;
+    };
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutBytes = pushChunk(stdoutChunks, stdoutBytes, chunk);
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
-      if (stderr.length < MAX_OUTPUT_BYTES) {
-        stderr += chunk.toString("utf8");
-        if (stderr.length >= MAX_OUTPUT_BYTES) {
-          stderr = stderr.slice(0, MAX_OUTPUT_BYTES) + "\n...[stderr truncated]";
-          stderrTruncated = true;
-        }
-      } else if (!stderrTruncated) {
-        stderrTruncated = true;
-      }
+      stderrBytes = pushChunk(stderrChunks, stderrBytes, chunk);
     });
 
     child.on("error", (err) => {
       clearTimeout(timer);
+      const stderr = Buffer.concat(stderrChunks).toString("utf8");
       resolve({
         exitCode: 127,
-        stdout,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
         stderr: stderr ? `${stderr}\n${err.message}` : err.message,
         timedOut: false,
       });
@@ -157,8 +160,8 @@ function runSubprocess(
       clearTimeout(timer);
       resolve({
         exitCode: code ?? (timedOut ? 124 : 1),
-        stdout,
-        stderr,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
         timedOut,
       });
     });
@@ -279,20 +282,30 @@ export async function executeInSandbox(
 
   const runNonce = crypto.randomBytes(8).toString("hex");
   const resultMarker = `__AIS_RESULT_${runNonce}__:`;
+  const authoritativeTestPaths = request.testFiles.map((tf) => sanitizeWorkspacePath(tf.path));
+
+  const isCandidateTestShadow = (safePath: string): boolean => {
+    if (request.language === "go" && safePath.endsWith("_test.go") && authoritativeTestPaths.length > 0) {
+      return true;
+    }
+    return false;
+  };
 
   if (sandboxMode === "K8S_POD") {
-    // Validate & layer files in identical precedence order: workspace -> immutable tests -> immutable runner
+    // Validate & layer files in strict order: workspace (excluding Go test shadows) -> immutable tests -> immutable runner
     const layered = new Map<string, string>();
     for (const file of request.workspaceFiles) {
-      layered.set(sanitizeWorkspacePath(file.path), file.content);
+      const sp = sanitizeWorkspacePath(file.path);
+      if (isCandidateTestShadow(sp)) continue;
+      layered.set(sp, file.content);
     }
     for (const testFile of request.testFiles) {
       layered.set(sanitizeWorkspacePath(testFile.path), testFile.content);
     }
     if (request.language === "python") {
-      layered.set("_ais_runner.py", buildPythonRunnerScript(resultMarker));
+      layered.set("_ais_runner.py", buildPythonRunnerScript(resultMarker, authoritativeTestPaths));
     } else if (request.language === "typescript") {
-      layered.set("_ais_runner.mjs", buildNodeRunnerScript(resultMarker));
+      layered.set("_ais_runner.mjs", buildNodeRunnerScript(resultMarker, authoritativeTestPaths));
     }
     const goRegex = safeFilter ? buildGoExactTestRegex(safeFilter) : undefined;
     return executeInK8sPod({
@@ -308,9 +321,11 @@ export async function executeInSandbox(
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "ais-sandbox-"));
 
   try {
-    // Write candidate workspace files FIRST, validating every path.
+    await fs.mkdir(path.join(workDir, ".tmp"), { recursive: true });
+    // Write candidate workspace files FIRST, validating every path and skipping Go *_test.go shadows.
     for (const file of request.workspaceFiles) {
       const safePath = sanitizeWorkspacePath(file.path);
+      if (isCandidateTestShadow(safePath)) continue;
       await writeSafeFile(workDir, safePath, file.content);
     }
 
@@ -320,11 +335,19 @@ export async function executeInSandbox(
       await writeSafeFile(workDir, safePath, testFile.content);
     }
 
-    // Write immutable runner script last with per-run nonce marker (reserved filename blocked from candidate writes).
+    // Write immutable runner script last with per-run nonce marker and authoritative test list.
     if (request.language === "python") {
-      await writeSafeFile(workDir, "_ais_runner.py", buildPythonRunnerScript(resultMarker));
+      await writeSafeFile(
+        workDir,
+        "_ais_runner.py",
+        buildPythonRunnerScript(resultMarker, authoritativeTestPaths)
+      );
     } else if (request.language === "typescript") {
-      await writeSafeFile(workDir, "_ais_runner.mjs", buildNodeRunnerScript(resultMarker));
+      await writeSafeFile(
+        workDir,
+        "_ais_runner.mjs",
+        buildNodeRunnerScript(resultMarker, authoritativeTestPaths)
+      );
     }
 
     let command: string;
@@ -336,7 +359,7 @@ export async function executeInSandbox(
       const goRegex = safeFilter ? buildGoExactTestRegex(safeFilter) : "";
       const innerCmd =
         request.language === "python"
-          ? ["python3", "_ais_runner.py"]
+          ? ["python3", "-I", "_ais_runner.py"]
           : request.language === "typescript"
             ? ["node", "--experimental-strip-types", "_ais_runner.mjs"]
             : safeFilter
@@ -364,6 +387,8 @@ export async function executeInSandbox(
         "--security-opt=no-new-privileges",
         "-e",
         "HOME=/work",
+        "-e",
+        "TMPDIR=/work/.tmp",
         "-e",
         "GOCACHE=/work/.gocache",
         "-e",
@@ -393,7 +418,7 @@ export async function executeInSandbox(
           };
         }
         command = "python3";
-        args = ["_ais_runner.py"];
+        args = ["-I", "_ais_runner.py"];
       } else if (request.language === "typescript") {
         if (!commandExists("node")) {
           return {
@@ -457,6 +482,9 @@ export async function executeInSandbox(
 
     const durationMs = Date.now() - startedAt;
 
+    const displayStdout = preserveHeadAndTailOutput(runResult.stdout, MAX_OUTPUT_BYTES).trim();
+    const displayStderr = preserveHeadAndTailOutput(runResult.stderr, MAX_OUTPUT_BYTES).trim();
+
     if (runResult.timedOut) {
       return {
         status: "TIMEOUT",
@@ -465,8 +493,8 @@ export async function executeInSandbox(
         totalCount: 0,
         exitCode: 124,
         durationMs,
-        stdout: runResult.stdout.trim(),
-        stderr: `Execution timed out after ${timeoutMs}ms.\n${runResult.stderr}`.trim(),
+        stdout: displayStdout,
+        stderr: `Execution timed out after ${timeoutMs}ms.\n${displayStderr}`.trim(),
         testCases: [],
       };
     }
@@ -479,10 +507,10 @@ export async function executeInSandbox(
         totalCount: 0,
         exitCode: 137,
         durationMs,
-        stdout: runResult.stdout.trim(),
+        stdout: displayStdout,
         stderr: [
           "Execution terminated due to container memory/resource limit (exit code 137).",
-          runResult.stderr.trim(),
+          displayStderr,
         ]
           .filter(Boolean)
           .join("\n"),
@@ -498,9 +526,9 @@ export async function executeInSandbox(
         totalCount: 0,
         exitCode: runResult.exitCode,
         durationMs,
-        stdout: runResult.stdout.trim(),
+        stdout: displayStdout,
         stderr:
-          runResult.stderr.trim() ||
+          displayStderr ||
           `Docker container infrastructure failure (exit code ${runResult.exitCode}).`,
         testCases: [],
       };
@@ -526,8 +554,8 @@ export async function executeInSandbox(
         totalCount: parsed.total,
         exitCode: runResult.exitCode,
         durationMs,
-        stdout: parsed.cleanedStdout,
-        stderr: [zeroMatchNote, runResult.stderr.trim()].filter(Boolean).join("\n"),
+        stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
+        stderr: [zeroMatchNote, displayStderr].filter(Boolean).join("\n"),
         testCases: parsed.cases,
       };
     }
@@ -541,8 +569,8 @@ export async function executeInSandbox(
         totalCount: 0,
         exitCode: runResult.exitCode,
         durationMs,
-        stdout: runResult.stdout.trim(),
-        stderr: runResult.stderr.trim() || "Runner did not produce structured test output.",
+        stdout: displayStdout,
+        stderr: displayStderr || "Runner did not produce structured test output.",
         testCases: [],
       };
     }
@@ -565,8 +593,8 @@ export async function executeInSandbox(
       totalCount: parsed.total,
       exitCode: runResult.exitCode,
       durationMs,
-      stdout: parsed.cleanedStdout,
-      stderr: [zeroMatchNote, runResult.stderr.trim()].filter(Boolean).join("\n"),
+      stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
+      stderr: [zeroMatchNote, displayStderr].filter(Boolean).join("\n"),
       testCases: parsed.cases,
     };
   } finally {

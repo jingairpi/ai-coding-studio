@@ -3,8 +3,19 @@ import crypto from "node:crypto";
 const DEV_FALLBACK_KEY = "dev-encryption-key-change-in-production-32bytes";
 
 function getDerivedKey(): Buffer {
-  const raw = process.env.APP_ENCRYPTION_KEY || DEV_FALLBACK_KEY;
-  return crypto.createHash("sha256").update(raw).digest();
+  const raw = process.env.APP_ENCRYPTION_KEY;
+  const isStrictProd =
+    process.env.NODE_ENV === "production" &&
+    process.env.AIS_ALLOW_TRUSTED_LOCAL_FALLBACK !== "true";
+  if (
+    isStrictProd &&
+    (!raw || raw === DEV_FALLBACK_KEY || raw.length < 24 || /^CHANGE_ME/i.test(raw))
+  ) {
+    throw new Error(
+      "APP_ENCRYPTION_KEY must be set to a strong non-placeholder random secret (24+ chars) in production."
+    );
+  }
+  return crypto.createHash("sha256").update(raw || DEV_FALLBACK_KEY).digest();
 }
 
 export function encryptSecret(plaintext: string): string {

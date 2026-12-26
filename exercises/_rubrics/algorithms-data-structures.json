@@ -1,0 +1,55 @@
+{
+  "id": "algorithms-data-structures",
+  "name": "Algorithms & Data Structures",
+  "description": "Rubric focused on algorithmic correctness, asymptotic efficiency, clarity, and AI-assisted reasoning.",
+  "dimensions": [
+    {
+      "key": "correctness",
+      "name": "Algorithmic Correctness & Edge Cases",
+      "description": "Produces exact outputs across nominal, degenerate, empty, duplicate, and boundary test cases.",
+      "weight": 40,
+      "anchors": {
+        "1": "Fails fundamental cases or terminates with runtime errors.",
+        "2": "Handles standard examples but fails corner cases or boundary inputs.",
+        "3": "Passes almost all tests with solid handling of edge conditions.",
+        "4": "Passes all visible and hidden tests, including tricky boundary and degenerate inputs."
+      }
+    },
+    {
+      "key": "complexity",
+      "name": "Time & Space Complexity",
+      "description": "Selects appropriate data structures and achieves near-optimal asymptotic performance without wasted work.",
+      "weight": 25,
+      "anchors": {
+        "1": "Brute-force solution that times out or blows up memory on moderate inputs.",
+        "2": "Suboptimal complexity or unnecessary allocations where a cleaner data structure exists.",
+        "3": "Solid asymptotic complexity with well-chosen standard data structures.",
+        "4": "Optimal time and space complexity with clean, predictable performance under scale."
+      }
+    },
+    {
+      "key": "code_quality",
+      "name": "Clarity & Maintainability",
+      "description": "Readable control flow, clear naming, concise helper decomposition, and absence of dead code.",
+      "weight": 15,
+      "anchors": {
+        "1": "Hard to follow, convoluted control flow, or fragile magic constants.",
+        "2": "Readable in parts but overly verbose or inconsistently structured.",
+        "3": "Clean, idiomatic, easy to review and maintain.",
+        "4": "Exceptionally clear, idiomatic, self-documenting code with crisp abstractions."
+      }
+    },
+    {
+      "key": "ai_collaboration",
+      "name": "AI Collaboration & Independent Reasoning",
+      "description": "Uses AI as a sounding board for edge cases and trade-offs while demonstrating clear independent understanding.",
+      "weight": 20,
+      "anchors": {
+        "1": "Delegates entire solution blindly without verifying invariants or complexity.",
+        "2": "Asks generic prompts and accepts code with minimal scrutiny.",
+        "3": "Uses AI selectively, checks complexity/correctness, and adapts suggestions thoughtfully.",
+        "4": "Demonstrates strong independent reasoning, challenges AI assumptions, and verifies every accepted diff."
+      }
+    }
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "id": "fullstack-api",
+  "name": "Fullstack & API Engineering",
+  "description": "Rubric for service APIs, validation contracts, billing/ledger engines, and transactional workflows.",
+  "dimensions": [
+    {
+      "key": "correctness",
+      "name": "Contract & Functional Correctness",
+      "description": "Satisfies API contracts, calculation precision, idempotency, and all visible and hidden test assertions.",
+      "weight": 35,
+      "anchors": {
+        "1": "Breaks core API contract or produces inaccurate calculations.",
+        "2": "Meets basic happy-path requirements but misses rounding, idempotency, or edge states.",
+        "3": "Accurately satisfies core and hidden behaviors with minor boundary issues.",
+        "4": "Passes all visible and hidden checks with exact precision, idempotency, and clean contract adherence."
+      }
+    },
+    {
+      "key": "api_design",
+      "name": "Modularity, Validation & Error Handling",
+      "description": "Clear domain boundaries, input validation, deterministic error handling, and maintainable structure.",
+      "weight": 25,
+      "anchors": {
+        "1": "Silently swallows errors or mixes unrelated concerns across files.",
+        "2": "Basic validation present but inconsistent error handling or duplicated business rules.",
+        "3": "Clean modular boundaries with explicit validation and clear failure paths.",
+        "4": "Exemplary domain modeling, strict input validation, zero silent failures, and clean extensibility."
+      }
+    },
+    {
+      "key": "verification",
+      "name": "Testing & Defensive Verification",
+      "description": "Iteratively verifies behavior, reproduces failures accurately, and guards against regressions.",
+      "weight": 20,
+      "anchors": {
+        "1": "Submits without verifying changes against the test suite.",
+        "2": "Runs tests infrequently and debugs reactively.",
+        "3": "Tests changes consistently and resolves failures systematically.",
+        "4": "Validates edge cases proactively, checks regressions after every edit, and confirms full suite health."
+      }
+    },
+    {
+      "key": "ai_collaboration",
+      "name": "AI Collaboration & Review Discipline",
+      "description": "Provides crisp domain context to AI, inspects diffs carefully, and ensures generated code fits project contracts.",
+      "weight": 20,
+      "anchors": {
+        "1": "Copies AI code verbatim without reviewing types, contracts, or edge cases.",
+        "2": "Uses AI superficially with minimal iteration or diff review.",
+        "3": "Collaborates effectively with AI, verifying generated changes against requirements and tests.",
+        "4": "Guides AI precisely on contracts and edge cases, audits hunks selectively, and refines code cleanly."
+      }
+    }
+  ]
+}

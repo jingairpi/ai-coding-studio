@@ -11,7 +11,19 @@ const STAFF_TTL_SEC = 60 * 60 * 12; // 12 hours
 const CANDIDATE_TTL_SEC = 60 * 60 * 8; // 8 hours
 
 function getSessionSecret(): string {
-  return process.env.SESSION_SECRET || DEV_SESSION_SECRET;
+  const raw = process.env.SESSION_SECRET;
+  const isStrictProd =
+    process.env.NODE_ENV === "production" &&
+    process.env.AIS_ALLOW_TRUSTED_LOCAL_FALLBACK !== "true";
+  if (
+    isStrictProd &&
+    (!raw || raw === DEV_SESSION_SECRET || raw.length < 24 || /^CHANGE_ME/i.test(raw))
+  ) {
+    throw new Error(
+      "SESSION_SECRET must be set to a strong non-placeholder random secret (24+ chars) in production."
+    );
+  }
+  return raw || DEV_SESSION_SECRET;
 }
 
 export function hashPassword(password: string): string {

@@ -159,6 +159,7 @@ export async function GET(
       };
       void checkPresenceFlip();
 
+      if (closed) return;
       pollInterval = setInterval(() => {
         if (closed) return;
         void checkAndEnforceTimeout(id).catch(() => undefined);

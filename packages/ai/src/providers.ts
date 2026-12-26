@@ -20,6 +20,27 @@ export interface RuntimeModelConfig {
   outputCostPer1k: number;
 }
 
+function isLoopbackUrl(rawUrl: string | null | undefined): boolean {
+  if (!rawUrl) return false;
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
+function isOpenRouterUrl(rawUrl: string | null | undefined): boolean {
+  if (!rawUrl) return false;
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === "openrouter.ai" || host.endsWith(".openrouter.ai");
+  } catch {
+    return false;
+  }
+}
+
 export function resolveApiKey(config: RuntimeModelConfig): string | undefined {
   if (config.encryptedApiKey) {
     return decryptSecret(config.encryptedApiKey);
@@ -27,15 +48,22 @@ export function resolveApiKey(config: RuntimeModelConfig): string | undefined {
   if (config.apiKeyEnvVar) {
     return process.env[config.apiKeyEnvVar];
   }
+  // Never send default official provider keys to custom third-party baseUrls
+  const hasCustomBaseUrl = Boolean(config.baseUrl?.trim());
   switch (config.provider) {
     case "OPENAI":
-      return process.env.OPENAI_API_KEY;
+      return hasCustomBaseUrl ? undefined : process.env.OPENAI_API_KEY;
     case "ANTHROPIC":
-      return process.env.ANTHROPIC_API_KEY;
+      return hasCustomBaseUrl ? undefined : process.env.ANTHROPIC_API_KEY;
     case "GOOGLE":
-      return process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+      return hasCustomBaseUrl ? undefined : process.env.GOOGLE_GENERATIVE_AI_API_KEY;
     case "OPENAI_COMPATIBLE":
-      return process.env.OPENROUTER_API_KEY || process.env.OPENAI_API_KEY;
+      // Never forward OPENAI_API_KEY to arbitrary third-party compatible endpoints.
+      // Allow OpenRouter key only for verified openrouter.ai hostnames, and dummy key only for loopback.
+      if (process.env.OPENROUTER_API_KEY && isOpenRouterUrl(config.baseUrl)) {
+        return process.env.OPENROUTER_API_KEY;
+      }
+      return isLoopbackUrl(config.baseUrl) ? "local-no-auth" : undefined;
     case "MOCK":
       return "mock-key";
   }
@@ -88,14 +116,23 @@ export function createLanguageModel(config: RuntimeModelConfig): LanguageModelV1
   }
 }
 
+export function safeTokenCount(raw: unknown, fallback: number): number {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+    return Math.round(raw);
+  }
+  return Math.max(0, Math.round(fallback));
+}
+
 export function estimateCostUsd(
   config: Pick<RuntimeModelConfig, "inputCostPer1k" | "outputCostPer1k">,
   inputTokens: number,
   outputTokens: number
 ): number {
+  const safeIn = safeTokenCount(inputTokens, 0);
+  const safeOut = safeTokenCount(outputTokens, 0);
   const cost =
-    (inputTokens / 1000) * config.inputCostPer1k +
-    (outputTokens / 1000) * config.outputCostPer1k;
+    (safeIn / 1000) * config.inputCostPer1k +
+    (safeOut / 1000) * config.outputCostPer1k;
   return Math.round(cost * 1_000_000) / 1_000_000;
 }
 

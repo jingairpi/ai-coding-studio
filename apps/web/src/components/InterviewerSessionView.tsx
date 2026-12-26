@@ -244,7 +244,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
   const [followUpText, setFollowUpText] = useState("");
   const [controlFeedback, setControlFeedback] = useState<string | null>(null);
 
-  const [overrides, setOverrides] = useState<Record<string, { score: number; note: string }>>({});
+  const [overrides, setOverrides] = useState<Record<string, { score?: number; note: string }>>({});
   const lastEvalKeyRef = useRef<string | null>(null);
   const [interviewerSummary, setInterviewerSummary] = useState("");
   const [decision, setDecision] = useState("HIRE");
@@ -265,10 +265,10 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
       lastEvalKeyRef.current = null;
       setOverrides({});
     } else {
-      const evalKey = `${s.evaluation.id}:${s.evaluation.evaluationEpoch ?? 0}:${s.evaluation.status}`;
+      const evalKey = `${s.evaluation.id}:${s.evaluation.evaluationEpoch ?? 0}:${s.evaluation.status}:${s.evaluation.decidedAt ?? ""}`;
       if (lastEvalKeyRef.current !== evalKey) {
         lastEvalKeyRef.current = evalKey;
-        const init: Record<string, { score: number; note: string }> = {};
+        const init: Record<string, { score?: number; note: string }> = {};
         for (const ov of s.evaluation.interviewerOverrides) {
           init[ov.dimensionKey] = { score: ov.score, note: ov.note ?? "" };
         }
@@ -298,17 +298,23 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
     }
   }, [followCandidate, selectedSnapshotIdx, session?.candidateActiveFile, session?.files]);
 
-  // Live SSE stream for Interviewer Console
+  // Live SSE stream for Interviewer Console (debounced to coalesce rapid event bursts)
   useEffect(() => {
     const es = new EventSource(`/api/sessions/${sessionId}/stream`);
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
     es.onopen = () => setLiveConnected(true);
     es.onerror = () => setLiveConnected(false);
     const onTimeline = () => {
-      void fetchSession();
+      if (refreshTimer) return;
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        void fetchSession();
+      }, 350);
     };
     es.addEventListener("timeline", onTimeline);
     es.addEventListener("presence", onTimeline);
     return () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
       es.removeEventListener("timeline", onTimeline);
       es.removeEventListener("presence", onTimeline);
       es.close();
@@ -375,21 +381,26 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
     }
   }
 
-  async function handleControl(payload: Record<string, unknown>, message: string) {
+  async function handleControl(payload: Record<string, unknown>, message: string): Promise<boolean> {
     const res = await fetch(`/api/sessions/${sessionId}/control`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+    const data = await res.json().catch(() => ({}));
     if (res.ok) {
-      const data = await res.json().catch(() => ({}));
-      const skipped = Array.isArray(data.skippedFiles) && data.skippedFiles.length > 0
-        ? ` (preserved candidate edits: ${data.skippedFiles.join(", ")})`
-        : "";
+      const skipped =
+        Array.isArray(data.skippedFiles) && data.skippedFiles.length > 0
+          ? ` (preserved candidate edits: ${data.skippedFiles.join(", ")})`
+          : "";
       setControlFeedback(`${message}${skipped}`);
       setTimeout(() => setControlFeedback(null), 4500);
       await fetchSession();
+      return true;
     }
+    setControlFeedback(`Action failed: ${data.error || `HTTP ${res.status}`}`);
+    setTimeout(() => setControlFeedback(null), 5000);
+    return false;
   }
 
   async function handleSubmitDecision(e: React.FormEvent) {
@@ -413,7 +424,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
         .filter((dim) => overrides[dim.key]?.score !== undefined)
         .map((dim) => ({
           dimensionKey: dim.key,
-          score: overrides[dim.key].score,
+          score: overrides[dim.key].score!,
           note: overrides[dim.key]?.note || undefined,
         }));
       const res = await fetch(`/api/sessions/${sessionId}/decision`, {
@@ -708,16 +719,16 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
             );
           })}
 
-          {(session.status === "ACTIVE" || session.status === "LOBBY") && (
+          {(session.status === "ACTIVE" || session.status === "LOBBY" || session.status === "SCHEDULED") && (
             <form
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
                 if (!followUpText.trim()) return;
-                void handleControl(
+                const ok = await handleControl(
                   { action: "SEND_FOLLOWUP", text: followUpText.trim() },
                   "Follow-up prompt delivered to candidate."
                 );
-                setFollowUpText("");
+                if (ok) setFollowUpText("");
               }}
               className="flex-1 min-w-[240px] flex gap-2"
             >
@@ -949,7 +960,11 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                         )}
                         <div>
                           <span className="font-semibold text-slate-900">
-                            {r.kind === "HIDDEN_EVAL" ? "Hidden Eval Suite" : "Visible Tests"}
+                            {r.kind === "HIDDEN_EVAL"
+                              ? "Hidden Eval Suite"
+                              : r.kind === "VISIBLE_EVAL"
+                                ? "Final Visible Eval"
+                                : "Visible Tests"}
                           </span>
                           <span className="ml-2 font-mono text-slate-600">
                             {r.passedCount}/{r.totalCount} passed
@@ -1186,6 +1201,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                                 Score:
                                 <select
                                   data-testid={`override-score-${dim.key}`}
+                                  disabled={session.status === "DECIDED"}
                                   value={currentVal}
                                   onChange={(e) =>
                                     setOverrides((prev) => ({
@@ -1196,7 +1212,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                                       },
                                     }))
                                   }
-                                  className="rounded border border-indigo-300 bg-indigo-50 px-2 py-0.5 text-xs font-semibold"
+                                  className="rounded border border-indigo-300 bg-indigo-50 disabled:opacity-50 px-2 py-0.5 text-xs font-semibold"
                                 >
                                   {currentVal === "" && <option value="">Select…</option>}
                                   <option value={1}>1 / 4</option>
@@ -1214,6 +1230,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                           <input
                             type="text"
                             data-testid={`override-note-${dim.key}`}
+                            disabled={session.status === "DECIDED"}
                             placeholder="Optional override rationale..."
                             value={overrides[dim.key]?.note ?? ""}
                             onChange={(e) => {
@@ -1221,14 +1238,13 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                               setOverrides((prev) => {
                                 const existingScore =
                                   prev[dim.key]?.score ?? (hasGroundedAi ? aiDim!.score : undefined);
-                                if (existingScore === undefined) return prev;
                                 return {
                                   ...prev,
                                   [dim.key]: { score: existingScore, note: nextNote },
                                 };
                               });
                             }}
-                            className="w-full rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-700"
+                            className="w-full rounded border border-slate-200 bg-slate-50 disabled:opacity-50 px-2 py-1 text-[11px] text-slate-700"
                           />
                         )}
                         {aiDim && aiDim.evidenceRefs.length > 0 && (
@@ -1338,9 +1354,10 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                     </label>
                     <select
                       data-testid="decision-select"
+                      disabled={session.status === "DECIDED"}
                       value={decision}
                       onChange={(e) => setDecision(e.target.value)}
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white font-medium"
+                      className="w-full rounded-lg border border-slate-300 disabled:opacity-50 px-3 py-2 text-xs bg-white font-medium"
                     >
                       <option value="STRONG_HIRE">Strong Hire</option>
                       <option value="HIRE">Hire</option>
@@ -1356,12 +1373,13 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                     </label>
                     <textarea
                       data-testid="interviewer-summary-input"
+                      disabled={session.status === "DECIDED"}
                       required
                       rows={3}
                       value={interviewerSummary}
                       onChange={(e) => setInterviewerSummary(e.target.value)}
                       placeholder="Summarize engineering depth, AI verification discipline, and communication..."
-                      className="w-full rounded-lg border border-slate-300 p-2.5 text-xs"
+                      className="w-full rounded-lg border border-slate-300 disabled:opacity-50 p-2.5 text-xs"
                     />
                   </div>
 
@@ -1371,12 +1389,13 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                     </label>
                     <textarea
                       data-testid="decision-rationale-input"
+                      disabled={session.status === "DECIDED"}
                       required
                       rows={3}
                       value={decisionRationale}
                       onChange={(e) => setDecisionRationale(e.target.value)}
                       placeholder="Key evidence supporting this hiring recommendation..."
-                      className="w-full rounded-lg border border-slate-300 p-2.5 text-xs"
+                      className="w-full rounded-lg border border-slate-300 disabled:opacity-50 p-2.5 text-xs"
                     />
                   </div>
 

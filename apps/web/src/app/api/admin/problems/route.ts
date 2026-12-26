@@ -1,54 +1,7 @@
-import { CreateProblemSchema, sanitizeWorkspacePath } from "@ais/shared";
+import { normalizeAndValidateExercise } from "@ais/shared";
 import { requireStaff } from "@/lib/auth";
 import { ensureDbReady, prisma } from "@/lib/prisma";
-
-function serializeProblem(p: {
-  id: string;
-  slug: string;
-  title: string;
-  descriptionMd: string;
-  assistantContext: string;
-  language: string;
-  difficulty: string;
-  defaultDurationMin: number;
-  version: number;
-  starterFilesJson: string;
-  visibleTestsJson: string;
-  hiddenTestsJson: string;
-  hiddenPhasesJson: string;
-  rubricJson: string;
-  defaultCodingModelId: string | null;
-  defaultSystemPrompt: string;
-  defaultMaxAiTurns: number;
-  defaultMaxAiTokens: number;
-  createdAt: Date;
-  updatedAt: Date;
-  _count?: { sessions: number };
-}) {
-  return {
-    id: p.id,
-    slug: p.slug,
-    title: p.title,
-    descriptionMd: p.descriptionMd,
-    assistantContext: p.assistantContext,
-    language: p.language,
-    difficulty: p.difficulty,
-    defaultDurationMin: p.defaultDurationMin,
-    version: p.version,
-    starterFiles: JSON.parse(p.starterFilesJson),
-    visibleTests: JSON.parse(p.visibleTestsJson),
-    hiddenTests: JSON.parse(p.hiddenTestsJson),
-    hiddenPhases: JSON.parse(p.hiddenPhasesJson || "[]"),
-    rubric: JSON.parse(p.rubricJson),
-    defaultCodingModelId: p.defaultCodingModelId,
-    defaultSystemPrompt: p.defaultSystemPrompt,
-    defaultMaxAiTurns: p.defaultMaxAiTurns,
-    defaultMaxAiTokens: p.defaultMaxAiTokens,
-    sessionCount: p._count?.sessions ?? 0,
-    createdAt: p.createdAt.toISOString(),
-    updatedAt: p.updatedAt.toISOString(),
-  };
-}
+import { serializeProblem } from "@/lib/problem-helpers";
 
 export async function GET() {
   await ensureDbReady();
@@ -68,49 +21,35 @@ export async function POST(req: Request) {
   if ("error" in auth) return auth.error;
 
   try {
-    const data = CreateProblemSchema.parse(await req.json());
-    const starterFiles = data.starterFiles.map((f) => ({
-      ...f,
-      path: sanitizeWorkspacePath(f.path),
-    }));
-    const visibleTests = data.visibleTests.map((f) => ({
-      ...f,
-      path: sanitizeWorkspacePath(f.path),
-      readOnly: true,
-    }));
-    const hiddenTests = data.hiddenTests.map((f) => ({
-      ...f,
-      path: sanitizeWorkspacePath(f.path),
-      readOnly: true,
-    }));
+    const normalized = normalizeAndValidateExercise(await req.json());
 
-    const hiddenPhases = (data.hiddenPhases ?? []).map((ph) => ({
-      ...ph,
-      files: ph.files.map((f) => ({
-        ...f,
-        path: sanitizeWorkspacePath(f.path),
-      })),
-    }));
+    const existing = await prisma.problem.findUnique({ where: { slug: normalized.slug } });
+    if (existing) {
+      return Response.json(
+        { error: `A problem with slug "${normalized.slug}" already exists.` },
+        { status: 409 }
+      );
+    }
 
     const created = await prisma.problem.create({
       data: {
-        slug: data.slug,
-        title: data.title,
-        descriptionMd: data.descriptionMd,
-        assistantContext: data.assistantContext || "",
-        language: data.language,
-        difficulty: data.difficulty,
-        defaultDurationMin: data.defaultDurationMin,
+        slug: normalized.slug,
+        title: normalized.title,
+        descriptionMd: normalized.descriptionMd,
+        assistantContext: normalized.assistantContext,
+        language: normalized.language,
+        difficulty: normalized.difficulty,
+        defaultDurationMin: normalized.defaultDurationMin,
         version: 1,
-        starterFilesJson: JSON.stringify(starterFiles),
-        visibleTestsJson: JSON.stringify(visibleTests),
-        hiddenTestsJson: JSON.stringify(hiddenTests),
-        hiddenPhasesJson: JSON.stringify(hiddenPhases),
-        rubricJson: JSON.stringify(data.rubric),
-        defaultCodingModelId: data.defaultCodingModelId || null,
-        defaultSystemPrompt: data.defaultSystemPrompt,
-        defaultMaxAiTurns: data.defaultMaxAiTurns,
-        defaultMaxAiTokens: data.defaultMaxAiTokens,
+        starterFilesJson: JSON.stringify(normalized.starterFiles),
+        visibleTestsJson: JSON.stringify(normalized.visibleTests),
+        hiddenTestsJson: JSON.stringify(normalized.hiddenTests),
+        hiddenPhasesJson: JSON.stringify(normalized.hiddenPhases),
+        rubricJson: JSON.stringify(normalized.rubric),
+        defaultCodingModelId: normalized.defaultCodingModelId,
+        defaultSystemPrompt: normalized.defaultSystemPrompt,
+        defaultMaxAiTurns: normalized.defaultMaxAiTurns,
+        defaultMaxAiTokens: normalized.defaultMaxAiTokens,
         createdById: auth.staff.userId,
       },
       include: { _count: { select: { sessions: true } } },

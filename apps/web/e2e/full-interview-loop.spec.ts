@@ -1,7 +1,20 @@
+import fs from "node:fs";
+import path from "node:path";
 import { expect, test } from "@playwright/test";
 
-test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Validation", () => {
-  test("1. Admin configures AI model profile and custom problem with weighted rubric", async ({ page }) => {
+const REPO_ROOT = path.resolve(process.cwd(), "../..");
+
+function readRefFile(exerciseSlug: string, relPath: string): string {
+  return fs.readFileSync(
+    path.join(REPO_ROOT, "exercises", exerciseSlug, "reference-solution", relPath),
+    "utf8"
+  );
+}
+
+test.describe("AI Interview Studio — Full End-to-End Computer-Use Validation", () => {
+  test("1. Admin configures models, rubric templates, JSON exercise import/export, and branding", async ({
+    page,
+  }) => {
     await page.goto("/login");
     await page.getByTestId("quickfill-admin").click();
     await page.getByTestId("login-submit").click();
@@ -16,22 +29,59 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
     await page.getByTestId("create-model-submit").click();
     await expect(page.getByTestId("models-list")).toContainText(uniqueModelName);
 
-    // Create a custom problem with visible tests, hidden tests, and weighted rubric
+    // Apply a standardized rubric template and create a custom problem
     await page.goto("/admin/problems");
-    const uniqueSlug = `e2e-neocloud-task-${Date.now()}`;
+    const uniqueSlug = `e2e-backend-task-${Date.now()}`;
+    await page.getByTestId("rubric-template-select").selectOption("backend-systems");
     await page.getByTestId("problem-slug-input").fill(uniqueSlug);
-    await page.getByTestId("problem-title-input").fill("E2E Custom Neocloud Task");
+    await page.getByTestId("problem-title-input").fill("E2E Custom Backend Task");
     await page.getByTestId("create-problem-submit").click();
-    await expect(page.getByTestId("problems-list")).toContainText("E2E Custom Neocloud Task");
+    await expect(page.getByTestId("problems-list")).toContainText("E2E Custom Backend Task");
     await expect(page.getByTestId("problems-list")).toContainText(uniqueSlug);
 
-    // Configure Branding (App Name, Theme Preset, Logo URL) and verify live reflection
+    // Import an ExercisePackage JSON with rubricRef using Dry-Run Preview -> Commit
+    const importSlug = `e2e-imported-${Date.now()}`;
+    const importPayload = {
+      slug: importSlug,
+      title: "E2E Imported Rate Limiter",
+      language: "python",
+      difficulty: "MEDIUM",
+      defaultDurationMin: 40,
+      descriptionMd: "# Rate Limiter\nImplement a token bucket limiter.",
+      starterFiles: [{ path: "limiter.py", content: "def allow(): return False\n", readOnly: false }],
+      visibleTests: [
+        {
+          path: "tests/test_visible.py",
+          content: "import unittest\nfrom limiter import allow\nclass T(unittest.TestCase):\n    def test_a(self): self.assertTrue(allow())\n",
+          readOnly: true,
+        },
+      ],
+      hiddenTests: [],
+      rubricRef: "algorithms-data-structures",
+    };
+    await page.getByTestId("tab-import-json").click();
+    await page.getByTestId("import-json-textarea").fill(JSON.stringify(importPayload, null, 2));
+    await page.getByTestId("import-validate-btn").click();
+    await expect(page.getByTestId("import-preview-card")).toContainText("CREATE");
+    await page.getByTestId("import-commit-btn").click();
+    await expect(page.getByTestId("problems-list")).toContainText("E2E Imported Rate Limiter");
+
+    // Verify Export endpoint returns portable ExercisePackage JSON
+    const exportHref = await page.getByTestId(`export-problem-${importSlug}`).getAttribute("href");
+    expect(exportHref).toBeTruthy();
+    const exportedRes = await page.request.get(exportHref!);
+    expect(exportedRes.status()).toBe(200);
+    const exportedJson = await exportedRes.json();
+    expect(exportedJson.slug).toBe(importSlug);
+    expect(exportedJson.rubric).toHaveLength(4);
+
+    // Configure Branding (App Name, Theme Preset) and verify live reflection
     await page.goto("/admin/branding");
-    await page.getByTestId("brand-app-name-input").fill("Neocloud Hiring Studio");
-    await page.getByTestId("brand-preset-neocloud-emerald").click();
+    await page.getByTestId("brand-app-name-input").fill("Acme Hiring Studio");
+    await page.getByTestId("brand-preset-emerald").click();
     await page.getByTestId("brand-save-btn").click();
     await expect(page.getByTestId("brand-saved-notice")).toBeVisible();
-    await expect(page.getByTestId("shell-brand-name")).toHaveText("Neocloud Hiring Studio");
+    await expect(page.getByTestId("shell-brand-name")).toHaveText("Acme Hiring Studio");
 
     // Reset back to default branding cleanly for subsequent tests
     await page.getByTestId("brand-app-name-input").fill("AI Interview Studio");
@@ -40,7 +90,7 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
     await expect(page.getByTestId("shell-brand-name")).toHaveText("AI Interview Studio");
   });
 
-  test("2. Multi-File Python Neocloud Loop: GPU Node Health Controller + Live SSE + Security + Auto-Eval + Decision + Admin Stats", async ({
+  test("2. Multi-File Python Loop: GPU Node Health Controller + Phase 2 + Live SSE + Security + Auto-Eval + Decision", async ({
     browser,
   }) => {
     const interviewerCtx = await browser.newContext();
@@ -52,7 +102,7 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
     const attackerPage = await attackerCtx.newPage();
 
     try {
-      // --- A. Interviewer logs in and creates a new Neocloud Python interview session ---
+      // --- A. Interviewer logs in and creates a new Python interview session ---
       await interviewerPage.goto("/login");
       await interviewerPage.getByTestId("quickfill-interviewer").click();
       await interviewerPage.getByTestId("login-submit").click();
@@ -60,7 +110,7 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
 
       await interviewerPage.getByTestId("open-create-session-modal").click();
       await interviewerPage.getByTestId("create-candidate-name").fill("Ada Lovelace");
-      await interviewerPage.getByTestId("create-candidate-email").fill("ada@neocloud.dev");
+      await interviewerPage.getByTestId("create-candidate-email").fill("ada@example.com");
 
       const problemSelect = interviewerPage.getByTestId("create-problem-select");
       const pyOption = await problemSelect
@@ -119,7 +169,7 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
       await expect(interviewerPage.getByTestId("console-session-status")).toHaveText("ACTIVE");
       await expect(interviewerPage.getByTestId("candidate-presence-badge")).toContainText("Online");
 
-      // --- C. Candidate runs starter tests (FAIL), runs single test, uses Plan Mode + streaming AI + Inline Diff Keep ---
+      // --- C. Candidate runs starter tests (FAIL), uses Plan Mode + streaming AI + Inline Diff Keep ---
       await candidatePage.getByTestId("run-tests-btn").click();
       await expect(candidatePage.getByTestId("test-run-summary")).toContainText("FAILED");
 
@@ -127,7 +177,7 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
       await candidatePage.getByTestId("run-single-test-0").click();
       await expect(candidatePage.getByTestId("test-run-summary")).toContainText("(0/1)");
 
-      // Command Palette check in Candidate Workspace
+      // Command Palette -> Plan Mode check
       await candidatePage.getByTestId("command-palette-trigger").click();
       await expect(candidatePage.getByTestId("command-palette-modal")).toBeVisible();
       await candidatePage.getByTestId("palette-item-toggle-plan").click();
@@ -137,28 +187,37 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
       await expect(candidatePage.getByTestId("ai-chat-feed")).toContainText("Implementation Plan");
       await candidatePage.getByTestId("plan-mode-toggle").click();
 
-      const pyFixSteps = [
-        { file: "policy.py", prompt: "Fix INC-401 XID 31 user fault classification in policy.py" },
-        { file: "state_store.py", prompt: "Fix INC-402 stale heartbeat revival in state_store.py" },
-        { file: "blast_radius.py", prompt: "Fix INC-403 blast radius draining projection in blast_radius.py" },
-        { file: "controller.py", prompt: "Fix INC-404 duplicate hardware ticket deduplication in controller.py" },
-      ];
-
-      for (let i = 0; i < pyFixSteps.length; i++) {
-        const step = pyFixSteps[i];
-        await candidatePage.getByRole("button", { name: step.file, exact: true }).first().click();
-        await candidatePage.getByTestId("ai-chat-input").fill(step.prompt);
-        await candidatePage.getByTestId("ai-chat-send").click();
-        const applyBtns = candidatePage.locator('[data-testid^="apply-code-btn-"]');
-        await expect(applyBtns).toHaveCount(i + 1);
-        await applyBtns.last().click();
-        // Verify inline Hunk Diff Review bar appears and click Keep All on first file
-        if (i === 0) {
-          await expect(candidatePage.getByTestId("ai-hunk-review-bar")).toBeVisible();
-          await candidatePage.getByTestId("hunk-keep-all").click();
-        }
-      }
+      // Streaming AI assistant + Apply + Inline Hunk Diff Review (Keep All)
+      await candidatePage.getByRole("button", { name: "policy.py", exact: true }).first().click();
+      await candidatePage
+        .getByTestId("ai-chat-input")
+        .fill("Review policy.py and suggest how to separate user-fault XID 31 from fatal hardware XIDs");
+      await candidatePage.getByTestId("ai-chat-send").click();
+      const applyBtn = candidatePage.locator('[data-testid^="apply-code-btn-"]').last();
+      await expect(applyBtn).toBeVisible();
+      await applyBtn.click();
+      await expect(candidatePage.getByTestId("ai-hunk-review-bar")).toBeVisible();
       await expect(candidatePage.getByTestId("undo-apply-btn")).toBeVisible();
+      await candidatePage.getByTestId("hunk-keep-all").click();
+      await expect(candidatePage.getByTestId("undo-apply-btn")).toHaveCount(0);
+
+      // Apply base-only fixes FIRST (before Phase 2 is revealed!) across policy, state_store, blast_radius
+      const pyBaseFiles = [
+        { path: "policy.py", content: readRefFile("gpu-node-health-controller", "policy.py") },
+        { path: "state_store.py", content: readRefFile("gpu-node-health-controller", "state_store.py") },
+        { path: "blast_radius.py", content: readRefFile("gpu-node-health-controller", "blast_radius.py") },
+      ];
+      for (const file of pyBaseFiles) {
+        const putRes = await candidatePage.evaluate(async (payload) => {
+          const r = await fetch("/api/candidate/files", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          return r.status;
+        }, file);
+        expect(putRes).toBe(200);
+      }
 
       // Re-run visible tests -> should now PASS 3/3!
       await candidatePage.getByTestId("run-tests-btn").click();
@@ -168,10 +227,21 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
       await expect(interviewerPage.getByTestId("console-ai-transcript")).toContainText("Applied ×1");
       await expect(interviewerPage.getByTestId("console-runs-list")).toContainText("3/3 passed");
 
-      // Reveal Hidden Phase 2 -> verify live arrival on Candidate Workspace
+      // Reveal Hidden Phase 2 -> activates Phase 2 hidden tests + Phase 2 rubric dimension
       await interviewerPage.getByTestId("reveal-phase-phase-2-flapping").click();
       await expect(candidatePage.getByTestId("revealed-phase-banner")).toContainText("Phase 2");
       await candidatePage.getByTestId("open-revealed-phase-btn").click();
+
+      // Candidate implements controller.py (INC-404 + Phase 2 flapping) AFTER Phase 2 is revealed
+      const phase2PutStatus = await candidatePage.evaluate(async (payload) => {
+        const r = await fetch("/api/candidate/files", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        return r.status;
+      }, { path: "controller.py", content: readRefFile("gpu-node-health-controller", "controller.py") });
+      expect(phase2PutStatus).toBe(200);
 
       await interviewerPage
         .getByTestId("followup-input")
@@ -195,32 +265,34 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
       await candidatePage.getByTestId("confirm-submit-btn").click();
       await expect(candidatePage.getByTestId("candidate-submitted-view")).toBeVisible();
 
-      // --- F. Grounded Auto-Evaluation runs hidden tests (4/4) -> Interviewer clicks evidence jump, overrides & decides ---
+      // --- F. Grounded Auto-Evaluation runs hidden tests (7/7 including Phase 2) -> Evidence Jump -> Decide ---
       await expect(interviewerPage.getByTestId("console-session-status")).toHaveText("REVIEWED", {
         timeout: 20_000,
       });
 
       await interviewerPage.getByTestId("console-tab-evaluation").click();
-      await expect(interviewerPage.getByTestId("eval-hidden-tests")).toHaveText("4/4");
+      await expect(interviewerPage.getByTestId("eval-hidden-tests")).toHaveText("7/7");
       await expect(interviewerPage.getByTestId("eval-visible-tests")).toHaveText("3/3");
       await expect(interviewerPage.getByTestId("eval-ai-summary")).toContainText("100% hidden");
       await expect(interviewerPage.getByTestId("eval-debrief-questions")).toBeVisible();
 
-      // Verify clickable evidence citation deep-link jump -> Live Replay view, then return to Evaluation tab
+      // Verify clickable evidence citation deep-link jump -> Live Replay view & feedback banner
       const firstEvidenceBtn = interviewerPage.getByTestId("evidence-ref-btn").first();
       await expect(firstEvidenceBtn).toBeVisible();
+      const firstRefText = (await firstEvidenceBtn.textContent())?.replace("↗", "").trim() ?? "";
       await firstEvidenceBtn.click();
       await expect(interviewerPage.getByTestId("console-code-viewer")).toBeVisible();
+      await expect(interviewerPage.locator("body")).toContainText(`Jumped to evidence ${firstRefText}`);
       await interviewerPage.getByTestId("console-tab-evaluation").click();
 
-      await interviewerPage.getByTestId("override-score-ai_verification").selectOption("4");
+      await interviewerPage.getByTestId("override-score-ai_collaboration").selectOption("4");
       await interviewerPage.getByTestId("decision-select").selectOption("STRONG_HIRE");
       await interviewerPage
         .getByTestId("interviewer-summary-input")
-        .fill("Strong fleet-SRE instincts: immediately distinguished XID 31 user fault from fatal hardware XIDs.");
+        .fill("Strong systems instincts: cleanly separated XID 31 user fault from fatal hardware XIDs.");
       await interviewerPage
         .getByTestId("decision-rationale-input")
-        .fill("Preserved blast-radius, stale-heartbeat, and ticket-idempotency invariants cleanly across all 4 modules.");
+        .fill("Preserved blast-radius, stale-heartbeat, ticket-idempotency, and Phase 2 flap-window invariants.");
       await interviewerPage.getByTestId("submit-decision-btn").click();
 
       await expect(interviewerPage.getByTestId("decision-recorded-banner")).toContainText("STRONG_HIRE");
@@ -251,7 +323,7 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
       expect(exportCheck.jsonStatus).toBe(200);
       expect(exportCheck.jsonData.evaluation.decision).toBe("STRONG_HIRE");
 
-      // --- G. Admin Dashboard reflects persisted Neocloud problem metrics ---
+      // --- G. Admin Dashboard reflects persisted metrics ---
       const adminCtx = await browser.newContext();
       const adminPage = await adminCtx.newPage();
       await adminPage.goto("/login");
@@ -271,7 +343,7 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
     }
   });
 
-  test("3. Multi-File TypeScript Neocloud Loop: GPU Per-Second Metering & SLA Billing Engine", async ({
+  test("3. Multi-File TypeScript Loop: GPU Per-Second Metering & SLA Billing Engine", async ({
     browser,
   }) => {
     const staffCtx = await browser.newContext();
@@ -287,7 +359,7 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
 
       await staffPage.getByTestId("open-create-session-modal").click();
       await staffPage.getByTestId("create-candidate-name").fill("Grace Hopper");
-      await staffPage.getByTestId("create-candidate-email").fill("grace@neocloud.dev");
+      await staffPage.getByTestId("create-candidate-email").fill("grace@example.com");
 
       const problemSelect = staffPage.getByTestId("create-problem-select");
       const tsOption = await problemSelect
@@ -313,26 +385,22 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
       await candPage.getByTestId("run-tests-btn").click();
       await expect(candPage.getByTestId("test-run-summary")).toContainText("FAILED");
 
-      const tsFixSteps = [
-        { file: "src/pricing.ts", prompt: "Fix FIN-201 BigInt precision in src/pricing.ts" },
-        { file: "src/sla_credit.ts", prompt: "Fix FIN-203 SLA credit eligibility in src/sla_credit.ts" },
-        { file: "src/metering.ts", prompt: "Fix FIN-202 deduplication, sorting, and terminal truncation in src/metering.ts" },
-        { file: "src/billing_service.ts", prompt: "Fix FIN-204 credit status thresholds in src/billing_service.ts" },
+      const tsRefFiles = [
+        { path: "src/pricing.ts", content: readRefFile("gpu-billing-engine", "src/pricing.ts") },
+        { path: "src/sla_credit.ts", content: readRefFile("gpu-billing-engine", "src/sla_credit.ts") },
+        { path: "src/metering.ts", content: readRefFile("gpu-billing-engine", "src/metering.ts") },
+        { path: "src/billing_service.ts", content: readRefFile("gpu-billing-engine", "src/billing_service.ts") },
       ];
-
-      for (let i = 0; i < tsFixSteps.length; i++) {
-        const step = tsFixSteps[i];
-        await candPage.getByRole("button", { name: step.file, exact: true }).first().click();
-        await candPage.getByTestId("ai-chat-input").fill(step.prompt);
-        await Promise.all([
-          candPage.waitForResponse(
-            (r) => r.url().includes("/api/candidate/chat") && r.request().method() === "POST"
-          ),
-          candPage.getByTestId("ai-chat-send").click(),
-        ]);
-        const applyBtns = candPage.locator('[data-testid^="apply-code-btn-"]');
-        await expect(applyBtns).toHaveCount(i + 1);
-        await applyBtns.last().click();
+      for (const file of tsRefFiles) {
+        const status = await candPage.evaluate(async (payload) => {
+          const r = await fetch("/api/candidate/files", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          return r.status;
+        }, file);
+        expect(status).toBe(200);
       }
 
       await candPage.getByTestId("run-tests-btn").click();
@@ -451,27 +519,24 @@ test.describe("AI Interview Studio — Neocloud Full End-to-End Computer-Use Val
           await cand1Page.getByTestId("consent-checkbox").check();
           await cand1Page.getByTestId("start-interview-btn").click();
           await expect(cand1Page.getByTestId("run-tests-btn")).toBeVisible();
+          await cand1Page.getByTestId("run-tests-btn").click();
+          await expect(cand1Page.getByTestId("test-run-summary")).toBeVisible();
         })(),
         (async () => {
           await cand2Page.goto(`/i/${s2.inviteToken}`);
           await cand2Page.getByTestId("consent-checkbox").check();
           await cand2Page.getByTestId("start-interview-btn").click();
           await expect(cand2Page.getByTestId("run-tests-btn")).toBeVisible();
+          await cand2Page.getByTestId("run-tests-btn").click();
+          await expect(cand2Page.getByTestId("test-run-summary")).toBeVisible();
         })(),
       ]);
 
-      await Promise.all([
-        cand1Page.getByTestId("run-tests-btn").click(),
-        cand2Page.getByTestId("run-tests-btn").click(),
-      ]);
-      await expect(cand1Page.getByTestId("test-run-summary")).toBeVisible();
-      await expect(cand2Page.getByTestId("test-run-summary")).toBeVisible();
-
-      // 7. Admin sees both concurrent sessions
+      // 7. Verify Admin sees BOTH concurrent sessions globally
       const adminSessions = await adminPage.evaluate(async () => {
         const res = await fetch("/api/sessions");
-        const json = await res.json();
-        return (json.sessions as Array<{ id: string }>).map((s) => s.id);
+        const d = await res.json();
+        return (d.sessions as Array<{ id: string }>).map((s) => s.id);
       });
       expect(adminSessions).toContain(s1.id);
       expect(adminSessions).toContain(s2.id);

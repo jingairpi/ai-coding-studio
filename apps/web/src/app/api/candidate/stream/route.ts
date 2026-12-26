@@ -166,6 +166,7 @@ export async function GET(req: Request) {
         }
       };
 
+      if (closed) return;
       pollInterval = setInterval(() => {
         if (closed) return;
         void checkBindingStillValid();

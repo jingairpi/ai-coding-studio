@@ -87,14 +87,26 @@ export function toCandidateSessionDTO(
   const aiPolicy = parseJsonWithSchema(session.aiPolicySnapshotJson, AiPolicySnapshotSchema);
   const followUps = parseJsonWithSchema(session.followUpPromptsJson, z.array(FollowUpPromptSchema));
   const revealedPhaseIds = JSON.parse(session.revealedPhaseIdsJson || "[]") as string[];
-  const revealedPhases = (problemSnapshot.hiddenPhases ?? [])
-    .filter((ph) => revealedPhaseIds.includes(ph.id))
+  const phaseById = new Map((problemSnapshot.hiddenPhases ?? []).map((ph) => [ph.id, ph]));
+  const revealedPhases = revealedPhaseIds
+    .map((pid) => phaseById.get(pid))
+    .filter((ph): ph is NonNullable<typeof ph> => Boolean(ph))
     .map((ph) => ({ id: ph.id, title: ph.title, filePaths: ph.files.map((f) => f.path) }));
+
+  // Mask internal post-submission evaluation/decision states from candidates
+  const candidateVisibleStatus: SessionStatus = [
+    "EVALUATING",
+    "EVALUATION_FAILED",
+    "REVIEWED",
+    "DECIDED",
+  ].includes(session.status)
+    ? "SUBMITTED"
+    : (session.status as SessionStatus);
 
   return {
     sessionId: session.id,
     candidateName: session.candidateName,
-    status: session.status as SessionStatus,
+    status: candidateVisibleStatus,
     endedByInterviewer: session.endedByInterviewer,
     durationSec: session.durationSec,
     extraTimeSec: session.extraTimeSec,
@@ -128,14 +140,29 @@ export function toCandidateSessionDTO(
       tokensRemaining: Math.max(0, aiPolicy.maxTokens - session.aiTokensUsed),
     },
     followUpPrompts: followUps,
-    files: files
-      .map((f) => ({
-        path: f.path,
-        content: f.content,
-        readOnly: f.readOnly,
-        updatedAt: f.updatedAt.toISOString(),
-      }))
-      .sort((a, b) => a.path.localeCompare(b.path)),
+    files: (() => {
+      const byPath = new Map<
+        string,
+        { path: string; content: string; readOnly: boolean; updatedAt: string }
+      >();
+      for (const vt of problemSnapshot.visibleTests) {
+        byPath.set(vt.path, {
+          path: vt.path,
+          content: vt.content,
+          readOnly: true,
+          updatedAt: session.createdAt.toISOString(),
+        });
+      }
+      for (const f of files) {
+        byPath.set(f.path, {
+          path: f.path,
+          content: f.content,
+          readOnly: f.readOnly,
+          updatedAt: f.updatedAt.toISOString(),
+        });
+      }
+      return Array.from(byPath.values()).sort((a, b) => a.path.localeCompare(b.path));
+    })(),
     aiMessages: aiMessages
       .sort((a, b) => a.seq - b.seq)
       .map((m) => ({
@@ -246,11 +273,16 @@ export async function freezeSubmissionAndCreateSnapshot(
 ): Promise<boolean> {
   await ensureDbReady();
   const claimed = await prisma.$transaction(async (tx) => {
+    const now = new Date();
     const res = await tx.interviewSession.updateMany({
-      where: { id: sessionId, status: "ACTIVE" },
+      where: {
+        id: sessionId,
+        status: "ACTIVE",
+        ...(targetStatus === "TIMED_OUT" ? { expiresAt: { lte: now } } : {}),
+      },
       data: {
         status: targetStatus,
-        submittedAt: new Date(),
+        submittedAt: now,
         ...(extraData.endedByInterviewer !== undefined
           ? { endedByInterviewer: extraData.endedByInterviewer }
           : {}),
@@ -263,6 +295,14 @@ export async function freezeSubmissionAndCreateSnapshot(
       include: { files: true },
     });
     if (!session) return false;
+
+    // For TIMED_OUT, record the authoritative deadline as submittedAt so delayed recovery never inflates duration
+    if (targetStatus === "TIMED_OUT" && session.expiresAt && session.expiresAt < now) {
+      await tx.interviewSession.update({
+        where: { id: sessionId },
+        data: { submittedAt: session.expiresAt },
+      });
+    }
 
     const problemSnapshot = parseJsonWithSchema(session.problemSnapshotJson, ProblemSnapshotSchema);
     const currentFiles: CodeFile[] = session.files.map((f) => ({
@@ -450,6 +490,10 @@ export function recoverInterruptedSessionsOnce(force = false): Promise<void> {
               errorMessage: "Evaluation was interrupted by a server restart or worker timeout. Retry or complete manually.",
               aiDimensionScoresJson: "[]",
               aiWeightedScore: null,
+              aiSummary: "",
+              aiStrengthsJson: "[]",
+              aiRisksJson: "[]",
+              openQuestionsJson: "[]",
               interviewerOverridesJson: null,
               finalWeightedScore: null,
               humanAiDelta: null,
@@ -509,12 +553,15 @@ export function recoverInterruptedSessionsOnce(force = false): Promise<void> {
 
 const activeEvaluations = new Set<string>();
 
-export function triggerEvaluationAsync(sessionId: string): void {
+export function triggerEvaluationAsync(
+  sessionId: string,
+  options: { allowReviewedRerun?: boolean } = {}
+): void {
   if (activeEvaluations.has(sessionId)) return;
   activeEvaluations.add(sessionId);
   void recoverInterruptedSessionsOnce()
     .catch(() => undefined)
-    .then(() => runEvaluationPipeline(sessionId))
+    .then(() => runEvaluationPipeline(sessionId, options))
     .catch((err) => {
       console.error(`[Evaluator] Failed for session ${sessionId}:`, err);
     })
@@ -533,8 +580,15 @@ export function triggerEvaluationAsync(sessionId: string): void {
     });
 }
 
-export async function runEvaluationPipeline(sessionId: string): Promise<void> {
+export async function runEvaluationPipeline(
+  sessionId: string,
+  options: { allowReviewedRerun?: boolean } = {}
+): Promise<void> {
   await ensureDbReady();
+
+  const eligibleStatuses = options.allowReviewedRerun
+    ? ["SUBMITTED", "TIMED_OUT", "EVALUATION_FAILED", "REVIEWED"]
+    : ["SUBMITTED", "TIMED_OUT"];
 
   // Atomically claim transition into EVALUATING, bump evaluationEpoch, and acquire
   // a cross-pod DB lease so peer replicas never treat this live evaluation as orphaned.
@@ -542,7 +596,7 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
     const claimed = await tx.interviewSession.updateMany({
       where: {
         id: sessionId,
-        status: { in: ["SUBMITTED", "TIMED_OUT", "EVALUATION_FAILED", "REVIEWED"] },
+        status: { in: eligibleStatuses },
       },
       data: {
         status: "EVALUATING",
@@ -560,14 +614,6 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
 
   if (evaluationEpoch === null) return;
 
-  await appendTimelineEvent({
-    sessionId,
-    type: "STATUS_CHANGED",
-    actorRole: "SYSTEM",
-    visibility: "ALL",
-    payload: { to: "EVALUATING" },
-  });
-
   // Periodically renew the DB lease while this evaluation is actively running so slow
   // LLM calls never get falsely marked failed by a peer Pod's periodic recovery scan.
   const leaseRenewer = setInterval(() => {
@@ -580,6 +626,13 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
   }, EVAL_LEASE_RENEW_MS);
 
   try {
+    await appendTimelineEvent({
+      sessionId,
+      type: "STATUS_CHANGED",
+      actorRole: "SYSTEM",
+      visibility: "ALL",
+      payload: { to: "EVALUATING" },
+    });
     const session = await prisma.interviewSession.findUnique({
       where: { id: sessionId },
       include: {
@@ -599,6 +652,7 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
 
     // Strictly evaluate against the frozen SUBMIT snapshot (fallback to current files only if absent)
     const submitSnapshot = session.snapshots.find((s) => s.trigger === "SUBMIT");
+    const submitSeqCutoff = submitSnapshot?.seq ?? Number.MAX_SAFE_INTEGER;
     const frozenFiles: CodeFile[] = submitSnapshot
       ? (JSON.parse(submitSnapshot.filesJson) as CodeFile[])
       : session.files.map((f) => ({
@@ -613,6 +667,17 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
       revealedPhaseIds
     );
     const applicableRubric = getApplicableRubric(rubric, revealedPhaseIds);
+    const revealedPhases = (problemSnapshot.hiddenPhases ?? []).filter((ph) =>
+      revealedPhaseIds.includes(ph.id)
+    );
+    const revealedPhaseBriefs = revealedPhases.map((ph) => ({
+      title: ph.title,
+      content: ph.files.map((f) => `### ${f.path}\n${f.content}`).join("\n\n"),
+    }));
+    const followUpPrompts = parseJsonWithSchema(
+      session.followUpPromptsJson || "[]",
+      z.array(FollowUpPromptSchema)
+    ).map((f) => ({ text: f.text, authorName: f.authorName }));
 
     // Run both visible & applicable hidden evaluation tests against frozen submission snapshot.
     // Never fall back to unrevealed phase hidden tests when applicableHiddenTests is empty.
@@ -630,14 +695,54 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
           })
         : null;
 
-    if (visibleEval.status === "UNAVAILABLE" || hiddenEval?.status === "UNAVAILABLE") {
-      throw new Error(
-        `Isolated sandbox runtime unavailable during evaluation (${visibleEval.stderr || hiddenEval?.stderr || "UNAVAILABLE"}). Platform outage is never counted as a candidate failure.`
-      );
+    const assertStillCurrentEpoch = async (): Promise<boolean> => {
+      const check = await prisma.interviewSession.findUnique({
+        where: { id: sessionId },
+        select: { status: true, evaluationEpoch: true },
+      });
+      return Boolean(check && check.status === "EVALUATING" && check.evaluationEpoch === evaluationEpoch);
+    };
+
+    if (!(await assertStillCurrentEpoch())) return;
+
+    // Persist any completed evaluation runs before failing on an UNAVAILABLE suite
+    let visibleEvalRunRecord: ExecutionRun | null = null;
+    if (visibleEval.status !== "UNAVAILABLE") {
+      const visRunEvt = await appendTimelineEvent({
+        sessionId,
+        type: "RUN_COMPLETED",
+        actorRole: "SYSTEM",
+        visibility: "INTERVIEWER_ONLY",
+        payload: {
+          kind: "VISIBLE_EVAL",
+          evaluationEpoch,
+          status: visibleEval.status,
+          passedCount: visibleEval.passedCount,
+          totalCount: visibleEval.totalCount,
+        },
+      });
+      visibleEvalRunRecord = await prisma.executionRun.create({
+        data: {
+          sessionId,
+          seq: visRunEvt.seq,
+          evaluationEpoch,
+          kind: "VISIBLE_EVAL",
+          language: problemSnapshot.language,
+          sandboxMode: visibleEval.sandboxMode,
+          status: visibleEval.status,
+          passedCount: visibleEval.passedCount,
+          totalCount: visibleEval.totalCount,
+          exitCode: visibleEval.exitCode,
+          durationMs: visibleEval.durationMs,
+          stdout: visibleEval.stdout,
+          stderr: visibleEval.stderr,
+          testCasesJson: JSON.stringify(visibleEval.testCases),
+        },
+      });
     }
 
     let hiddenRunRecord: ExecutionRun | null = null;
-    if (hiddenEval) {
+    if (hiddenEval && hiddenEval.status !== "UNAVAILABLE") {
       const runEvt = await appendTimelineEvent({
         sessionId,
         type: "RUN_COMPLETED",
@@ -672,19 +777,43 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
       });
     }
 
+    if (visibleEval.status === "UNAVAILABLE" || hiddenEval?.status === "UNAVAILABLE") {
+      const outageDetail =
+        visibleEval.status === "UNAVAILABLE"
+          ? visibleEval.stderr || "VISIBLE_EVAL UNAVAILABLE"
+          : hiddenEval?.stderr || "HIDDEN_EVAL UNAVAILABLE";
+      throw new Error(
+        `Isolated sandbox runtime unavailable during evaluation (${outageDetail}). Platform outage is never counted as a candidate failure.`
+      );
+    }
+
+    // Include revealed read-only briefing files in the diff baseline so interviewer-injected
+    // phase docs do not inflate candidate linesAdded metrics.
+    const revealedReadOnlyFiles = revealedPhases.flatMap((ph) =>
+      ph.files.filter((f) => f.readOnly)
+    );
+    const baselineMap = new Map<string, CodeFile>();
+    for (const f of problemSnapshot.starterFiles) baselineMap.set(f.path, f);
+    for (const f of revealedReadOnlyFiles) baselineMap.set(f.path, f);
     const { summary: diffSummary, unifiedDiff } = computeWorkspaceDiff(
-      problemSnapshot.starterFiles,
+      Array.from(baselineMap.values()),
       frozenFiles
     );
 
-    // Derive process telemetry counts from timeline
+    // Derive process telemetry counts strictly up to the frozen submission boundary
+    const frozenTimeline = session.timeline.filter((e) => e.seq <= submitSeqCutoff);
+    const frozenMessages = session.aiMessages.filter((m) => m.seq <= submitSeqCutoff);
+    const frozenPracticeRuns = session.runs.filter(
+      (r) => r.kind === "VISIBLE" && r.seq <= submitSeqCutoff
+    );
+
     let aiApplyCount = 0;
     let firstApplySeq = Infinity;
     let postApplyEditCount = 0;
     let largePasteCount = 0;
     let tabBlurCount = 0;
 
-    for (const evt of session.timeline) {
+    for (const evt of frozenTimeline) {
       if (evt.type === "AI_CODE_APPLIED") {
         aiApplyCount += 1;
         if (evt.seq < firstApplySeq) firstApplySeq = evt.seq;
@@ -706,15 +835,27 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
         ? Math.max(0, Math.round((session.submittedAt.getTime() - session.startedAt.getTime()) / 1000))
         : 0;
 
-    const hunksKept = session.aiMessages.reduce((acc, m) => acc + (m.hunksKept || 0), 0);
-    const hunksUndone = session.aiMessages.reduce((acc, m) => acc + (m.hunksUndone || 0), 0);
-    const planModeTurns = session.aiMessages.filter((m) => m.role === "USER" && m.planMode).length;
+    const hunksKept = frozenMessages.reduce((acc, m) => acc + (m.hunksKept || 0), 0);
+    const hunksUndone = frozenMessages.reduce((acc, m) => acc + (m.hunksUndone || 0), 0);
+    const planModeTurns = frozenMessages.filter((m) => m.role === "USER" && m.planMode).length;
+    const frozenAiTurnsUsed = frozenMessages.filter((m) => m.role === "USER").length;
+    const frozenAiTokensUsed = frozenMessages.reduce(
+      (acc, m) => acc + (m.inputTokens || 0) + (m.outputTokens || 0),
+      0
+    );
+    const frozenCodingCostUsd =
+      Math.round(
+        frozenMessages.reduce((acc, m) => acc + (m.estimatedCostUsd || 0), 0) * 1_000_000
+      ) / 1_000_000;
 
     const metrics: DeterministicMetrics = {
       visiblePassed: visibleEval.passedCount,
       visibleTotal: visibleEval.totalCount,
       visiblePassRate:
         visibleEval.totalCount > 0 ? visibleEval.passedCount / visibleEval.totalCount : 0,
+      visibleStatus: visibleEval.status,
+      hiddenApplicable: applicableHiddenTests.length > 0,
+      hiddenStatus: hiddenEval?.status ?? "NOT_APPLICABLE",
       hiddenPassed: hiddenEval?.passedCount ?? 0,
       hiddenTotal: hiddenEval?.totalCount ?? 0,
       hiddenPassRate:
@@ -722,14 +863,14 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
           ? hiddenEval.passedCount / hiddenEval.totalCount
           : 0,
       sandboxUnavailable: false,
-      totalRuns: session.runs.filter((r) => r.kind === "VISIBLE").length,
+      totalRuns: frozenPracticeRuns.length,
       timeSpentSec,
       filesModified: diffSummary.filesChanged,
       linesAdded: diffSummary.linesAdded,
       linesRemoved: diffSummary.linesRemoved,
-      aiTurnsUsed: session.aiTurnsUsed,
-      aiTokensUsed: session.aiTokensUsed,
-      estimatedCodingCostUsd: session.estimatedCodingCostUsd,
+      aiTurnsUsed: frozenAiTurnsUsed,
+      aiTokensUsed: frozenAiTokensUsed,
+      estimatedCodingCostUsd: frozenCodingCostUsd,
       aiApplyCount,
       hunksKept,
       hunksUndone,
@@ -740,11 +881,12 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
     };
 
     const allRuns = [
-      ...session.runs.filter((r) => r.kind === "VISIBLE"),
+      ...frozenPracticeRuns,
+      ...(visibleEvalRunRecord ? [visibleEvalRunRecord] : []),
       ...(hiddenRunRecord ? [hiddenRunRecord] : []),
     ].map((r) => ({
       id: r.id,
-      kind: r.kind as "VISIBLE" | "HIDDEN_EVAL",
+      kind: r.kind as "VISIBLE" | "VISIBLE_EVAL" | "HIDDEN_EVAL",
       status: r.status,
       passedCount: r.passedCount,
       totalCount: r.totalCount,
@@ -756,12 +898,14 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
       {
         problemTitle: problemSnapshot.title,
         problemDescriptionMd: problemSnapshot.descriptionMd,
+        revealedPhaseBriefs,
+        followUpPrompts,
         rubric: applicableRubric,
         metrics,
         unifiedDiff,
         finalFilePaths: frozenFiles.filter((f) => !f.readOnly).map((f) => f.path),
         snapshotFiles: frozenFiles.map((f) => ({ path: f.path, content: f.content })),
-        chatTranscript: session.aiMessages.map((m) => ({
+        chatTranscript: frozenMessages.map((m) => ({
           id: m.id,
           role: m.role as "USER" | "ASSISTANT",
           content: m.content,
@@ -850,8 +994,16 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
             evaluationEpoch,
             status: "FAILED",
             errorMessage: message,
+            deterministicMetricsJson: "{}",
             aiDimensionScoresJson: "[]",
             aiWeightedScore: null,
+            aiSummary: "",
+            aiStrengthsJson: "[]",
+            aiRisksJson: "[]",
+            openQuestionsJson: "[]",
+            evaluatorInputTokens: 0,
+            evaluatorOutputTokens: 0,
+            evaluatorCostUsd: 0,
             interviewerOverridesJson: null,
             finalWeightedScore: null,
             humanAiDelta: null,
@@ -866,6 +1018,9 @@ export async function runEvaluationPipeline(sessionId: string): Promise<void> {
             aiDimensionScoresJson: "[]",
             aiWeightedScore: null,
             aiSummary: "",
+            aiStrengthsJson: "[]",
+            aiRisksJson: "[]",
+            openQuestionsJson: "[]",
           },
         });
       }

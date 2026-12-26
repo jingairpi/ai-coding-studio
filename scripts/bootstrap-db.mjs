@@ -28,9 +28,9 @@ async function main() {
     if (userCount === 0) {
       const adminEmail = (process.env.BOOTSTRAP_ADMIN_EMAIL || "").trim().toLowerCase();
       const adminPassword = process.env.BOOTSTRAP_ADMIN_PASSWORD || "";
-      if (!adminEmail || adminPassword.length < 8) {
+      if (!adminEmail || adminPassword.length < 8 || /^CHANGE_ME/i.test(adminPassword)) {
         console.error(
-          "No users exist yet. Set BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD (min 8 chars) to bootstrap the initial Admin account."
+          "No users exist yet. Set BOOTSTRAP_ADMIN_EMAIL and a non-placeholder BOOTSTRAP_ADMIN_PASSWORD (min 8 chars) to bootstrap the initial Admin account."
         );
         process.exit(1);
       }

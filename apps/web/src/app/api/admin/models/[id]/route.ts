@@ -20,6 +20,24 @@ const UpdateModelSchema = z.object({
   enabled: z.boolean().optional(),
 });
 
+const ALLOWED_ENV_VAR_NAMES = new Set([
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "GOOGLE_GENERATIVE_AI_API_KEY",
+  "OPENROUTER_API_KEY",
+]);
+
+function validateApiKeyEnvVar(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim() || "";
+  if (!trimmed) return null;
+  if (ALLOWED_ENV_VAR_NAMES.has(trimmed) || /^AIS_LLM_[A-Z0-9_]{1,64}$/.test(trimmed)) {
+    return trimmed;
+  }
+  throw new Error(
+    "apiKeyEnvVar must be an allowed provider variable (OPENAI_API_KEY, ANTHROPIC_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, OPENROUTER_API_KEY) or start with AIS_LLM_."
+  );
+}
+
 export async function PATCH(
   req: Request,
   context: { params: Promise<{ id: string }> }
@@ -31,13 +49,29 @@ export async function PATCH(
 
   try {
     const data = UpdateModelSchema.parse(await req.json());
+    const existing = await prisma.modelProfile.findUnique({
+      where: { id },
+      select: { provider: true, baseUrl: true },
+    });
+    if (!existing) {
+      return Response.json({ error: "Model profile not found" }, { status: 404 });
+    }
+
+    const endpointChanged =
+      (data.baseUrl !== undefined && (data.baseUrl || null) !== existing.baseUrl) ||
+      (data.provider !== undefined && data.provider !== existing.provider);
+
     const updateData: Record<string, unknown> = {};
     if (data.name !== undefined) updateData.name = data.name.trim();
     if (data.provider !== undefined) updateData.provider = data.provider;
     if (data.modelId !== undefined) updateData.modelId = data.modelId.trim();
     if (data.roleScope !== undefined) updateData.roleScope = data.roleScope;
     if (data.baseUrl !== undefined) updateData.baseUrl = data.baseUrl || null;
-    if (data.apiKeyEnvVar !== undefined) updateData.apiKeyEnvVar = data.apiKeyEnvVar || null;
+    if (data.apiKeyEnvVar !== undefined) {
+      updateData.apiKeyEnvVar = validateApiKeyEnvVar(data.apiKeyEnvVar);
+    } else if (endpointChanged) {
+      updateData.apiKeyEnvVar = null;
+    }
     if (data.temperature !== undefined) updateData.temperature = data.temperature;
     if (data.maxOutputTokens !== undefined) updateData.maxOutputTokens = data.maxOutputTokens;
     if (data.inputCostPer1k !== undefined) updateData.inputCostPer1k = data.inputCostPer1k;
@@ -46,6 +80,10 @@ export async function PATCH(
     if (data.apiKey && data.apiKey.trim()) {
       updateData.encryptedApiKey = encryptSecret(data.apiKey.trim());
       updateData.maskedKeyHint = maskSecret(data.apiKey.trim());
+    } else if (endpointChanged) {
+      // Never forward a previously saved secret to a newly changed provider or baseUrl.
+      updateData.encryptedApiKey = null;
+      updateData.maskedKeyHint = null;
     }
 
     const updated = await prisma.modelProfile.update({

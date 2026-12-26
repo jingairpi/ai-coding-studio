@@ -73,6 +73,7 @@ export async function GET(req: Request) {
       scores: number[];
       hiddenPassedSum: number;
       hiddenTotalSum: number;
+      incompleteHiddenRuns: number;
       durations: number[];
     }
   >();
@@ -98,8 +99,11 @@ export async function GET(req: Request) {
       sessionCount: number;
       decidedCount: number;
       hireCount: number;
+      decisionCounts: Record<string, number>;
       avgFinalScoreSum: number;
       avgFinalScoreCount: number;
+      deltaSum: number;
+      deltaCount: number;
     }
   >();
 
@@ -120,6 +124,7 @@ export async function GET(req: Request) {
       scores: [],
       hiddenPassedSum: 0,
       hiddenTotalSum: 0,
+      incompleteHiddenRuns: 0,
       durations: [],
     };
     pEntry.sessionCount += 1;
@@ -145,8 +150,11 @@ export async function GET(req: Request) {
       sessionCount: 0,
       decidedCount: 0,
       hireCount: 0,
+      decisionCounts: {},
       avgFinalScoreSum: 0,
       avgFinalScoreCount: 0,
+      deltaSum: 0,
+      deltaCount: 0,
     };
     iEntry.sessionCount += 1;
 
@@ -168,9 +176,13 @@ export async function GET(req: Request) {
       }
       if (aiScore !== null && s.evaluation.humanAiDelta !== null) {
         absDeltas.push(Math.abs(s.evaluation.humanAiDelta));
+        iEntry.deltaSum += s.evaluation.humanAiDelta;
+        iEntry.deltaCount += 1;
       }
       if (s.evaluation.decision) {
         iEntry.decidedCount += 1;
+        iEntry.decisionCounts[s.evaluation.decision] =
+          (iEntry.decisionCounts[s.evaluation.decision] ?? 0) + 1;
         if (HIRE_DECISIONS.has(s.evaluation.decision)) iEntry.hireCount += 1;
       }
       if (hasCompletedAi) {
@@ -179,9 +191,14 @@ export async function GET(req: Request) {
             s.evaluation.deterministicMetricsJson,
             DeterministicMetricsSchema
           );
-          if (!metrics.sandboxUnavailable && metrics.hiddenTotal > 0) {
-            pEntry.hiddenPassedSum += metrics.hiddenPassed;
-            pEntry.hiddenTotalSum += metrics.hiddenTotal;
+          if (!metrics.sandboxUnavailable) {
+            if (metrics.hiddenTotal > 0) {
+              pEntry.hiddenPassedSum += metrics.hiddenPassed;
+              pEntry.hiddenTotalSum += metrics.hiddenTotal;
+            } else if (metrics.hiddenApplicable === true) {
+              // Track incomplete (timed out / errored 0/0) hidden suites separately without distorting case denominator
+              pEntry.incompleteHiddenRuns += 1;
+            }
           }
           if (metrics.timeSpentSec > 0) pEntry.durations.push(metrics.timeSpentSec);
         } catch {
@@ -232,6 +249,7 @@ export async function GET(req: Request) {
         p.hiddenTotalSum > 0
           ? roundToOneDecimal((p.hiddenPassedSum / p.hiddenTotalSum) * 100)
           : null,
+      incompleteHiddenRuns: p.incompleteHiddenRuns,
       avgDurationSec: Math.round(avg(p.durations)),
     })),
     byModel: Array.from(modelMap.values()).map((m) => ({
@@ -243,12 +261,15 @@ export async function GET(req: Request) {
       name: i.name,
       sessionCount: i.sessionCount,
       decidedCount: i.decidedCount,
+      decisionCounts: i.decisionCounts,
       hireRatePct:
         i.decidedCount > 0 ? roundToOneDecimal((i.hireCount / i.decidedCount) * 100) : 0,
       avgFinalScore:
         i.avgFinalScoreCount > 0
           ? roundToOneDecimal(i.avgFinalScoreSum / i.avgFinalScoreCount)
           : null,
+      avgHumanAiDelta:
+        i.deltaCount > 0 ? roundToOneDecimal(i.deltaSum / i.deltaCount) : null,
     })),
     runtimeCapabilities: detectLocalRuntimeCapabilities(),
   });

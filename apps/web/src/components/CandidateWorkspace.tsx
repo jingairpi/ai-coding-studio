@@ -324,6 +324,14 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             type?: string;
             payload?: { title?: string; skippedFiles?: string[] };
           };
+          if (evtData.type === "BINDING_RESET") {
+            es.close();
+            setSession(null);
+            setError(
+              "Your browser session binding was reset by the interviewer. Reload or open the invite link on your authorized browser to continue."
+            );
+            return;
+          }
           if (
             evtData.type === "PHASE_REVEALED" &&
             Array.isArray(evtData.payload?.skippedFiles) &&
@@ -337,6 +345,14 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           // ignore non-JSON frame
         }
         const res = await fetch("/api/candidate/session");
+        if (res.status === 401 || res.status === 403) {
+          es.close();
+          setSession(null);
+          setError(
+            "Your browser session is no longer bound to this interview. Please request a fresh link or reload if the interviewer reset access."
+          );
+          return;
+        }
         if (res.ok) {
           const data = await res.json();
           const dto: CandidateSessionDTO = data.session;
@@ -467,6 +483,8 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   function handleCodeChange(newContent: string) {
     if (!activeFile || activeFile.readOnly || submitting) return;
     const targetPath = activeFile.path;
+    // Invalidate whole-file Undo Apply if the candidate manually edits that file
+    setUndoApply((prev) => (prev && prev.path === targetPath ? null : prev));
     setFilesMap((prev) => ({
       ...prev,
       [targetPath]: { ...prev[targetPath], content: newContent },
@@ -506,7 +524,11 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
 
   async function handleRunTests(testNameFilter?: string) {
     if (running) return;
-    await flushAllDirtyFiles();
+    const saved = await flushAllDirtyFiles();
+    if (!saved) {
+      setError("Failed to save pending file edits before running tests. Please retry.");
+      return;
+    }
     setRunning(true);
     setRunningFilter(testNameFilter ?? null);
     try {
@@ -597,7 +619,11 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   async function handleSendChat(e: React.FormEvent) {
     e.preventDefault();
     if (!chatInput.trim() || chatSending) return;
-    await flushAllDirtyFiles();
+    const saved = await flushAllDirtyFiles();
+    if (!saved) {
+      setChatError("Failed to save your latest edits before sending to AI. Please retry.");
+      return;
+    }
     setChatSending(true);
     setChatError(null);
     setStreamingText("");
@@ -649,10 +675,13 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
 
   async function handleApplyCodeBlock(messageId: string, code: string) {
     if (submitting) return;
-    const target =
-      activeFile && !activeFile.readOnly
-        ? activeFile
-        : Object.values(filesMap).find((f) => !f.readOnly);
+    if (activeFile?.readOnly) {
+      setChatError(
+        `Cannot apply code to read-only file "${activeFile.path}". Switch to an editable source file first.`
+      );
+      return;
+    }
+    const target = activeFile ?? Object.values(filesMap).find((f) => !f.readOnly);
     if (!target) return;
 
     const previousContent = target.content;
@@ -673,7 +702,11 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     }));
     setUndoApply({ path: target.path, previousContent });
 
-    await persistFile(target.path, code, false, rev);
+    const ok = await persistFile(target.path, code, false, rev);
+    if (!ok) {
+      setChatError(`Could not save applied code to "${target.path}".`);
+      return;
+    }
     await fetch("/api/candidate/events", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1311,9 +1344,20 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                 diffBaseline={activeDiffEntry?.baseline ?? null}
                 onChange={handleCodeChange}
                 onSelectionChange={setSelectedCode}
-                onKeepHunk={() => {
+                onKeepHunk={(_hunkId, nextBaseline) => {
                   if (activeDiffEntry) {
                     void logHunkReview(activeFile.path, activeDiffEntry.messageId, "KEEP", 1);
+                    setDiffBaselines((prev) => {
+                      if (nextBaseline === activeFile.content) {
+                        const next = { ...prev };
+                        delete next[activeFile.path];
+                        return next;
+                      }
+                      return {
+                        ...prev,
+                        [activeFile.path]: { ...activeDiffEntry, baseline: nextBaseline },
+                      };
+                    });
                   }
                 }}
                 onUndoHunk={(nextContent) => {
@@ -1333,6 +1377,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                   if (activeDiffEntry) {
                     void logHunkReview(activeFile.path, activeDiffEntry.messageId, "KEEP", count);
                   }
+                  setUndoApply((prev) => (prev && prev.path === activeFile.path ? null : prev));
                   setDiffBaselines((prev) => {
                     const next = { ...prev };
                     delete next[activeFile.path];

@@ -139,6 +139,7 @@ export async function POST(req: Request) {
 
   let delegatedLockToStream = false;
   let dbLeaseAcquired = false;
+  let turnReserved = false;
   let leaseRenewer: ReturnType<typeof setInterval> | null = null;
   try {
     // Cross-pod atomic DB lease prevents concurrent turns across multiple Kubernetes replicas
@@ -201,6 +202,18 @@ export async function POST(req: Request) {
       { status: 429 }
     );
   }
+  turnReserved = true;
+
+  const refundReservedTurn = async () => {
+    if (!turnReserved) return;
+    turnReserved = false;
+    await prisma.interviewSession
+      .update({
+        where: { id: latest.id },
+        data: { aiTurnsUsed: { decrement: 1 } },
+      })
+      .catch(() => undefined);
+  };
 
   const shouldAttachTestOutput = body.includeLastTestOutput || mentionsTestOutput(body.message);
 
@@ -218,9 +231,37 @@ export async function POST(req: Request) {
       : Promise.resolve(null),
   ]);
 
+  const revealedIds = new Set<string>(
+    (() => {
+      try {
+        return JSON.parse(latest.revealedPhaseIdsJson || "[]") as string[];
+      } catch {
+        return [];
+      }
+    })()
+  );
+  const revealedPhaseBriefs = (problemSnapshot.hiddenPhases ?? [])
+    .filter((ph) => revealedIds.has(ph.id))
+    .map((ph) => ({
+      title: ph.title,
+      content: ph.files
+        .filter((f) => f.readOnly && f.path.toLowerCase().endsWith(".md"))
+        .map((f) => f.content)
+        .join("\n\n"),
+    }))
+    .filter((ph) => ph.content.trim().length > 0);
+
+  const workspacePathSet = new Set(files.map((f) => f.path));
+  const candidateVisibleFiles = [
+    ...files.map((f) => ({ path: f.path, content: f.content })),
+    ...problemSnapshot.visibleTests
+      .filter((t) => !workspacePathSet.has(t.path))
+      .map((t) => ({ path: t.path, content: t.content })),
+  ];
+
   const activeFile =
     aiPolicy.allowFileContext && body.activeFilePath
-      ? files.find((f) => f.path === body.activeFilePath) ?? null
+      ? candidateVisibleFiles.find((f) => f.path === body.activeFilePath) ?? null
       : null;
 
   const lastTestText = lastVisibleRun
@@ -233,8 +274,61 @@ export async function POST(req: Request) {
         .join("\n")
     : null;
 
-  // Consume any queued silent review note from prior AI hunk undos
   const reviewNote = latest.pendingAiReviewNote;
+
+  const promptInput = {
+    problemTitle: problemSnapshot.title,
+    problemDescriptionMd: problemSnapshot.descriptionMd,
+    assistantContext: problemSnapshot.assistantContext || "",
+    revealedPhaseBriefs,
+    language: problemSnapshot.language,
+    systemPrompt: aiPolicy.systemPrompt,
+    visibleFilePaths: candidateVisibleFiles.map((f) => f.path),
+    activeFile: activeFile ? { path: activeFile.path, content: activeFile.content } : null,
+    selectedCode: body.selectedCode,
+    lastVisibleTestOutput: lastTestText,
+    planMode: body.planMode,
+    reviewNote,
+    // Independent context compaction window, decoupled from cumulative session token budget
+    maxContextTokens: 16_000,
+    history: historyRecords.map((h) => ({
+      role: h.role === "USER" ? ("user" as const) : ("assistant" as const),
+      content: h.content,
+    })),
+    userMessage: body.message.trim(),
+  };
+
+  // Pre-validate budget BEFORE consuming pendingAiReviewNote or recording a USER message
+  const frozenModelConfig = toRuntimeModelConfig(auth.session.codingModel, aiPolicy.codingModel);
+  const builtPromptForBudget = buildCodingPrompt(promptInput);
+  // Apply a 1.5x conservative upper-bound margin on rough character-based input estimation
+  // so tokenizer variance across providers does not cause single-turn budget overrun.
+  const estimatedInputTokens = Math.ceil(
+    estimateTokensRough(
+      builtPromptForBudget.system +
+        builtPromptForBudget.messages.map((m) => m.content).join("\n")
+    ) * 1.5
+  );
+  const remainingAfterInput = remainingTokens - estimatedInputTokens;
+  if (remainingAfterInput < 64) {
+    await refundReservedTurn();
+    return Response.json(
+      {
+        error: `Remaining AI token budget (${remainingTokens} tokens) is insufficient for this request (~${estimatedInputTokens} input tokens).`,
+      },
+      { status: 429 }
+    );
+  }
+
+  const runtimeModelConfig = {
+    ...frozenModelConfig,
+    maxOutputTokens: Math.max(
+      64,
+      Math.min(frozenModelConfig.maxOutputTokens, remainingAfterInput)
+    ),
+  };
+
+  // Now that the request passed budget checks, consume queued reviewNote & persist USER message
   if (reviewNote) {
     await prisma.interviewSession.update({
       where: { id: latest.id },
@@ -267,30 +361,9 @@ export async function POST(req: Request) {
         includedLastError: Boolean(lastTestText),
         planMode: body.planMode,
       }),
-      modelId: auth.session.codingModel.modelId,
+      modelId: frozenModelConfig.modelId,
     },
   });
-
-  const promptInput = {
-    problemTitle: problemSnapshot.title,
-    problemDescriptionMd: problemSnapshot.descriptionMd,
-    assistantContext: problemSnapshot.assistantContext || "",
-    language: problemSnapshot.language,
-    systemPrompt: aiPolicy.systemPrompt,
-    visibleFilePaths: files.map((f) => f.path),
-    activeFile: activeFile ? { path: activeFile.path, content: activeFile.content } : null,
-    selectedCode: body.selectedCode,
-    lastVisibleTestOutput: lastTestText,
-    planMode: body.planMode,
-    reviewNote,
-    // Independent context compaction window, decoupled from cumulative session token budget
-    maxContextTokens: 16_000,
-    history: historyRecords.map((h) => ({
-      role: h.role === "USER" ? ("user" as const) : ("assistant" as const),
-      content: h.content,
-    })),
-    userMessage: body.message.trim(),
-  };
 
   const wantsStream =
     req.headers.get("accept")?.includes("text/event-stream") ||
@@ -378,10 +451,7 @@ export async function POST(req: Request) {
 
   const handleProviderError = async (err: unknown): Promise<string> => {
     const rawDetail = err instanceof Error ? err.message : String(err);
-    await prisma.interviewSession.update({
-      where: { id: latest.id },
-      data: { aiTurnsUsed: { decrement: 1 } },
-    });
+    await refundReservedTurn();
     // Role-separated diagnostics: exact error goes to Interviewer Console ONLY
     await appendTimelineEvent({
       sessionId: latest.id,
@@ -389,45 +459,13 @@ export async function POST(req: Request) {
       actorRole: "SYSTEM",
       visibility: "INTERVIEWER_ONLY",
       payload: {
-        modelName: auth.session.codingModel.name,
-        provider: auth.session.codingModel.provider,
+        modelName: frozenModelConfig.name,
+        provider: frozenModelConfig.provider,
         diagnostic: redactDiagnosticSecrets(rawDetail),
       },
-    });
+    }).catch(() => undefined);
     // Candidate receives a calm, non-leaking availability notice
     return "The AI assistant is temporarily unavailable. You can continue coding and running tests, or notify your interviewer.";
-  };
-
-  const frozenModelConfig = toRuntimeModelConfig(auth.session.codingModel, aiPolicy.codingModel);
-  const builtPromptForBudget = buildCodingPrompt(promptInput);
-  // Apply a 1.5x conservative upper-bound margin on rough character-based input estimation
-  // so tokenizer variance across providers does not cause single-turn budget overrun.
-  const estimatedInputTokens = Math.ceil(
-    estimateTokensRough(
-      builtPromptForBudget.system +
-        builtPromptForBudget.messages.map((m) => m.content).join("\n")
-    ) * 1.5
-  );
-  const remainingAfterInput = remainingTokens - estimatedInputTokens;
-  if (remainingAfterInput < 64) {
-    await prisma.interviewSession.update({
-      where: { id: latest.id },
-      data: { aiTurnsUsed: { decrement: 1 } },
-    });
-    return Response.json(
-      {
-        error: `Remaining AI token budget (${remainingTokens} tokens) is insufficient for this request (~${estimatedInputTokens} input tokens).`,
-      },
-      { status: 429 }
-    );
-  }
-
-  const runtimeModelConfig = {
-    ...frozenModelConfig,
-    maxOutputTokens: Math.max(
-      64,
-      Math.min(frozenModelConfig.maxOutputTokens, remainingAfterInput)
-    ),
   };
 
   if (wantsStream) {
@@ -461,6 +499,7 @@ export async function POST(req: Request) {
           },
         });
 
+        let turnFinished = false;
         try {
           const aiReply = await streamCodingAssistant(
             runtimeModelConfig,
@@ -471,6 +510,8 @@ export async function POST(req: Request) {
             }
           );
           const donePayload = await persistCompletion(aiReply);
+          turnReserved = false;
+          turnFinished = true;
           finishActiveTurn(latest.id, {
             assistantMessage: donePayload.assistantMessage,
             budget: donePayload.budget,
@@ -478,10 +519,19 @@ export async function POST(req: Request) {
           });
           send("done", donePayload);
         } catch (err) {
-          const safeMsg = await handleProviderError(err);
+          const safeMsg = await handleProviderError(err).catch(
+            () =>
+              "The AI assistant is temporarily unavailable. You can continue coding and running tests, or notify your interviewer."
+          );
+          turnFinished = true;
           finishActiveTurn(latest.id, { error: safeMsg });
           send("error", { message: safeMsg });
         } finally {
+          if (!turnFinished) {
+            finishActiveTurn(latest.id, {
+              error: "The AI assistant turn terminated unexpectedly.",
+            });
+          }
           if (leaseRenewer) clearInterval(leaseRenewer);
           releaseInFlightSlot(latest.id, turnLockToken);
           await releaseChatTurnLease(latest.id, turnLockToken);
@@ -506,11 +556,22 @@ export async function POST(req: Request) {
   try {
     const aiReply = await runCodingAssistant(runtimeModelConfig, promptInput);
     const payload = await persistCompletion(aiReply);
+    turnReserved = false;
     return Response.json(payload);
   } catch (err) {
     const safeMsg = await handleProviderError(err);
     return Response.json({ error: safeMsg }, { status: 502 });
   }
+  } catch (unexpectedErr) {
+    if (turnReserved) {
+      await prisma.interviewSession
+        .update({
+          where: { id: auth.session.id },
+          data: { aiTurnsUsed: { decrement: 1 } },
+        })
+        .catch(() => undefined);
+    }
+    throw unexpectedErr;
   } finally {
     if (!delegatedLockToStream) {
       if (leaseRenewer) clearInterval(leaseRenewer);
