@@ -289,11 +289,28 @@ async function executeRun(exactTopTestName) {
 
   // Execute one authoritative official entry file per run() call so helper-registered
   // tests are always attributed to their official entry file and never misrouted.
+  const realCwd = (() => { try { return fs.realpathSync(process.cwd()); } catch { return process.cwd(); } })();
+  const redactWorkspacePath = (s) => {
+    let out = String(s);
+    for (const root of [realCwd, process.cwd()]) {
+      if (root) out = out.split(root).join("<workspace>");
+    }
+    return out;
+  };
+  const isSkippedOrTodo = (d) =>
+    (d.skip !== undefined && d.skip !== false) ||
+    (d.todo !== undefined && d.todo !== false);
   let totalMatchedTopCases = 0;
   const matchedFilterFiles = new Set();
   for (const entryFile of targetFiles) {
     const relEntryFile = toRelPosix(entryFile);
-    const isSyntheticFileEvent = (data) => data.name === entryFile;
+    const realEntryFile = (() => { try { return fs.realpathSync(entryFile); } catch { return entryFile; } })();
+    const isSyntheticFileEvent = (eventType, data) => {
+      if (data.name !== entryFile && data.name !== realEntryFile) return false;
+      if (data.details?.type === "suite") return false;
+      if (eventType === "test:fail" && data.details?.error?.failureType === "hookFailed") return true;
+      return data.line == null || (data.line === 1 && data.column === 1);
+    };
     let matchedTopCasesInFile = 0;
     const unrelatedSuitesExecuted = new Set();
 
@@ -317,15 +334,15 @@ async function executeRun(exactTopTestName) {
           }
         }
       } else if (event.type === "test:enqueue") {
-        if (event.data.nesting === 0 && event.data.name && !isSyntheticFileEvent(event.data)) {
+        if (event.data.nesting === 0 && event.data.name && !isSyntheticFileEvent(event.type, event.data)) {
           pendingByFile.set(entryFile, (pendingByFile.get(entryFile) || 0) + 1);
         }
       } else if (event.type === "test:complete") {
-        if (event.data.nesting === 0 && event.data.name && !isSyntheticFileEvent(event.data)) {
+        if (event.data.nesting === 0 && event.data.name && !isSyntheticFileEvent(event.type, event.data)) {
           pendingByFile.set(entryFile, Math.max(0, (pendingByFile.get(entryFile) || 0) - 1));
         }
       } else if (event.type === "test:pass") {
-        if (event.data.nesting === 0 && event.data.name && !isSyntheticFileEvent(event.data)) {
+        if (event.data.nesting === 0 && event.data.name && !isSyntheticFileEvent(event.type, event.data)) {
           reportedFiles.add(entryFile);
           if (exactTopTestName) {
             if (event.data.name !== exactTopTestName) {
@@ -336,7 +353,7 @@ async function executeRun(exactTopTestName) {
             totalMatchedTopCases += 1;
             matchedFilterFiles.add(entryFile);
           }
-          if (event.data.skip || event.data.todo) continue;
+          if (isSkippedOrTodo(event.data)) continue;
           const qualifiedName = \`\${relEntryFile}::\${event.data.name}\`;
           localCases.push({
             name: qualifiedName,
@@ -351,10 +368,10 @@ async function executeRun(exactTopTestName) {
           const errMsg = rawErr?.cause?.message
             || rawErr?.message
             || String(rawErr ?? "Test failed");
-          if (isSyntheticFileEvent(event.data)) {
+          if (isSyntheticFileEvent(event.type, event.data)) {
             // Record EVERY file-level failure (syntax/import error, root after() hook failure,
             // late uncaught async exception, process.exit, or SIGKILL mid-suite) — never suppress.
-            const loadMsg = \`file:\${relEntryFile}: \${errMsg}\`;
+            const loadMsg = \`file:\${relEntryFile}: \${redactWorkspacePath(errMsg)}\`;
             loadErrorItems.push({ file: entryFile, message: loadMsg });
             console.log(\`[LOAD_ERROR] \${loadMsg}\`);
             continue;
@@ -369,7 +386,7 @@ async function executeRun(exactTopTestName) {
             totalMatchedTopCases += 1;
             matchedFilterFiles.add(entryFile);
           }
-          if (event.data.skip || event.data.todo) continue;
+          if (isSkippedOrTodo(event.data)) continue;
           const qualifiedName = \`\${relEntryFile}::\${event.data.name}\`;
           localCases.push({
             name: qualifiedName,

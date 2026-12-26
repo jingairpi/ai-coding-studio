@@ -747,5 +747,50 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
     } finally {
       await mock.close();
     }
+
+    // Bare Go filter matching TestOK across multiple packages (even if second package skips) -> explicit ambiguity ERROR
+    for (const secondAction of ["pass", "skip"] as const) {
+      const bareMock = await startMockK8sServer({
+        onPodGet: () => ({
+          body: {
+            status: {
+              phase: "Succeeded",
+              containerStatuses: [{ state: { terminated: { exitCode: 0 } } }],
+            },
+          },
+        }),
+        onPodLogs: () => ({
+          body: [
+            '{"Action":"run","Package":"example/a","Test":"TestOK"}',
+            '{"Action":"pass","Package":"example/a","Test":"TestOK","Elapsed":0.01}',
+            '{"Action":"pass","Package":"example/a","Elapsed":0.02}',
+            '{"Action":"run","Package":"example/b","Test":"TestOK"}',
+            `{"Action":"${secondAction}","Package":"example/b","Test":"TestOK","Elapsed":0.01}`,
+            '{"Action":"pass","Package":"example/b","Elapsed":0.02}',
+          ].join("\n"),
+        }),
+      });
+      try {
+        process.env.K8S_API_URL = bareMock.apiUrl;
+        const bareRes = await executeInSandbox({
+          language: "go",
+          mode: "k8s",
+          testNameFilter: "TestOK",
+          workspaceFiles: [
+            { path: "go.mod", content: "module example\n\ngo 1.22\n", readOnly: true },
+            { path: "a/a.go", content: "package a\n", readOnly: false },
+            { path: "b/b.go", content: "package b\n", readOnly: false },
+          ],
+          testFiles: [
+            { path: "a/a_test.go", content: "package a\n", readOnly: true },
+            { path: "b/b_test.go", content: "package b\n", readOnly: true },
+          ],
+        });
+        expect(bareRes.status).toBe("ERROR");
+        expect(bareRes.stderr).toContain("Ambiguous exact filter");
+      } finally {
+        await bareMock.close();
+      }
+    }
   });
 });

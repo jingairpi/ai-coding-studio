@@ -6,6 +6,7 @@ import type { Language } from "@ais/shared";
 import {
   matchesGoTestFilter,
   matchesGoTestParentFilter,
+  parseGoTestFilter,
   parseGoTestJsonOutput,
   parseMarkerOutput,
 } from "./runners.ts";
@@ -681,6 +682,7 @@ export async function executeInK8sPod(params: {
 
     if (params.language === "go") {
       const parsed = parseGoTestJsonOutput(rawLogs);
+      const parsedGoFilter = params.safeFilter ? parseGoTestFilter(params.safeFilter) : null;
       const exactGoHit =
         !params.safeFilter ||
         parsed.cases.some((c) => matchesGoTestFilter(c.name, params.safeFilter!)) ||
@@ -689,6 +691,9 @@ export async function executeInK8sPod(params: {
           parsed.cases.some((c) => matchesGoTestParentFilter(c.name, params.safeFilter!)));
       const matchedGoPkgs = new Set(
         params.safeFilter ? parsed.casePackages[params.safeFilter] ?? [] : []
+      );
+      const ambiguousGoBareFilter = Boolean(
+        params.safeFilter && parsedGoFilter && !parsedGoFilter.packageName && matchedGoPkgs.size > 1
       );
       const effectiveGoLoadErrors =
         params.safeFilter && parsed.total > 0 && exactGoHit
@@ -701,9 +706,10 @@ export async function executeInK8sPod(params: {
         Boolean(params.safeFilter) &&
         exactGoHit &&
         !hasGoLoadErrors &&
+        !ambiguousGoBareFilter &&
         parsed.loadErrorItems.length > 0;
       const status =
-        parsed.total === 0 || !exactGoHit || hasGoLoadErrors
+        parsed.total === 0 || !exactGoHit || hasGoLoadErrors || ambiguousGoBareFilter
           ? "ERROR"
           : parsed.passed === parsed.total &&
               (terminatedExitCode === 0 || unrelatedPkgBuildFailure)
@@ -713,6 +719,9 @@ export async function executeInK8sPod(params: {
         (parsed.total === 0 || !exactGoHit) && params.safeFilter
           ? `No test matched exact filter "${params.safeFilter}".`
           : "";
+      const ambiguityGoNote = ambiguousGoBareFilter
+        ? `Ambiguous exact filter "${params.safeFilter}" matched ${matchedGoPkgs.size} packages (${[...matchedGoPkgs].sort().join(", ")}); use a package-qualified filter (<pkg>::<TestName>).`
+        : "";
       const goLoadErrText = hasGoLoadErrors ? effectiveGoLoadErrors.join("\n") : "";
       return {
         status,
@@ -722,7 +731,7 @@ export async function executeInK8sPod(params: {
         exitCode: terminatedExitCode,
         durationMs,
         stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
-        stderr: [zeroMatchNote, goLoadErrText].filter(Boolean).join("\n"),
+        stderr: [zeroMatchNote, ambiguityGoNote, goLoadErrText].filter(Boolean).join("\n"),
         testCases: parsed.cases,
       };
     }

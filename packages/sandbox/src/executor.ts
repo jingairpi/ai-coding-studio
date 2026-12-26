@@ -568,6 +568,7 @@ export async function executeInSandbox(
 
     if (request.language === "go") {
       const parsed = parseGoTestJsonOutput(runResult.stdout);
+      const parsedGoFilter = safeFilter ? parseGoTestFilter(safeFilter) : null;
       const exactGoHit =
         !safeFilter ||
         parsed.cases.some((c) => matchesGoTestFilter(c.name, safeFilter)) ||
@@ -575,6 +576,9 @@ export async function executeInSandbox(
           Boolean(parsed.casePackages[safeFilter]?.length) &&
           parsed.cases.some((c) => matchesGoTestParentFilter(c.name, safeFilter)));
       const matchedGoPkgs = new Set(safeFilter ? parsed.casePackages[safeFilter] ?? [] : []);
+      const ambiguousGoBareFilter = Boolean(
+        safeFilter && parsedGoFilter && !parsedGoFilter.packageName && matchedGoPkgs.size > 1
+      );
       const effectiveGoLoadErrors =
         safeFilter && parsed.total > 0 && exactGoHit
           ? parsed.loadErrorItems
@@ -586,9 +590,10 @@ export async function executeInSandbox(
         Boolean(safeFilter) &&
         exactGoHit &&
         !hasGoLoadErrors &&
+        !ambiguousGoBareFilter &&
         parsed.loadErrorItems.length > 0;
       const status =
-        parsed.total === 0 || !exactGoHit || hasGoLoadErrors
+        parsed.total === 0 || !exactGoHit || hasGoLoadErrors || ambiguousGoBareFilter
           ? "ERROR"
           : parsed.passed === parsed.total &&
               (runResult.exitCode === 0 || unrelatedPkgBuildFailure)
@@ -598,6 +603,9 @@ export async function executeInSandbox(
         (parsed.total === 0 || !exactGoHit) && safeFilter
           ? `No test matched exact filter "${safeFilter}".`
           : "";
+      const ambiguityGoNote = ambiguousGoBareFilter
+        ? `Ambiguous exact filter "${safeFilter}" matched ${matchedGoPkgs.size} packages (${[...matchedGoPkgs].sort().join(", ")}); use a package-qualified filter (<pkg>::<TestName>).`
+        : "";
       const goLoadErrText = hasGoLoadErrors ? effectiveGoLoadErrors.join("\n") : "";
       return {
         status,
@@ -607,7 +615,9 @@ export async function executeInSandbox(
         exitCode: runResult.exitCode,
         durationMs,
         stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
-        stderr: [zeroMatchNote, goLoadErrText, displayStderr].filter(Boolean).join("\n"),
+        stderr: [zeroMatchNote, ambiguityGoNote, goLoadErrText, displayStderr]
+          .filter(Boolean)
+          .join("\n"),
         testCases: parsed.cases,
       };
     }

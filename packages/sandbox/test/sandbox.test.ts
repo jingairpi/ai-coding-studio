@@ -926,6 +926,21 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(stdlibAttempt.passedCount).toBe(0);
     expect(stdlibAttempt.totalCount).toBe(0);
     expect(stdlibAttempt.stderr).toContain("No test matched exact filter");
+
+    // Bare Go filter matching TestOK across multiple packages MUST return explicit ambiguity ERROR (never PASSED 2/2)
+    const bareCrossPkg = await executeInSandbox({
+      language: "go",
+      mode: "local-fallback",
+      testNameFilter: "TestOK",
+      workspaceFiles: [
+        { path: "go.mod", content: "module example\n\ngo 1.22\n", readOnly: true },
+        { path: "a/a.go", content: "package a\nfunc OK() bool { return true }\n", readOnly: false },
+        { path: "b/b.go", content: "package b\nfunc OK() bool { return true }\n", readOnly: false },
+      ],
+      testFiles,
+    });
+    expect(bareCrossPkg.status).toBe("ERROR");
+    expect(bareCrossPkg.stderr).toContain("Ambiguous exact filter");
   }, 45_000);
 
   it("reports PASSED when rerunning a fixed Go parent test whose passing subtests collapse the parent row", async () => {
@@ -1248,6 +1263,100 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(rootAfterFiltered.status).toBe("ERROR");
     expect(rootAfterFiltered.stderr).toContain("cleanup boom");
     expect(rootAfterFiltered.stderr).not.toContain("Ambiguous exact filter");
+
+    // Suite named after import.meta.filename colliding with selected test MUST still return ambiguity ERROR
+    const fnameSuiteCollision = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/fname_suite.test.ts::works",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/fname_suite.test.ts",
+          content: [
+            'import test, { describe, it } from "node:test";',
+            "let ready = false;",
+            'describe(import.meta.filename, () => { it("works", () => { ready = true; }); });',
+            'test("works", () => { if (!ready) throw new Error("broken"); });',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(fnameSuiteCollision.status).toBe("ERROR");
+    expect(fnameSuiteCollision.stderr).toContain("Ambiguous exact filter");
+
+    // Ordinary passing test named import.meta.filename is not dropped
+    const fnameTestRes = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/fname_test.test.ts",
+          content: 'import test from "node:test";\ntest(import.meta.filename, () => {});\n',
+          readOnly: true,
+        },
+      ],
+    });
+    expect(fnameTestRes.status).toBe("PASSED");
+    expect(fnameTestRes.passedCount).toBe(1);
+    expect(fnameTestRes.totalCount).toBe(1);
+
+    // Empty-string skip("") and todo("") reasons MUST remain skipped/todo (ERROR 0/0, never PASSED 1/1)
+    const emptySkipRes = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/empty_skip.test.ts::works",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/empty_skip.test.ts",
+          content: 'import test from "node:test";\ntest("works", (t) => { t.skip(""); });\n',
+          readOnly: true,
+        },
+      ],
+    });
+    expect(emptySkipRes.status).toBe("ERROR");
+    expect(emptySkipRes.totalCount).toBe(0);
+
+    const emptyTodoRes = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/empty_todo.test.ts::works",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/empty_todo.test.ts",
+          content: 'import test from "node:test";\ntest("works", (t) => { t.todo(""); });\n',
+          readOnly: true,
+        },
+      ],
+    });
+    expect(emptyTodoRes.status).toBe("ERROR");
+    expect(emptyTodoRes.totalCount).toBe(0);
+
+    // Root after() ENOENT error redacts host temp workspace path from LOAD_ERROR output
+    const afterEnoent = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/after_enoent.test.ts",
+          content: [
+            'import test, { after } from "node:test";',
+            'import { readFileSync } from "node:fs";',
+            'after(() => { readFileSync(new URL("./missing.json", import.meta.url)); });',
+            'test("ok", () => {});',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(afterEnoent.status).toBe("ERROR");
+    expect(afterEnoent.stderr).toContain("<workspace>");
+    expect(afterEnoent.stderr).not.toContain("ais-sandbox-");
   }, 45_000);
 
   it("handles native node:test filtering across CJS, .only/.describe aliases, async suites, callback (t, done), named exports, todo failures, and leading-space names", async () => {

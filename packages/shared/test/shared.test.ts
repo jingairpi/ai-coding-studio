@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 // @ts-expect-error Pure-Node ESM loader validated for strict parity with ExercisePackageSchema
-import { canonicalizeExerciseForHash as loaderCanonicalizeExerciseForHash, loadExerciseFromFolder, loadRubricTemplates, validateNormalizedExercise } from "../../../scripts/exercise-loader.mjs";
+import { canonicalizeExerciseForHash as loaderCanonicalizeExerciseForHash, loadExerciseFromFolder, loadRubricTemplates, sanitizeWorkspacePath as loaderSanitizeWorkspacePath, validateNormalizedExercise } from "../../../scripts/exercise-loader.mjs";
 import {
   applyDiffHunk,
   assertCandidateCanWritePath,
@@ -215,6 +215,7 @@ describe("packages/shared — security path sanitization", () => {
     expect(() => sanitizeWorkspacePath("_ais_runner.py")).toThrow();
     expect(() => sanitizeWorkspacePath("tests/_ais_runner.mjs")).toThrow();
     expect(() => sanitizeWorkspacePath("tests/a.test.ts::b.test.ts")).toThrow(/::/);
+    expect(() => loaderSanitizeWorkspacePath("tests/a.test.ts::b.test.ts")).toThrow(/::/);
   });
 
   it("blocks writing to read-only files and hidden test paths", () => {
