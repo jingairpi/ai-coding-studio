@@ -646,6 +646,16 @@ describe("packages/sandbox — execution & security isolation", () => {
         ].join("\n"),
       },
       {
+        name: "staggered top-level await with unterminated stderr progress before exit(0)",
+        code: [
+          'import test from "node:test";',
+          'test("one", () => {});',
+          'await new Promise((r) => setTimeout(r, 20));',
+          'test("two", () => { process.stderr.write("progress..."); process.exit(0); });',
+          'test("three", () => { throw new Error("should fail"); });',
+        ].join("\n"),
+      },
+      {
         name: "async 20ms delay then exit(0)",
         code: [
           'import test from "node:test";',
@@ -759,13 +769,31 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(mixedDiagParsed.total).toBe(2);
     expect(mixedDiagParsed.loadErrors).toHaveLength(0);
 
-    // Mid-test unrecovered panic inside Test2 (package fails!) -> loadErrors populated
+    // Failing test printing recovered "panic:" diagnostic BEFORE t.Fatal (NO goroutine stack trace)
+    // MUST remain ordinary FAILED (0 loadErrors), NOT ERROR!
+    const failedRecoveredDiagSample = [
+      '{"Action":"run","Package":"example/mix2","Test":"TestOk"}',
+      '{"Action":"pass","Package":"example/mix2","Test":"TestOk","Elapsed":0.01}',
+      '{"Action":"run","Package":"example/mix2","Test":"TestRecoveredThenFail"}',
+      '{"Action":"output","Package":"example/mix2","Test":"TestRecoveredThenFail","Output":"panic: recovered expected condition\\n"}',
+      '{"Action":"output","Package":"example/mix2","Test":"TestRecoveredThenFail","Output":"assertion failed: expected 2, got 1\\n"}',
+      '{"Action":"fail","Package":"example/mix2","Test":"TestRecoveredThenFail","Elapsed":0.01}',
+      '{"Action":"fail","Package":"example/mix2","Elapsed":0.02}',
+    ].join("\n");
+    const failedRecoveredParsed = parseGoTestJsonOutput(failedRecoveredDiagSample);
+    expect(failedRecoveredParsed.passed).toBe(1);
+    expect(failedRecoveredParsed.total).toBe(2);
+    expect(failedRecoveredParsed.loadErrors).toHaveLength(0);
+
+    // Mid-test unrecovered panic inside Test2 (has Go runtime goroutine stack trace + package fails!) -> loadErrors populated
     const midPanicSample = [
       '{"Action":"run","Package":"example/app","Test":"Test1"}',
       '{"Action":"pass","Package":"example/app","Test":"Test1","Elapsed":0.01}',
       '{"Action":"run","Package":"example/app","Test":"Test2"}',
       '{"Action":"output","Package":"example/app","Test":"Test2","Output":"panic: assignment to entry in nil map\\n"}',
+      '{"Action":"output","Package":"example/app","Test":"Test2","Output":"goroutine 7 [running]:\\n"}',
       '{"Action":"fail","Package":"example/app","Test":"Test2","Elapsed":0.01}',
+      '{"Action":"output","Package":"example/app","Output":"exit status 2\\n"}',
       '{"Action":"fail","Package":"example/app","Elapsed":0.02}',
     ].join("\n");
     const midPanicParsed = parseGoTestJsonOutput(midPanicSample);

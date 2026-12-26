@@ -237,7 +237,7 @@ const rawFilter = (process.env.AIS_TEST_FILTER || "").trim();
 const escapedFilter = rawFilter.replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&");
 const EXIT_TOKEN = ${JSON.stringify(`${marker}FORCED_EXIT:`)};
 const EXIT_PRELOAD = "data:text/javascript," + encodeURIComponent(
-  'import fs from "node:fs"; const _aisOrigExit = process.exit.bind(process); process.exit = function(code) { try { fs.writeSync(2, ' +
+  'import fs from "node:fs"; const _aisOrigExit = process.exit.bind(process); process.exit = function(code) { try { fs.writeSync(2, "\\\\n" + ' +
     JSON.stringify(EXIT_TOKEN) +
     ' + String(code ?? 0) + "\\\\n"); } catch {} return _aisOrigExit(code); };'
 );
@@ -255,8 +255,9 @@ async function executeRun(pattern) {
   for await (const event of stream) {
     if (event.type === "test:stderr" && typeof event.data?.message === "string") {
       for (const line of event.data.message.split(/\\r?\\n/)) {
-        if (line.startsWith(EXIT_TOKEN)) {
-          const code = line.slice(EXIT_TOKEN.length).trim();
+        const idx = line.indexOf(EXIT_TOKEN);
+        if (idx !== -1) {
+          const code = line.slice(idx + EXIT_TOKEN.length).trim();
           const fk = event.data.file || "";
           const label = fk ? path.relative(process.cwd(), fk) : "test-file";
           const msg = \`file:\${label}: process.exit(\${code}) called prematurely during test execution\`;
@@ -430,14 +431,15 @@ export function parseGoTestJsonOutput(stdout: string): {
   const startedTests = new Map<string, { pkg: string; test: string }>();
   const finishedTests = new Set<string>();
   const passedPackages = new Set<string>();
-  const pkgCleanExit1 = new Set<string>();
+  const pkgAbnormalExit = new Set<string>();
   const panicCandidatesByPkg = new Map<string, string>();
   const rawCases: Array<TestCaseResult & { _pkg: string }> = [];
   const loadErrorItems: Array<{ pkg: string; message: string }> = [];
   const prettyLines: string[] = [];
 
   const GO_PANIC_RE = /(?:^|\n)\s*(?:panic:|fatal error:)/;
-  const GO_CLEAN_EXIT1_RE = /(?:^|\n)\s*exit status 1\s*(?:\n|$)/;
+  const GO_STACK_RE = /(?:^|\n)\s*goroutine\s+\d+\s+\[/;
+  const GO_EXIT2_RE = /(?:^|\n)\s*exit status 2\s*(?:\n|$)/;
 
   const pushLoadError = (pkg: string, message: string) => {
     if (!loadErrorItems.some((e) => e.pkg === pkg && e.message === message)) {
@@ -473,8 +475,8 @@ export function parseGoTestJsonOutput(stdout: string): {
         const arr = packageBuildOutput.get(pkgKey) ?? [];
         arr.push(evt.Output.trimEnd());
         packageBuildOutput.set(pkgKey, arr);
-        if (GO_CLEAN_EXIT1_RE.test(evt.Output)) {
-          pkgCleanExit1.add(pkgKey);
+        if (GO_EXIT2_RE.test(evt.Output)) {
+          pkgAbnormalExit.add(pkgKey);
         }
         if (GO_PANIC_RE.test(evt.Output) && !panicCandidatesByPkg.has(pkgKey)) {
           panicCandidatesByPkg.set(pkgKey, `panic:${pkgKey}: ${evt.Output.trim()}`);
@@ -520,9 +522,16 @@ export function parseGoTestJsonOutput(stdout: string): {
           failedTestsByPackage.set(pkgKey, (failedTestsByPackage.get(pkgKey) ?? 0) + 1);
         }
         const logs = outputByTest.get(testKey)?.join("\n");
-        // Only treat test-attributed panic/fatal diagnostics as panic candidates when THAT test
-        // itself failed (never when a passing test logged a recovered/handled panic string).
-        if (!passed && logs && GO_PANIC_RE.test(logs) && !panicCandidatesByPkg.has(pkgKey)) {
+        // Only classify a failing test's panic/fatal output as an unrecovered runtime crash when
+        // it carries Go's runtime stack trace (`goroutine N [...]`) or the package exited with status 2.
+        // Ordinary tests that log `"panic: recovered"` and fail an assertion remain normal FAILED.
+        if (
+          !passed &&
+          logs &&
+          GO_PANIC_RE.test(logs) &&
+          GO_STACK_RE.test(logs) &&
+          !panicCandidatesByPkg.has(pkgKey)
+        ) {
           const panicLine =
             logs.split(/\r?\n/).find((l) => GO_PANIC_RE.test(l))?.trim() ?? logs.trim();
           panicCandidatesByPkg.set(
@@ -545,11 +554,16 @@ export function parseGoTestJsonOutput(stdout: string): {
     }
   }
 
-  // Correlate panic/fatal diagnostics with abnormal package termination (unrecovered panics
-  // exit with status 2; ordinary test failures exit with status 1 or pass cleanly).
+  // Promote confirmed panic/fatal crashes (or package-level `exit status 2`) when package did not pass
   for (const [pkg, msg] of panicCandidatesByPkg.entries()) {
-    if (!passedPackages.has(pkg) && !pkgCleanExit1.has(pkg)) {
+    if (!passedPackages.has(pkg)) {
       pushLoadError(pkg, msg);
+    }
+  }
+  for (const pkg of pkgAbnormalExit) {
+    if (!passedPackages.has(pkg) && !loadErrorItems.some((e) => e.pkg === pkg)) {
+      const pkgLogs = (packageBuildOutput.get(pkg) ?? []).join("\n");
+      pushLoadError(pkg, `panic:${pkg}: abnormal exit status 2 (${pkgLogs.slice(0, 160)})`);
     }
   }
 

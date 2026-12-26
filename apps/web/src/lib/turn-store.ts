@@ -6,6 +6,17 @@ export interface ActiveTurnState {
   turnToken: string;
   sessionId: string;
   userMessageId: string;
+  userMessage?: {
+    id: string;
+    seq: number;
+    role: string;
+    content: string;
+    planMode: boolean;
+    appliedCount: number;
+    hunksKept: number;
+    hunksUndone: number;
+    createdAt: string;
+  };
   accumulated: string;
   done: boolean;
   error?: string;
@@ -78,13 +89,15 @@ export function hasInFlightTurn(sessionId: string): boolean {
 export function startActiveTurn(
   sessionId: string,
   userMessageId: string,
-  turnToken: string = ""
+  turnToken: string = "",
+  userMessage?: ActiveTurnState["userMessage"]
 ): ActiveTurnState {
   const state: ActiveTurnState = {
     turnId: crypto.randomUUID(),
     turnToken,
     sessionId,
     userMessageId,
+    userMessage,
     accumulated: "",
     done: false,
     emitter: new EventEmitter(),

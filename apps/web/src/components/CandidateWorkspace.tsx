@@ -273,6 +273,28 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     };
   }, [inviteToken, hydrate]);
 
+  const mergeSessionMonotonic = useCallback(
+    (prev: CandidateSessionDTO | null, dto: CandidateSessionDTO): CandidateSessionDTO => {
+      if (!prev || prev.sessionId !== dto.sessionId) return dto;
+      const prevMaxSeq = prev.aiMessages.reduce((m, x) => Math.max(m, x.seq), 0);
+      const nextMaxSeq = dto.aiMessages.reduce((m, x) => Math.max(m, x.seq), 0);
+      const byId = new Map(prev.aiMessages.map((m) => [m.id, m]));
+      for (const m of dto.aiMessages) byId.set(m.id, m);
+      const mergedMessages = Array.from(byId.values()).sort((a, b) => a.seq - b.seq);
+      const keepPrevBudget =
+        nextMaxSeq < prevMaxSeq ||
+        dto.aiBudget.turnsUsed < prev.aiBudget.turnsUsed ||
+        (dto.aiBudget.turnsUsed === prev.aiBudget.turnsUsed &&
+          dto.aiBudget.tokensUsed < prev.aiBudget.tokensUsed);
+      return {
+        ...dto,
+        aiMessages: mergedMessages,
+        aiBudget: keepPrevBudget ? prev.aiBudget : dto.aiBudget,
+      };
+    },
+    []
+  );
+
   // Replay any in-flight AI stream (or just-committed reply) after a reload
   useEffect(() => {
     if (!session || session.status !== "ACTIVE") return;
@@ -285,7 +307,10 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         });
         if (!active || res.status === 204 || !res.ok || !res.body) return;
         setChatSending(true);
-        await consumeSseChatStream(res.body);
+        const { receivedTerminal } = await consumeSseChatStream(res.body);
+        if (active && !receivedTerminal) {
+          await recoverInterruptedChatTurn(afterSeq);
+        }
       } catch {
         // ignore if no active turn
       } finally {
@@ -360,23 +385,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           const dto: CandidateSessionDTO = data.session;
           // Merge AI transcript and budget monotonically so an older delayed refresh
           // response can never erase a newly replayed or completed AI assistant reply.
-          setSession((prev) => {
-            if (!prev || prev.sessionId !== dto.sessionId) return dto;
-            const prevMaxSeq = prev.aiMessages.reduce((m, x) => Math.max(m, x.seq), 0);
-            const nextMaxSeq = dto.aiMessages.reduce((m, x) => Math.max(m, x.seq), 0);
-            const byId = new Map(prev.aiMessages.map((m) => [m.id, m]));
-            for (const m of dto.aiMessages) byId.set(m.id, m);
-            const mergedMessages = Array.from(byId.values()).sort((a, b) => a.seq - b.seq);
-            const keepPrevBudget =
-              nextMaxSeq < prevMaxSeq ||
-              dto.aiBudget.turnsUsed < prev.aiBudget.turnsUsed ||
-              dto.aiBudget.tokensUsed < prev.aiBudget.tokensUsed;
-            return {
-              ...dto,
-              aiMessages: mergedMessages,
-              aiBudget: keepPrevBudget ? prev.aiBudget : dto.aiBudget,
-            };
-          });
+          setSession((prev) => mergeSessionMonotonic(prev, dto));
           setRemainingSec(dto.remainingSec);
           setFilesMap((prev) => {
             const merged = { ...prev };
@@ -574,10 +583,13 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     }
   }
 
-  async function consumeSseChatStream(body: ReadableStream<Uint8Array>) {
+  async function consumeSseChatStream(
+    body: ReadableStream<Uint8Array>
+  ): Promise<{ receivedTerminal: boolean }> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    let receivedTerminal = false;
 
     const processFrame = (frame: string) => {
       const lines = frame.split("\n");
@@ -594,33 +606,45 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         setSession((prev) => {
           if (!prev) return prev;
           if (prev.aiMessages.some((m) => m.id === parsed.userMessage.id)) return prev;
-          return { ...prev, aiMessages: [...prev.aiMessages, parsed.userMessage] };
+          return {
+            ...prev,
+            aiMessages: [...prev.aiMessages, parsed.userMessage].sort((a, b) => a.seq - b.seq),
+          };
         });
       } else if (eventName === "delta" && typeof parsed.text === "string") {
         setStreamingText((prev) => (prev ?? "") + parsed.text);
       } else if (eventName === "done" && parsed.assistantMessage) {
+        receivedTerminal = true;
         setStreamingText(null);
         if (parsed.compactedHistory) setCompactedBanner(true);
         setSession((prev) => {
           if (!prev) return prev;
-          const exists = prev.aiMessages.some((m) => m.id === parsed.assistantMessage.id);
+          const byId = new Map(prev.aiMessages.map((m) => [m.id, m]));
+          if (parsed.userMessage) byId.set(parsed.userMessage.id, parsed.userMessage);
+          byId.set(parsed.assistantMessage.id, parsed.assistantMessage);
+          const mergedMessages = Array.from(byId.values()).sort((a, b) => a.seq - b.seq);
+          const nextBudget = parsed.budget;
+          const isBudgetNewer =
+            Boolean(nextBudget) &&
+            (nextBudget.turnsUsed > prev.aiBudget.turnsUsed ||
+              (nextBudget.turnsUsed === prev.aiBudget.turnsUsed &&
+                nextBudget.tokensUsed >= prev.aiBudget.tokensUsed));
           return {
             ...prev,
-            aiMessages: exists
-              ? prev.aiMessages
-              : [...prev.aiMessages, parsed.assistantMessage],
-            aiBudget: parsed.budget
+            aiMessages: mergedMessages,
+            aiBudget: isBudgetNewer
               ? {
                   ...prev.aiBudget,
-                  turnsUsed: parsed.budget.turnsUsed,
-                  turnsRemaining: parsed.budget.turnsRemaining,
-                  tokensUsed: parsed.budget.tokensUsed,
-                  tokensRemaining: parsed.budget.tokensRemaining,
+                  turnsUsed: nextBudget.turnsUsed,
+                  turnsRemaining: nextBudget.turnsRemaining,
+                  tokensUsed: nextBudget.tokensUsed,
+                  tokensRemaining: nextBudget.tokensRemaining,
                 }
               : prev.aiBudget,
           };
         });
       } else if (eventName === "error") {
+        receivedTerminal = true;
         setStreamingText(null);
         setChatError(parsed.message || "AI assistant is temporarily unavailable.");
       }
@@ -637,6 +661,44 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       }
     }
     if (buffer.trim()) processFrame(buffer);
+    return { receivedTerminal };
+  }
+
+  async function recoverInterruptedChatTurn(afterSeq: number): Promise<boolean> {
+    const delays = [300, 800, 1500];
+    for (const delayMs of delays) {
+      try {
+        const replayRes = await fetch(`/api/candidate/chat?replay=1&afterSeq=${afterSeq}`, {
+          headers: { Accept: "text/event-stream" },
+        });
+        if (replayRes.status === 200 && replayRes.body) {
+          setStreamingText("");
+          const { receivedTerminal } = await consumeSseChatStream(replayRes.body);
+          if (receivedTerminal) return true;
+        }
+      } catch {
+        // retry via session reconciliation below
+      }
+      try {
+        const sessRes = await fetch("/api/candidate/session");
+        if (sessRes.ok) {
+          const data = await sessRes.json();
+          const dto: CandidateSessionDTO = data.session;
+          setSession((prev) => mergeSessionMonotonic(prev, dto));
+          const hasCommittedReply = dto.aiMessages.some(
+            (m) => m.role === "ASSISTANT" && m.seq > afterSeq
+          );
+          if (hasCommittedReply) {
+            setStreamingText(null);
+            return true;
+          }
+        }
+      } catch {
+        // retry after backoff
+      }
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+    return false;
   }
 
   async function handleSendChat(e: React.FormEvent) {
@@ -650,6 +712,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     setChatSending(true);
     setChatError(null);
     setStreamingText("");
+    const baselineSeq = (session?.aiMessages ?? []).reduce((m, x) => Math.max(m, x.seq), 0);
     const msgText = chatInput.trim();
     setChatInput("");
     try {
@@ -674,24 +737,23 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         setStreamingText(null);
         return;
       }
-      if (res.body) {
-        await consumeSseChatStream(res.body);
+      if (!res.body) {
+        throw new Error("Empty response stream");
+      }
+      const { receivedTerminal } = await consumeSseChatStream(res.body);
+      if (!receivedTerminal) {
+        const recovered = await recoverInterruptedChatTurn(baselineSeq);
+        if (!recovered) {
+          setChatError("Connection interrupted while streaming AI response.");
+          setStreamingText(null);
+        }
       }
     } catch {
-      // Attempt automatic same-page stream reconnect via replay endpoint before surfacing error
-      try {
-        const afterSeq = (session?.aiMessages ?? []).reduce((m, x) => Math.max(m, x.seq), 0);
-        const replayRes = await fetch(`/api/candidate/chat?replay=1&afterSeq=${afterSeq}`);
-        if (replayRes.status === 200 && replayRes.body) {
-          setStreamingText("");
-          await consumeSseChatStream(replayRes.body);
-          return;
-        }
-      } catch {
-        // fall through to error display
+      const recovered = await recoverInterruptedChatTurn(baselineSeq);
+      if (!recovered) {
+        setChatError("Connection interrupted while streaming AI response.");
+        setStreamingText(null);
       }
-      setChatError("Connection interrupted while streaming AI response.");
-      setStreamingText(null);
     } finally {
       setChatSending(false);
     }

@@ -75,7 +75,6 @@ export async function GET(req: Request) {
     const u = await tx.aiMessage.findFirst({
       where: { sessionId: auth.session.id, role: "USER" },
       orderBy: { seq: "desc" },
-      select: { id: true, seq: true },
     });
     const a = await tx.aiMessage.findFirst({
       where: { sessionId: auth.session.id, role: "ASSISTANT" },
@@ -118,6 +117,21 @@ export async function GET(req: Request) {
       );
       const encoder = new TextEncoder();
       const payload = {
+        ...(latestUser && latestUser.seq < latestAssistant.seq
+          ? {
+              userMessage: {
+                id: latestUser.id,
+                seq: latestUser.seq,
+                role: latestUser.role,
+                content: latestUser.content,
+                planMode: latestUser.planMode,
+                appliedCount: latestUser.appliedCount,
+                hunksKept: latestUser.hunksKept,
+                hunksUndone: latestUser.hunksUndone,
+                createdAt: latestUser.createdAt.toISOString(),
+              },
+            }
+          : {}),
         assistantMessage: {
           id: latestAssistant.id,
           seq: latestAssistant.seq,
@@ -186,9 +200,9 @@ export async function GET(req: Request) {
         try {
           const deadline = Date.now() + 125_000;
           while (!closed && !req.signal.aborted && Date.now() < deadline) {
-            // Read ASSISTANT FIRST, then session counters SECOND inside Serializable snapshot so
-            // finding newerAssistant guarantees post-commit budget counters even under READ COMMITTED.
-            const { newerAssistant, curSess } = await prisma.$transaction(async (tx) => {
+            // Read ASSISTANT FIRST, then USER and session counters inside Serializable snapshot so
+            // finding newerAssistant guarantees post-commit budget counters and paired user prompt.
+            const { newerAssistant, pairedUser, curSess } = await prisma.$transaction(async (tx) => {
               const a = await tx.aiMessage.findFirst({
                 where: {
                   sessionId: auth.session.id,
@@ -197,6 +211,16 @@ export async function GET(req: Request) {
                 },
                 orderBy: { seq: "asc" },
               });
+              const u = a
+                ? await tx.aiMessage.findFirst({
+                    where: {
+                      sessionId: auth.session.id,
+                      role: "USER",
+                      seq: { lt: a.seq },
+                    },
+                    orderBy: { seq: "desc" },
+                  })
+                : null;
               const s = await tx.interviewSession.findUnique({
                 where: { id: auth.session.id },
                 select: {
@@ -206,11 +230,26 @@ export async function GET(req: Request) {
                   aiTokensUsed: true,
                 },
               });
-              return { newerAssistant: a, curSess: s };
+              return { newerAssistant: a, pairedUser: u, curSess: s };
             }, snapshotTxOpts);
 
             if (newerAssistant && curSess) {
               send("done", {
+                ...(pairedUser
+                  ? {
+                      userMessage: {
+                        id: pairedUser.id,
+                        seq: pairedUser.seq,
+                        role: pairedUser.role,
+                        content: pairedUser.content,
+                        planMode: pairedUser.planMode,
+                        appliedCount: pairedUser.appliedCount,
+                        hunksKept: pairedUser.hunksKept,
+                        hunksUndone: pairedUser.hunksUndone,
+                        createdAt: pairedUser.createdAt.toISOString(),
+                      },
+                    }
+                  : {}),
                 assistantMessage: {
                   id: newerAssistant.id,
                   seq: newerAssistant.seq,
@@ -238,7 +277,7 @@ export async function GET(req: Request) {
                 curSess.activeChatTurnExpiresAt.getTime() > Date.now()
             );
             if (!stillLeased) {
-              // Final Serializable snapshot reading ASSISTANT FIRST then counters SECOND
+              // Final Serializable snapshot reading ASSISTANT FIRST then paired USER & counters
               const finalSnap = await prisma.$transaction(async (tx) => {
                 const a = await tx.aiMessage.findFirst({
                   where: {
@@ -248,14 +287,39 @@ export async function GET(req: Request) {
                   },
                   orderBy: { seq: "asc" },
                 });
+                const u = a
+                  ? await tx.aiMessage.findFirst({
+                      where: {
+                        sessionId: auth.session.id,
+                        role: "USER",
+                        seq: { lt: a.seq },
+                      },
+                      orderBy: { seq: "desc" },
+                    })
+                  : null;
                 const s = await tx.interviewSession.findUnique({
                   where: { id: auth.session.id },
                   select: { aiTurnsUsed: true, aiTokensUsed: true },
                 });
-                return { s, a };
+                return { s, a, u };
               }, snapshotTxOpts);
               if (finalSnap.a && finalSnap.s) {
                 send("done", {
+                  ...(finalSnap.u
+                    ? {
+                        userMessage: {
+                          id: finalSnap.u.id,
+                          seq: finalSnap.u.seq,
+                          role: finalSnap.u.role,
+                          content: finalSnap.u.content,
+                          planMode: finalSnap.u.planMode,
+                          appliedCount: finalSnap.u.appliedCount,
+                          hunksKept: finalSnap.u.hunksKept,
+                          hunksUndone: finalSnap.u.hunksUndone,
+                          createdAt: finalSnap.u.createdAt.toISOString(),
+                        },
+                      }
+                    : {}),
                   assistantMessage: {
                     id: finalSnap.a.id,
                     seq: finalSnap.a.seq,
@@ -324,6 +388,9 @@ export async function GET(req: Request) {
         }
       };
 
+      if (turn.userMessage) {
+        send("user", { userMessage: turn.userMessage });
+      }
       if (turn.accumulated) {
         send("delta", { text: turn.accumulated });
       }
@@ -332,6 +399,7 @@ export async function GET(req: Request) {
           send("error", { message: turn.error });
         } else {
           send("done", {
+            ...(turn.userMessage ? { userMessage: turn.userMessage } : {}),
             assistantMessage: turn.assistantMessage,
             budget: turn.budget,
             compactedHistory: turn.compactedHistory,
@@ -802,7 +870,18 @@ export async function POST(req: Request) {
   };
 
   if (wantsStream) {
-    startActiveTurn(latest.id, userMessageRecord.id, turnLockToken);
+    const userMessageDto = {
+      id: userMessageRecord.id,
+      seq: userMessageRecord.seq,
+      role: userMessageRecord.role,
+      content: userMessageRecord.content,
+      planMode: userMessageRecord.planMode,
+      appliedCount: 0,
+      hunksKept: 0,
+      hunksUndone: 0,
+      createdAt: userMessageRecord.createdAt.toISOString(),
+    };
+    startActiveTurn(latest.id, userMessageRecord.id, turnLockToken, userMessageDto);
     delegatedLockToStream = true;
     const encoder = new TextEncoder();
 
