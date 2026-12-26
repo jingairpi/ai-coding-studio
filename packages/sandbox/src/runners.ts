@@ -229,81 +229,39 @@ function collectTestFiles(dir) {
   return out.sort();
 }
 
+const missingExplicitFiles = [];
 const files = EXPLICIT_TEST_FILES.length > 0
-  ? EXPLICIT_TEST_FILES.map((p) => path.join(process.cwd(), p)).filter((p) => fs.existsSync(p))
+  ? EXPLICIT_TEST_FILES.map((p) => path.join(process.cwd(), p)).filter((p) => {
+      if (!fs.existsSync(p)) {
+        missingExplicitFiles.push(p);
+        return false;
+      }
+      return true;
+    })
   : collectTestFiles(path.join(process.cwd(), "tests"));
 const toRelPosix = (f) => path.relative(process.cwd(), f).split(path.sep).join("/");
 const fileNameSet = new Set(files.flatMap((f) => [f, path.relative(process.cwd(), f), toRelPosix(f), path.basename(f)]));
-const rawFilter = (process.env.AIS_TEST_FILTER || "").trim();
+const rawEnv = process.env.AIS_TEST_FILTER || "";
+const rawFilter = rawEnv.trim().length > 0 ? rawEnv : "";
 const sepIdx = rawFilter.indexOf("::");
 const hasFileFilter = sepIdx > 0;
 const filterFileRel = hasFileFilter ? rawFilter.slice(0, sepIdx).trim().replace(/\\\\/g, "/") : null;
-const filterTestName = hasFileFilter ? rawFilter.slice(sepIdx + 2).trim() : rawFilter;
-const invalidEmptyQualified = hasFileFilter && !filterTestName;
+const filterTestName = hasFileFilter ? rawFilter.slice(sepIdx + 2) : rawFilter;
+const invalidEmptyQualified = hasFileFilter && filterTestName.trim().length === 0;
 const targetFiles = invalidEmptyQualified
   ? []
   : hasFileFilter
     ? files.filter((f) => toRelPosix(f) === filterFileRel)
     : files;
+const missingTargetFiles = invalidEmptyQualified
+  ? []
+  : hasFileFilter
+    ? missingExplicitFiles.filter((f) => toRelPosix(f) === filterFileRel)
+    : missingExplicitFiles;
+const escapeRe = (s) => s.replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&");
 const EXIT_TOKEN = ${JSON.stringify(`${marker}FORCED_EXIT:`)};
-const FILTER_HOOK_SRC = \`
-export async function load(url, context, nextLoad) {
-  if (url === "node:test" && process.env.AIS_TS_EXACT_TOP_TEST) {
-    return {
-      format: "module",
-      shortCircuit: true,
-      source: \\\`
-        import { createRequire } from "node:module";
-        const _raw = createRequire(process.cwd() + "/__ais_virtual__.cjs")("node:test");
-        const _target = process.env.AIS_TS_EXACT_TOP_TEST;
-        let _depth = 0;
-        const _wrap = (orig) => {
-          if (typeof orig !== "function") return orig;
-          const fn = function(name, ...rest) {
-            if (_depth === 0 && typeof name === "string" && name !== _target) {
-              return orig.skip(name, ...rest);
-            }
-            const idx = rest.findIndex((a) => typeof a === "function");
-            if (idx >= 0) {
-              const cb = rest[idx];
-              rest[idx] = function(...args) {
-                _depth += 1;
-                try {
-                  const r = cb.apply(this, args);
-                  if (r && typeof r.then === "function") return r.finally(() => { _depth -= 1; });
-                  _depth -= 1;
-                  return r;
-                } catch (e) { _depth -= 1; throw e; }
-              };
-            }
-            return orig(name, ...rest);
-          };
-          return Object.assign(fn, orig);
-        };
-        export const test = _wrap(_raw.test);
-        export const describe = _wrap(_raw.describe);
-        export const it = _wrap(_raw.it);
-        export const suite = _wrap(_raw.suite);
-        export const before = _raw.before;
-        export const after = _raw.after;
-        export const beforeEach = _raw.beforeEach;
-        export const afterEach = _raw.afterEach;
-        export const mock = _raw.mock;
-        export const run = _raw.run;
-        export const snapshot = _raw.snapshot;
-        export default test;
-      \\\`,
-    };
-  }
-  return nextLoad(url, context);
-}
-\`;
 const EXIT_PRELOAD = "data:text/javascript," + encodeURIComponent(
-  'import fs from "node:fs"; import { register } from "node:module"; ' +
-    'if (process.env.AIS_TS_EXACT_TOP_TEST) { register("data:text/javascript," + encodeURIComponent(' +
-    JSON.stringify(FILTER_HOOK_SRC) +
-    ')); } ' +
-    'const _aisOrigExit = process.exit.bind(process); process.exit = function(code) { try { fs.writeSync(2, "\\\\n" + ' +
+  'import fs from "node:fs"; const _aisOrigExit = process.exit.bind(process); process.exit = function(code) { try { fs.writeSync(2, "\\\\n" + ' +
     JSON.stringify(EXIT_TOKEN) +
     ' + String(code ?? 0) + "\\\\n"); } catch {} return _aisOrigExit(code); };'
 );
@@ -313,101 +271,106 @@ async function executeRun(exactTopTestName) {
   const loadErrorItems = [];
   const matchedFiles = new Set();
   const pendingByFile = new Map();
+
+  for (const mf of missingTargetFiles) {
+    const label = toRelPosix(mf);
+    const msg = \`file:\${label}: Official test file not found\`;
+    loadErrorItems.push({ file: mf, message: msg });
+    console.log(\`[LOAD_ERROR] \${msg}\`);
+  }
+
   if (targetFiles.length === 0) {
     return { localCases, loadErrorItems, matchedFiles };
   }
-  if (exactTopTestName) {
-    process.env.AIS_TS_EXACT_TOP_TEST = exactTopTestName;
-  } else {
-    delete process.env.AIS_TS_EXACT_TOP_TEST;
-  }
+
+  const testNamePatterns = exactTopTestName
+    ? [new RegExp("^" + escapeRe(exactTopTestName) + "$")]
+    : undefined;
   const childExecArgv = [...process.execArgv, "--import", EXIT_PRELOAD];
-  // When filtering with the virtual node:test loader hook, run one file per batch so each
-  // test event maps unambiguously back to its exact official file path.
-  const batches = exactTopTestName ? targetFiles.map((f) => [f]) : [targetFiles];
-  for (const batchFiles of batches) {
-    const singleBatchFile = batchFiles.length === 1 ? batchFiles[0] : "";
-    const resolveEventFile = (rawFile) =>
-      rawFile && fileNameSet.has(rawFile) ? rawFile : singleBatchFile || rawFile || "";
-    const stream = run({ files: batchFiles, execArgv: childExecArgv });
-    for await (const event of stream) {
-      if (event.type === "test:stderr" && typeof event.data?.message === "string") {
-        for (const line of event.data.message.split(/\\r?\\n/)) {
-          const idx = line.indexOf(EXIT_TOKEN);
-          if (idx !== -1) {
-            const code = line.slice(idx + EXIT_TOKEN.length).trim();
-            const fk = resolveEventFile(event.data.file);
-            const label = fk ? toRelPosix(fk) : "test-file";
-            const msg = \`file:\${label}: process.exit(\${code}) called prematurely during test execution\`;
-            if (!loadErrorItems.some((item) => item.file === fk && item.message === msg)) {
-              loadErrorItems.push({ file: fk, message: msg });
-              console.log(\`[LOAD_ERROR] \${msg}\`);
-            }
+  const stream = run({
+    files: targetFiles,
+    ...(testNamePatterns ? { testNamePatterns } : {}),
+    execArgv: childExecArgv,
+  });
+
+  for await (const event of stream) {
+    if (event.type === "test:stderr" && typeof event.data?.message === "string") {
+      for (const line of event.data.message.split(/\\r?\\n/)) {
+        const idx = line.indexOf(EXIT_TOKEN);
+        if (idx !== -1) {
+          const code = line.slice(idx + EXIT_TOKEN.length).trim();
+          const fk = event.data.file || "";
+          const label = fk ? toRelPosix(fk) : "test-file";
+          const msg = \`file:\${label}: process.exit(\${code}) called prematurely during test execution\`;
+          if (!loadErrorItems.some((item) => item.file === fk && item.message === msg)) {
+            loadErrorItems.push({ file: fk, message: msg });
+            console.log(\`[LOAD_ERROR] \${msg}\`);
           }
         }
-      } else if (event.type === "test:enqueue") {
+      }
+    } else if (event.type === "test:enqueue") {
+      const isFileLevel =
+        fileNameSet.has(event.data.name) || event.data.name === event.data.file;
+      if (event.data.nesting === 0 && event.data.name && !isFileLevel) {
+        const fk = event.data.file || "";
+        pendingByFile.set(fk, (pendingByFile.get(fk) || 0) + 1);
+      }
+    } else if (event.type === "test:complete") {
+      const isFileLevel =
+        fileNameSet.has(event.data.name) || event.data.name === event.data.file;
+      if (event.data.nesting === 0 && event.data.name && !isFileLevel) {
+        const fk = event.data.file || "";
+        pendingByFile.set(fk, Math.max(0, (pendingByFile.get(fk) || 0) - 1));
+      }
+    } else if (event.type === "test:pass") {
+      const isFileLevel =
+        fileNameSet.has(event.data.name) || event.data.name === event.data.file;
+      if (event.data.nesting === 0 && event.data.name && !isFileLevel) {
+        if (event.data.skip || event.data.todo) continue;
+        if (exactTopTestName && event.data.name !== exactTopTestName) continue;
+        const fk = event.data.file || "";
+        if (fk) matchedFiles.add(fk);
+        const relFile = fk ? toRelPosix(fk) : "";
+        const qualifiedName = relFile ? \`\${relFile}::\${event.data.name}\` : event.data.name;
+        localCases.push({
+          name: qualifiedName,
+          passed: true,
+          durationMs: Math.round((event.data.details?.duration_ms ?? 0) * 100) / 100,
+        });
+        console.log(\`[PASS] \${qualifiedName}\`);
+      }
+    } else if (event.type === "test:fail") {
+      if (event.data.nesting === 0 && event.data.name) {
         const isFileLevel =
           fileNameSet.has(event.data.name) || event.data.name === event.data.file;
-        if (event.data.nesting === 0 && event.data.name && !isFileLevel) {
-          const fk = resolveEventFile(event.data.file);
-          pendingByFile.set(fk, (pendingByFile.get(fk) || 0) + 1);
+        const rawErr = event.data.details?.error;
+        const errMsg = rawErr?.cause?.message
+          || rawErr?.message
+          || String(rawErr ?? "Test failed");
+        if (isFileLevel) {
+          // Record EVERY file-level failure (syntax/import error, late uncaught async exception,
+          // process.exit, or SIGKILL mid-suite) — never suppress even if earlier tests passed.
+          const fileKey =
+            event.data.file || (fs.existsSync(event.data.name) ? event.data.name : "");
+          const label = toRelPosix(fileKey || event.data.name);
+          const loadMsg = \`file:\${label}: \${errMsg}\`;
+          loadErrorItems.push({ file: fileKey, message: loadMsg });
+          console.log(\`[LOAD_ERROR] \${loadMsg}\`);
+          continue;
         }
-      } else if (event.type === "test:complete") {
-        const isFileLevel =
-          fileNameSet.has(event.data.name) || event.data.name === event.data.file;
-        if (event.data.nesting === 0 && event.data.name && !isFileLevel) {
-          const fk = resolveEventFile(event.data.file);
-          pendingByFile.set(fk, Math.max(0, (pendingByFile.get(fk) || 0) - 1));
-        }
-      } else if (event.type === "test:pass") {
-        const isFileLevel =
-          fileNameSet.has(event.data.name) || event.data.name === event.data.file;
-        if (event.data.nesting === 0 && event.data.name && !isFileLevel) {
-          if (!event.data.skip && !event.data.todo) {
-            const fk = resolveEventFile(event.data.file);
-            if (fk) matchedFiles.add(fk);
-            const relFile = fk ? toRelPosix(fk) : "";
-            const qualifiedName = relFile ? \`\${relFile}::\${event.data.name}\` : event.data.name;
-            localCases.push({
-              name: qualifiedName,
-              passed: true,
-              durationMs: Math.round((event.data.details?.duration_ms ?? 0) * 100) / 100,
-            });
-            console.log(\`[PASS] \${qualifiedName}\`);
-          }
-        }
-      } else if (event.type === "test:fail") {
-        if (event.data.nesting === 0 && event.data.name) {
-          const isFileLevel =
-            fileNameSet.has(event.data.name) || event.data.name === event.data.file;
-          const rawErr = event.data.details?.error;
-          const errMsg = rawErr?.cause?.message
-            || rawErr?.message
-            || String(rawErr ?? "Test failed");
-          if (isFileLevel) {
-            // Record EVERY file-level failure (syntax/import error, late uncaught async exception,
-            // process.exit, or SIGKILL mid-suite) — never suppress even if earlier tests passed.
-            const fileKey = resolveEventFile(
-              event.data.file || (fs.existsSync(event.data.name) ? event.data.name : "")
-            );
-            const label = toRelPosix(fileKey || event.data.name);
-            const loadMsg = \`file:\${label}: \${errMsg}\`;
-            loadErrorItems.push({ file: fileKey, message: loadMsg });
-            console.log(\`[LOAD_ERROR] \${loadMsg}\`);
-            continue;
-          }
-          const fk = resolveEventFile(event.data.file);
-          if (fk) matchedFiles.add(fk);
-          const relFile = fk ? toRelPosix(fk) : "";
-          const qualifiedName = relFile ? \`\${relFile}::\${event.data.name}\` : event.data.name;
-          localCases.push({
-            name: qualifiedName,
-            passed: false,
-            durationMs: Math.round((event.data.details?.duration_ms ?? 0) * 100) / 100,
-            error: errMsg,
-          });
-          console.log(\`[FAIL] \${qualifiedName}: \${errMsg}\`);
-        }
+        if (event.data.skip || event.data.todo) continue;
+        if (exactTopTestName && event.data.name !== exactTopTestName) continue;
+        const fk = event.data.file || "";
+        if (fk) matchedFiles.add(fk);
+        const relFile = fk ? toRelPosix(fk) : "";
+        const qualifiedName = relFile ? \`\${relFile}::\${event.data.name}\` : event.data.name;
+        localCases.push({
+          name: qualifiedName,
+          passed: false,
+          durationMs: Math.round((event.data.details?.duration_ms ?? 0) * 100) / 100,
+          error: errMsg,
+        });
+        console.log(\`[FAIL] \${qualifiedName}: \${errMsg}\`);
       }
     }
   }
@@ -437,19 +400,13 @@ async function executeRun(exactTopTestName) {
   return { localCases, loadErrorItems, matchedFiles };
 }
 
-const { localCases: cases, loadErrorItems, matchedFiles } = await executeRun(
-  rawFilter ? filterTestName : null
+const { localCases: cases, loadErrorItems } = await executeRun(
+  rawFilter && !invalidEmptyQualified ? filterTestName : null
 );
 
 const passed = cases.filter((c) => c.passed).length;
 const total = cases.length;
-// When filtering to a single matched test, ignore load errors only from OTHER unrelated files;
-// never ignore a crash in the file containing the matched test itself.
-const effectiveLoadErrors = (
-  rawFilter && total > 0
-    ? loadErrorItems.filter((item) => !item.file || matchedFiles.has(item.file))
-    : loadErrorItems
-).map((item) => item.message);
+const effectiveLoadErrors = loadErrorItems.map((item) => item.message);
 console.log("${marker}" + JSON.stringify({ passed, total, cases, loadErrors: effectiveLoadErrors }));
 process.exitCode = total > 0 && passed === total && effectiveLoadErrors.length === 0 ? 0 : 1;
 `.trimStart();

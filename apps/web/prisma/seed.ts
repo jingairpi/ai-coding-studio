@@ -3,7 +3,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PrismaClient } from "@prisma/client";
 import { encryptSecret } from "@ais/ai";
-import { computeExerciseHash, loadAllExercises } from "../../../scripts/exercise-loader.mjs";
+import {
+  computeExerciseHash,
+  loadAllExercises,
+  validateNormalizedExercise,
+} from "../../../scripts/exercise-loader.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../..");
@@ -182,7 +186,7 @@ async function main() {
 
     let existingHash: string | null = null;
     try {
-      existingHash = computeExerciseHash({
+      const existingPayload = {
         slug: existing.slug,
         title: existing.title,
         descriptionMd: existing.descriptionMd,
@@ -198,7 +202,9 @@ async function main() {
         defaultSystemPrompt: existing.defaultSystemPrompt,
         defaultMaxAiTurns: existing.defaultMaxAiTurns,
         defaultMaxAiTokens: existing.defaultMaxAiTokens,
-      });
+      };
+      validateNormalizedExercise(existingPayload);
+      existingHash = computeExerciseHash(existingPayload);
     } catch {
       existingHash = null;
     }

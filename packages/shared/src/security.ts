@@ -119,13 +119,11 @@ export function assertCandidateCanWritePath(
 }
 
 export function sanitizeTestNameFilter(rawFilter: string | null | undefined): string | undefined {
-  if (!rawFilter) return undefined;
-  const trimmed = rawFilter.trim();
-  if (!trimmed) return undefined;
-  if (!TEST_FILTER_RE.test(trimmed)) {
+  if (!rawFilter || !rawFilter.trim()) return undefined;
+  if (!TEST_FILTER_RE.test(rawFilter)) {
     throw new Error("Invalid test name filter characters");
   }
-  return trimmed;
+  return rawFilter;
 }
 
 export function validateHexColor(raw: string): string {

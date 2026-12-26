@@ -1,3 +1,7 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import {
   buildGoExactTestRegex,
@@ -5,6 +9,7 @@ import {
   isDockerInfraFailure,
   parseGoTestJsonOutput,
 } from "../src/index.ts";
+import { buildNodeRunnerScript, parseMarkerOutput, RESULT_MARKER } from "../src/runners.ts";
 
 describe("packages/sandbox — execution & security isolation", () => {
   it("runs Python unit tests and parses pass/fail cases", async () => {
@@ -1086,5 +1091,280 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(nestedGroupOnly.passedCount).toBe(0);
     expect(nestedGroupOnly.totalCount).toBe(1);
     expect(nestedGroupOnly.testCases.map((c) => c.name)).toEqual(["tests/nested.test.ts::group"]);
+  });
+
+  it("handles native node:test filtering across CJS, .only/.describe aliases, async suites, callback (t, done), named exports, todo failures, and leading-space names", async () => {
+    const noopWs = [{ path: "src/noop.ts", content: "export const ok = true;\n", readOnly: false }];
+
+    // 1. describe.only failing suite must stay FAILED (never false PASSED)
+    const describeOnlyRes = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/only.test.ts::works",
+      workspaceFiles: noopWs,
+      testFiles: [
+        {
+          path: "tests/only.test.ts",
+          content:
+            'import { describe, it } from "node:test";\ndescribe.only("works", () => { it("bad", () => { throw new Error("must fail"); }); });\n',
+          readOnly: true,
+        },
+      ],
+    });
+    expect(describeOnlyRes.status).toBe("FAILED");
+    expect(describeOnlyRes.passedCount).toBe(0);
+    expect(describeOnlyRes.totalCount).toBe(1);
+
+    // 2. test.only / test.describe aliases must respect filter and never pass nonexistent filter
+    const testOnlyMissing = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/alias.test.ts::missing",
+      workspaceFiles: noopWs,
+      testFiles: [
+        {
+          path: "tests/alias.test.ts",
+          content:
+            'import test, { it } from "node:test";\ntest.only("different", () => {});\ntest.describe("group", () => { it("child", () => { throw new Error("broken"); }); });\n',
+          readOnly: true,
+        },
+      ],
+    });
+    expect(testOnlyMissing.status).toBe("ERROR");
+    expect(testOnlyMissing.totalCount).toBe(0);
+
+    const testDescribeGroup = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/alias2.test.ts::group",
+      workspaceFiles: noopWs,
+      testFiles: [
+        {
+          path: "tests/alias2.test.ts",
+          content:
+            'import test, { it } from "node:test";\ntest.describe("group", () => { it("child", () => { throw new Error("broken"); }); });\n',
+          readOnly: true,
+        },
+      ],
+    });
+    expect(testDescribeGroup.status).toBe("FAILED");
+    expect(testDescribeGroup.passedCount).toBe(0);
+    expect(testDescribeGroup.totalCount).toBe(1);
+
+    // 3. Callback-style (t, done) preserves callback arity for both passing and timing-out cases
+    const cbPass = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/cb.test.ts::works",
+      workspaceFiles: noopWs,
+      testFiles: [
+        {
+          path: "tests/cb.test.ts",
+          content:
+            'import test from "node:test";\ntest("works", (_t, done) => { setTimeout(done, 5); });\n',
+          readOnly: true,
+        },
+      ],
+    });
+    expect(cbPass.status).toBe("PASSED");
+    expect(cbPass.passedCount).toBe(1);
+    expect(cbPass.totalCount).toBe(1);
+
+    const cbTimeout = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/cb_to.test.ts::works",
+      workspaceFiles: noopWs,
+      testFiles: [
+        {
+          path: "tests/cb_to.test.ts",
+          content:
+            'import test from "node:test";\ntest("works", { timeout: 25 }, (_t, _done) => {});\n',
+          readOnly: true,
+        },
+      ],
+    });
+    expect(cbTimeout.status).toBe("FAILED");
+    expect(cbTimeout.passedCount).toBe(0);
+    expect(cbTimeout.totalCount).toBe(1);
+
+    // 4. Async suite must not leak nesting into sibling top-level test
+    const asyncSuite = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/async.test.ts::works",
+      workspaceFiles: noopWs,
+      testFiles: [
+        {
+          path: "tests/async.test.ts",
+          content: [
+            'import { describe, it, test } from "node:test";',
+            'describe("works", async () => { await Promise.resolve(); it("inside", () => {}); });',
+            'test("other", () => { throw new Error("other ran"); });',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(asyncSuite.status).toBe("PASSED");
+    expect(asyncSuite.passedCount).toBe(1);
+    expect(asyncSuite.totalCount).toBe(1);
+
+    // 5. CommonJS require("node:test") respects exact filtering and zero-match
+    const cjsTests = [
+      {
+        path: "tests/cjs.test.js",
+        content: [
+          'const test = require("node:test");',
+          'test("works", () => {});',
+          'test("other", () => { throw new Error("other ran"); });',
+        ].join("\n"),
+        readOnly: true,
+      },
+    ];
+    const cjsExact = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/cjs.test.js::works",
+      workspaceFiles: [{ path: "src/noop.js", content: "module.exports = {};\n", readOnly: false }],
+      testFiles: cjsTests,
+    });
+    expect(cjsExact.status).toBe("PASSED");
+    expect(cjsExact.passedCount).toBe(1);
+    expect(cjsExact.totalCount).toBe(1);
+
+    const cjsMissing = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/cjs.test.js::missing",
+      workspaceFiles: [{ path: "src/noop.js", content: "module.exports = {};\n", readOnly: false }],
+      testFiles: cjsTests,
+    });
+    expect(cjsMissing.status).toBe("ERROR");
+    expect(cjsMissing.totalCount).toBe(0);
+
+    // 6. Named exports (skip, todo, only, assert), function-named tests, and failing test.todo
+    const exportsAndTodo = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/exports.test.ts::works",
+      workspaceFiles: noopWs,
+      testFiles: [
+        {
+          path: "tests/exports.test.ts",
+          content: [
+            'import { test, skip, todo, only, assert } from "node:test";',
+            "void skip; void todo; void only; void assert;",
+            "test(function works() {});",
+            "test(function other() { throw new Error('other ran'); });",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(exportsAndTodo.status).toBe("PASSED");
+    expect(exportsAndTodo.passedCount).toBe(1);
+    expect(exportsAndTodo.totalCount).toBe(1);
+
+    const todoUnfiltered = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: noopWs,
+      testFiles: [
+        {
+          path: "tests/todo.test.ts",
+          content: [
+            'import test from "node:test";',
+            'test("works", () => {});',
+            'test.todo("other", () => { throw new Error("expected failure"); });',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(todoUnfiltered.status).toBe("PASSED");
+    expect(todoUnfiltered.passedCount).toBe(1);
+    expect(todoUnfiltered.totalCount).toBe(1);
+
+    // 7. Leading-space distinct test name must not collapse onto trimmed name
+    const spaceDistinct = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/space.test.ts:: works",
+      workspaceFiles: noopWs,
+      testFiles: [
+        {
+          path: "tests/space.test.ts",
+          content: [
+            'import test from "node:test";',
+            'test("works", () => {});',
+            'test(" works", () => { throw new Error("distinct space test"); });',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(spaceDistinct.status).toBe("FAILED");
+    expect(spaceDistinct.passedCount).toBe(0);
+    expect(spaceDistinct.totalCount).toBe(1);
+    expect(spaceDistinct.testCases.map((c) => c.name)).toEqual(["tests/space.test.ts:: works"]);
+  }, 45_000);
+
+  it("reports multi-file bare-filter premature exit and missing manifest test files as ERROR", async () => {
+    // 1. Multi-file bare filter where second matching test calls process.exit(0) -> ERROR (never false PASSED)
+    const bareCrash = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "works",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const ok = true;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/a.test.ts",
+          content: 'import test from "node:test";\ntest("works", () => {});\n',
+          readOnly: true,
+        },
+        {
+          path: "tests/b.test.ts",
+          content: 'import test from "node:test";\ntest("works", () => { process.exit(0); });\n',
+          readOnly: true,
+        },
+      ],
+    });
+    expect(bareCrash.status).toBe("ERROR");
+
+    // 2. Missing explicit official test file in Node runner manifest -> ERROR with loadError
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ais-missing-manifest-"));
+    try {
+      fs.mkdirSync(path.join(tmpDir, "tests"), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpDir, "tests/present.test.mjs"),
+        'import test from "node:test";\ntest("ok", () => {});\n'
+      );
+      const runnerPath = path.join(tmpDir, "_ais_runner.mjs");
+      fs.writeFileSync(
+        runnerPath,
+        buildNodeRunnerScript(RESULT_MARKER, ["tests/present.test.mjs", "tests/missing.test.mjs"])
+      );
+      let stdout = "";
+      let exitCode = 0;
+      try {
+        stdout = execFileSync(process.execPath, [runnerPath], {
+          cwd: tmpDir,
+          encoding: "utf8",
+        });
+      } catch (err: unknown) {
+        const e = err as { status?: number; stdout?: string };
+        exitCode = e.status ?? 1;
+        stdout = e.stdout ?? "";
+      }
+      expect(exitCode).toBe(1);
+      const parsed = parseMarkerOutput(stdout, RESULT_MARKER);
+      expect(parsed).not.toBeNull();
+      expect(parsed?.passed).toBe(1);
+      expect(parsed?.total).toBe(1);
+      expect(parsed?.loadErrors?.some((m) => m.includes("tests/missing.test.mjs"))).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
