@@ -256,14 +256,14 @@ function k8sRequest(
           reject(err);
         };
         res.on("data", (chunk: Buffer) => {
-          if (totalBytes < capBytes) {
+          totalBytes += chunk.length;
+          if (totalBytes <= capBytes) {
             chunks.push(chunk);
-            totalBytes += chunk.length;
           } else if (preserveTail) {
+            truncated = true;
             chunks.push(chunk);
-            if (chunks.length > 64) {
+            if (chunks.length > 33) {
               chunks.splice(1, chunks.length - 33);
-              truncated = true;
             }
           } else {
             truncated = true;
@@ -718,7 +718,13 @@ export async function executeInK8sPod(params: {
       const effectiveGoLoadErrors =
         params.safeFilter && parsed.total > 0 && exactGoHit
           ? parsed.loadErrorItems
-              .filter((e) => !e.pkg || matchedGoPkgs.size === 0 || matchedGoPkgs.has(e.pkg))
+              .filter(
+                (e) =>
+                  !e.isBuildFail ||
+                  !e.pkg ||
+                  matchedGoPkgs.size === 0 ||
+                  matchedGoPkgs.has(e.pkg)
+              )
               .map((e) => e.message)
           : parsed.loadErrors;
       const hasGoLoadErrors = effectiveGoLoadErrors.length > 0;
@@ -728,7 +734,7 @@ export async function executeInK8sPod(params: {
         !hasGoLoadErrors &&
         !ambiguousGoBareFilter &&
         !logsTruncated &&
-        parsed.loadErrorItems.length > 0;
+        parsed.loadErrorItems.some((e) => e.isBuildFail);
       const status =
         logsTruncated ||
         parsed.total === 0 ||

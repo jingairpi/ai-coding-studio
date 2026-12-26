@@ -287,14 +287,10 @@ async function executeRun(exactTopTestName) {
     : undefined;
   const childExecArgv = [...process.execArgv, "--import", EXIT_PRELOAD];
 
-  // Execute one authoritative official entry file per run() call so helper-registered
-  // tests are always attributed to their official entry file and never misrouted.
   const realCwd = (() => { try { return fs.realpathSync(process.cwd()); } catch { return process.cwd(); } })();
-  const redactWorkspacePath = (s) => {
+  const redactWs = (s) => {
     let out = String(s);
-    for (const root of [realCwd, process.cwd()]) {
-      if (root) out = out.split(root).join("<workspace>");
-    }
+    for (const r of [realCwd, process.cwd()]) if (r) out = out.split(r).join("<workspace>");
     return out;
   };
   const isSkippedOrTodo = (d) =>
@@ -305,17 +301,27 @@ async function executeRun(exactTopTestName) {
   for (const entryFile of targetFiles) {
     const relEntryFile = toRelPosix(entryFile);
     const realEntryFile = (() => { try { return fs.realpathSync(entryFile); } catch { return entryFile; } })();
-    const isSyntheticFileEvent = (eventType, data) => {
-      if (data.name !== entryFile && data.name !== realEntryFile) return false;
-      if (data.details?.type === "suite") return false;
-      if (eventType === "test:fail" && data.details?.error?.failureType === "hookFailed") return true;
-      if (data.entryFile) return false;
-      return data.line == null || (data.line === 1 && data.column === 1);
-    };
+    let fileWrapperEnqueued = false;
+    let userTestEnqueued = false;
     let matchedTopCasesInFile = 0;
     const unrelatedSuitesExecuted = new Set();
-    let currentSuiteLeafTotal = 0;
-    let currentSuiteLeafActive = 0;
+    const suiteDepthStats = new Map();
+    const bumpParentDepth = (d, excluded) => {
+      let st = suiteDepthStats.get(d - 1);
+      if (!st) { st = { total: 0, active: 0 }; suiteDepthStats.set(d - 1, st); }
+      st.total += 1;
+      if (!excluded) st.active += 1;
+    };
+    const isSyntheticFail = (data, errMsg) => {
+      if (!userTestEnqueued) return true;
+      const isEntry = data.name === entryFile || data.name === realEntryFile;
+      if (!isEntry || data.details?.type === "suite") return false;
+      const err = data.details?.error;
+      if (err?.failureType === "hookFailed") return true;
+      if (data.entryFile) return false;
+      return (data.line == null || (data.line === 1 && data.column === 1)) &&
+        (errMsg === "test failed" || err?.cause === "test failed");
+    };
 
     const stream = run({
       files: [entryFile],
@@ -324,8 +330,9 @@ async function executeRun(exactTopTestName) {
     });
 
     for await (const event of stream) {
-      if (event.type === "test:stderr" && typeof event.data?.message === "string") {
-        for (const line of event.data.message.split(/\\r?\\n/)) {
+      const d = event.data;
+      if (event.type === "test:stderr" && typeof d?.message === "string") {
+        for (const line of d.message.split(/\\r?\\n/)) {
           const idx = line.indexOf(EXIT_TOKEN);
           if (idx !== -1) {
             const code = line.slice(idx + EXIT_TOKEN.length).trim();
@@ -337,90 +344,88 @@ async function executeRun(exactTopTestName) {
           }
         }
       } else if (event.type === "test:start") {
-        if (event.data.nesting === 0 && event.data.name && !isSyntheticFileEvent(event.type, event.data)) {
-          currentSuiteLeafTotal = 0;
-          currentSuiteLeafActive = 0;
+        if (d.nesting === 0 && userTestEnqueued) {
+          suiteDepthStats.clear();
         }
       } else if (event.type === "test:enqueue") {
-        if (event.data.nesting === 0 && event.data.name && !isSyntheticFileEvent(event.type, event.data)) {
-          pendingByFile.set(entryFile, (pendingByFile.get(entryFile) || 0) + 1);
+        if (d.nesting === 0 && d.name) {
+          if (!fileWrapperEnqueued) {
+            fileWrapperEnqueued = true;
+          } else {
+            userTestEnqueued = true;
+            pendingByFile.set(entryFile, (pendingByFile.get(entryFile) || 0) + 1);
+          }
         }
       } else if (event.type === "test:complete") {
-        if (event.data.nesting === 0 && event.data.name && !isSyntheticFileEvent(event.type, event.data)) {
-          pendingByFile.set(entryFile, Math.max(0, (pendingByFile.get(entryFile) || 0) - 1));
+        if (d.nesting === 0 && d.name && userTestEnqueued) {
+          const cur = pendingByFile.get(entryFile) || 0;
+          if (cur > 0) pendingByFile.set(entryFile, cur - 1);
         }
-      } else if (event.type === "test:pass") {
-        if (event.data.nesting > 0) {
-          if (event.data.details?.type !== "suite") {
-            currentSuiteLeafTotal += 1;
-            if (!isSkippedOrTodo(event.data)) currentSuiteLeafActive += 1;
-          } else if (isSkippedOrTodo(event.data)) {
-            currentSuiteLeafTotal += 1;
-          }
-        } else if (event.data.nesting === 0 && event.data.name && !isSyntheticFileEvent(event.type, event.data)) {
-          reportedFiles.add(entryFile);
-          if (exactTopTestName) {
-            if (event.data.name !== exactTopTestName) {
-              unrelatedSuitesExecuted.add(event.data.name);
+      } else if (event.type === "test:pass" || event.type === "test:fail") {
+        const isPass = event.type === "test:pass";
+        if (d.nesting > 0) {
+          const childStats = suiteDepthStats.get(d.nesting);
+          suiteDepthStats.delete(d.nesting);
+          const childAllExcluded = Boolean(
+            d.details?.type === "suite" && childStats && childStats.total > 0 && childStats.active === 0
+          );
+          bumpParentDepth(d.nesting, isSkippedOrTodo(d) || childAllExcluded);
+        } else if (d.nesting === 0 && d.name) {
+          if (isPass) {
+            if (!userTestEnqueued) continue;
+            const topStats = suiteDepthStats.get(0);
+            suiteDepthStats.clear();
+            reportedFiles.add(entryFile);
+            if (exactTopTestName) {
+              if (d.name !== exactTopTestName) {
+                unrelatedSuitesExecuted.add(d.name);
+                continue;
+              }
+              matchedTopCasesInFile += 1;
+              totalMatchedTopCases += 1;
+              matchedFilterFiles.add(entryFile);
+            }
+            const allExcludedSuite = Boolean(
+              d.details?.type === "suite" && topStats && topStats.total > 0 && topStats.active === 0
+            );
+            if (isSkippedOrTodo(d) || allExcludedSuite) continue;
+            const qName = \`\${relEntryFile}::\${d.name}\`;
+            localCases.push({
+              name: qName,
+              passed: true,
+              durationMs: Math.round((d.details?.duration_ms ?? 0) * 100) / 100,
+            });
+            console.log(\`[PASS] \${qName}\`);
+          } else {
+            const rawErr = d.details?.error;
+            const errMsg = rawErr?.cause?.message || rawErr?.message || String(rawErr ?? "Test failed");
+            if (isSyntheticFail(d, errMsg)) {
+              const loadMsg = \`file:\${relEntryFile}: \${redactWs(errMsg)}\`;
+              loadErrorItems.push({ file: entryFile, message: loadMsg });
+              console.log(\`[LOAD_ERROR] \${loadMsg}\`);
               continue;
             }
-            matchedTopCasesInFile += 1;
-            totalMatchedTopCases += 1;
-            matchedFilterFiles.add(entryFile);
-          }
-          const isSuiteWithOnlySkippedOrTodo =
-            event.data.details?.type === "suite" &&
-            currentSuiteLeafTotal > 0 &&
-            currentSuiteLeafActive === 0;
-          if (isSkippedOrTodo(event.data) || isSuiteWithOnlySkippedOrTodo) continue;
-          const qualifiedName = \`\${relEntryFile}::\${event.data.name}\`;
-          localCases.push({
-            name: qualifiedName,
-            passed: true,
-            durationMs: Math.round((event.data.details?.duration_ms ?? 0) * 100) / 100,
-          });
-          console.log(\`[PASS] \${qualifiedName}\`);
-        }
-      } else if (event.type === "test:fail") {
-        if (event.data.nesting > 0) {
-          if (event.data.details?.type !== "suite") {
-            currentSuiteLeafTotal += 1;
-            if (!isSkippedOrTodo(event.data)) currentSuiteLeafActive += 1;
-          } else if (isSkippedOrTodo(event.data)) {
-            currentSuiteLeafTotal += 1;
-          }
-        } else if (event.data.nesting === 0 && event.data.name) {
-          const rawErr = event.data.details?.error;
-          const errMsg = rawErr?.cause?.message
-            || rawErr?.message
-            || String(rawErr ?? "Test failed");
-          if (isSyntheticFileEvent(event.type, event.data)) {
-            // Record EVERY file-level failure (syntax/import error, root after() hook failure,
-            // late uncaught async exception, process.exit, or SIGKILL mid-suite) — never suppress.
-            const loadMsg = \`file:\${relEntryFile}: \${redactWorkspacePath(errMsg)}\`;
-            loadErrorItems.push({ file: entryFile, message: loadMsg });
-            console.log(\`[LOAD_ERROR] \${loadMsg}\`);
-            continue;
-          }
-          reportedFiles.add(entryFile);
-          if (exactTopTestName) {
-            if (event.data.name !== exactTopTestName) {
-              unrelatedSuitesExecuted.add(event.data.name);
-              continue;
+            suiteDepthStats.clear();
+            reportedFiles.add(entryFile);
+            if (exactTopTestName) {
+              if (d.name !== exactTopTestName) {
+                unrelatedSuitesExecuted.add(d.name);
+                continue;
+              }
+              matchedTopCasesInFile += 1;
+              totalMatchedTopCases += 1;
+              matchedFilterFiles.add(entryFile);
             }
-            matchedTopCasesInFile += 1;
-            totalMatchedTopCases += 1;
-            matchedFilterFiles.add(entryFile);
+            if (isSkippedOrTodo(d)) continue;
+            const qName = \`\${relEntryFile}::\${d.name}\`;
+            localCases.push({
+              name: qName,
+              passed: false,
+              durationMs: Math.round((d.details?.duration_ms ?? 0) * 100) / 100,
+              error: errMsg,
+            });
+            console.log(\`[FAIL] \${qName}: \${errMsg}\`);
           }
-          if (isSkippedOrTodo(event.data)) continue;
-          const qualifiedName = \`\${relEntryFile}::\${event.data.name}\`;
-          localCases.push({
-            name: qualifiedName,
-            passed: false,
-            durationMs: Math.round((event.data.details?.duration_ms ?? 0) * 100) / 100,
-            error: errMsg,
-          });
-          console.log(\`[FAIL] \${qualifiedName}: \${errMsg}\`);
         }
       }
     }
@@ -644,7 +649,7 @@ export function parseGoTestJsonOutput(stdout: string): {
   cases: TestCaseResult[];
   casePackages: Record<string, string[]>;
   loadErrors: string[];
-  loadErrorItems: Array<{ pkg: string; message: string }>;
+  loadErrorItems: Array<{ pkg: string; message: string; isBuildFail: boolean }>;
   cleanedStdout: string;
 } {
   const outputByTest = new Map<string, string[]>();
@@ -661,16 +666,16 @@ export function parseGoTestJsonOutput(stdout: string): {
   const pkgLevelPanicByPkg = new Map<string, string>();
   const testLevelPanicByPkg = new Map<string, { test: string; message: string }>();
   const rawCases: Array<TestCaseResult & { _pkg: string }> = [];
-  const loadErrorItems: Array<{ pkg: string; message: string }> = [];
+  const loadErrorItems: Array<{ pkg: string; message: string; isBuildFail: boolean }> = [];
   const prettyLines: string[] = [];
 
   const GO_PANIC_RE = /(?:^|\n)\s*(?:panic:|fatal error:)/;
   const GO_STACK_RE = /(?:^|\n)\s*goroutine\s+\d+\s+\[/;
   const GO_EXIT2_RE = /(?:^|\n)\s*exit status 2\s*(?:\n|$)/;
 
-  const pushLoadError = (pkg: string, message: string) => {
+  const pushLoadError = (pkg: string, message: string, isBuildFail = false) => {
     if (!loadErrorItems.some((e) => e.pkg === pkg && e.message === message)) {
-      loadErrorItems.push({ pkg, message });
+      loadErrorItems.push({ pkg, message, isBuildFail });
       prettyLines.push(`[BUILD_ERROR] ${message}`);
     }
   };
@@ -695,7 +700,7 @@ export function parseGoTestJsonOutput(stdout: string): {
         packageBuildOutput.set(pkgKey, arr);
       } else if (evt.Action === "build-fail") {
         const detail = packageBuildOutput.get(pkgKey)?.join("\n") || "build failed";
-        pushLoadError(pkgKey, `build:${pkgKey || "package"}: ${detail}`);
+        pushLoadError(pkgKey, `build:${pkgKey || "package"}: ${detail}`, true);
       } else if (!evt.Test && evt.Action === "pass" && pkgKey) {
         passedPackages.add(pkgKey);
         pkgCompletedNormally.add(pkgKey);
@@ -721,7 +726,14 @@ export function parseGoTestJsonOutput(stdout: string): {
         // runtime crash/panic/fatal error in a goroutine or TestMain.
         if (pkgFailedTests === 0) {
           if (!loadErrorItems.some((e) => e.pkg === pkgKey)) {
-            pushLoadError(pkgKey, `pkg:${pkgKey}: ${pkgLogs || "package build, setup, or runtime crash"}`);
+            const isBuildFail =
+              !GO_PANIC_RE.test(pkgLogs) &&
+              (pkgLogs.includes("[build failed]") || pkgLogs.includes("[setup failed]"));
+            pushLoadError(
+              pkgKey,
+              `pkg:${pkgKey}: ${pkgLogs || "package build, setup, or runtime crash"}`,
+              isBuildFail
+            );
           }
         }
       } else if (evt.Test && evt.Action === "run") {

@@ -143,17 +143,19 @@ function runSubprocess(
       chunk: Buffer,
       onTruncate?: () => void
     ): number => {
-      if (currentBytes < CAP_BYTES) {
+      const nextBytes = currentBytes + chunk.length;
+      if (nextBytes <= CAP_BYTES) {
         chunks.push(chunk);
-        return currentBytes + chunk.length;
+        return nextBytes;
       }
-      // Keep head chunk + rolling tail chunks so trailing result markers are never clipped
+      // Byte-exact 2 MiB threshold: mark truncated consistently regardless of chunk size,
+      // while keeping head + rolling tail chunks so trailing Python/Node markers are never clipped.
+      onTruncate?.();
       chunks.push(chunk);
-      if (chunks.length > 64) {
+      if (chunks.length > 33) {
         chunks.splice(1, chunks.length - 33);
-        onTruncate?.();
       }
-      return currentBytes;
+      return nextBytes;
     };
 
     child.stdout.on("data", (chunk: Buffer) => {
@@ -611,7 +613,13 @@ export async function executeInSandbox(
       const effectiveGoLoadErrors =
         safeFilter && parsed.total > 0 && exactGoHit
           ? parsed.loadErrorItems
-              .filter((e) => !e.pkg || matchedGoPkgs.size === 0 || matchedGoPkgs.has(e.pkg))
+              .filter(
+                (e) =>
+                  !e.isBuildFail ||
+                  !e.pkg ||
+                  matchedGoPkgs.size === 0 ||
+                  matchedGoPkgs.has(e.pkg)
+              )
               .map((e) => e.message)
           : parsed.loadErrors;
       const hasGoLoadErrors = effectiveGoLoadErrors.length > 0;
@@ -621,7 +629,7 @@ export async function executeInSandbox(
         !hasGoLoadErrors &&
         !ambiguousGoBareFilter &&
         !runResult.stdoutTruncated &&
-        parsed.loadErrorItems.length > 0;
+        parsed.loadErrorItems.some((e) => e.isBuildFail);
       const status =
         runResult.stdoutTruncated ||
         parsed.total === 0 ||

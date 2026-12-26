@@ -793,18 +793,16 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       }
     }
 
-    // Truncated (>2 MiB) Go structured JSON log stream MUST fail closed with ERROR (never false PASSED 1/1)
+    // Single-package truncated (>2 MiB) Go structured JSON log stream MUST fail closed with explicit truncation ERROR
     const hugeLines = [
       '{"Action":"run","Package":"example/a","Test":"TestOK"}',
-      '{"Action":"pass","Package":"example/a","Test":"TestOK","Elapsed":0.01}',
-      '{"Action":"pass","Package":"example/a","Elapsed":0.02}',
       ...Array.from(
         { length: 650 },
         (_, i) =>
-          `{"Action":"output","Package":"example/b","Test":"TestOK","Output":"${i}:${"x".repeat(4000)}\\n"}`
+          `{"Action":"output","Package":"example/a","Test":"TestOK","Output":"${i}:${"x".repeat(4000)}\\n"}`
       ),
-      '{"Action":"skip","Package":"example/b","Test":"TestOK","Elapsed":0.01}',
-      '{"Action":"pass","Package":"example/b","Elapsed":0.02}',
+      '{"Action":"pass","Package":"example/a","Test":"TestOK","Elapsed":0.01}',
+      '{"Action":"pass","Package":"example/a","Elapsed":0.02}',
     ].join("\n");
     const truncMock = await startMockK8sServer({
       onPodGet: () => ({
@@ -822,6 +820,45 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       const truncRes = await executeInSandbox({
         language: "go",
         mode: "k8s",
+        testNameFilter: "example/a::TestOK",
+        workspaceFiles: [
+          { path: "go.mod", content: "module example\n\ngo 1.22\n", readOnly: true },
+          { path: "a/a.go", content: "package a\n", readOnly: false },
+        ],
+        testFiles: [{ path: "a/a_test.go", content: "package a\n", readOnly: true }],
+      });
+      expect(truncRes.status).toBe("ERROR");
+      expect(truncRes.stderr).toContain("exceeded the 2 MiB capture limit");
+    } finally {
+      await truncMock.close();
+    }
+
+    // Unrelated Go package init panic MUST NEVER qualify for the unrelated-build-failure exception -> ERROR
+    const panicMock = await startMockK8sServer({
+      onPodGet: () => ({
+        body: {
+          status: {
+            phase: "Failed",
+            containerStatuses: [{ state: { terminated: { exitCode: 1 } } }],
+          },
+        },
+      }),
+      onPodLogs: () => ({
+        body: [
+          '{"Action":"run","Package":"example/a","Test":"TestOK"}',
+          '{"Action":"pass","Package":"example/a","Test":"TestOK","Elapsed":0.01}',
+          '{"Action":"pass","Package":"example/a","Elapsed":0.02}',
+          '{"Action":"start","Package":"example/b"}',
+          '{"Action":"output","Package":"example/b","Output":"panic: initialization failed\\n"}',
+          '{"Action":"fail","Package":"example/b","Elapsed":0.01}',
+        ].join("\n"),
+      }),
+    });
+    try {
+      process.env.K8S_API_URL = panicMock.apiUrl;
+      const panicRes = await executeInSandbox({
+        language: "go",
+        mode: "k8s",
         testNameFilter: "TestOK",
         workspaceFiles: [
           { path: "go.mod", content: "module example\n\ngo 1.22\n", readOnly: true },
@@ -833,10 +870,10 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
           { path: "b/b_test.go", content: "package b\n", readOnly: true },
         ],
       });
-      expect(truncRes.status).toBe("ERROR");
-      expect(truncRes.stderr).toMatch(/truncated|Ambiguous exact filter/i);
+      expect(panicRes.status).toBe("ERROR");
+      expect(panicRes.stderr).toContain("panic: initialization failed");
     } finally {
-      await truncMock.close();
+      await panicMock.close();
     }
 
     // Prototype key filter ("constructor") must never throw on casePackages lookup

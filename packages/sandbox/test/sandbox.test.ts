@@ -941,7 +941,33 @@ describe("packages/sandbox — execution & security isolation", () => {
     });
     expect(bareCrossPkg.status).toBe("ERROR");
     expect(bareCrossPkg.stderr).toContain("Ambiguous exact filter");
-  }, 45_000);
+
+    // Bare Go subtest filter ("TestP/sub") where another package also defines parent TestP -> ambiguity ERROR
+    const bareSubtestCrossPkg = await executeInSandbox({
+      language: "go",
+      mode: "local-fallback",
+      testNameFilter: "TestP/sub",
+      workspaceFiles: [
+        { path: "go.mod", content: "module example\n\ngo 1.22\n", readOnly: true },
+        { path: "a/a.go", content: "package a\n", readOnly: false },
+        { path: "b/b.go", content: "package b\n", readOnly: false },
+      ],
+      testFiles: [
+        {
+          path: "a/a_test.go",
+          content: 'package a\nimport "testing"\nfunc TestP(t *testing.T) { t.Run("sub", func(t *testing.T) {}) }\n',
+          readOnly: true,
+        },
+        {
+          path: "b/b_test.go",
+          content: 'package b\nimport "testing"\nfunc TestP(t *testing.T) {}\n',
+          readOnly: true,
+        },
+      ],
+    });
+    expect(bareSubtestCrossPkg.status).toBe("ERROR");
+    expect(bareSubtestCrossPkg.stderr).toContain("Ambiguous exact filter");
+  }, 90_000);
 
   it("reports PASSED when rerunning a fixed Go parent test whose passing subtests collapse the parent row", async () => {
     const testFiles = [
@@ -1384,6 +1410,33 @@ describe("packages/sandbox — execution & security isolation", () => {
     });
     expect(suiteOnlySkippedTodoFiltered.status).toBe("ERROR");
     expect(suiteOnlySkippedTodoFiltered.totalCount).toBe(0);
+
+    // Suite whose only direct child passes a nested t.test("sub") then marks itself todo/skip -> MUST still be ERROR 0/0
+    for (const mode of ["todo", "skip"] as const) {
+      const nestedExcludedSuite = await executeInSandbox({
+        language: "typescript",
+        mode: "local-fallback",
+        testNameFilter: "tests/suite_nested_excl.test.ts::S",
+        workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+        testFiles: [
+          {
+            path: "tests/suite_nested_excl.test.ts",
+            content: [
+              'import { describe, it } from "node:test";',
+              'describe("S", () => {',
+              '  it("only", async (t) => {',
+              '    await t.test("sub", () => {});',
+              mode === "todo" ? '    t.todo(""); throw new Error("pending");' : '    t.skip("");',
+              "  });",
+              "});",
+            ].join("\n"),
+            readOnly: true,
+          },
+        ],
+      });
+      expect(nestedExcludedSuite.status).toBe("ERROR");
+      expect(nestedExcludedSuite.totalCount).toBe(0);
+    }
 
     // Suite with at least one real passing child alongside skipped/todo children still reports PASSED 1/1
     const suiteMixedActive = await executeInSandbox({
