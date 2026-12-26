@@ -13,11 +13,13 @@ import {
   Eye,
   History,
   Lock,
+  MessageSquarePlus,
   Play,
   Radio,
   RefreshCw,
   Send,
   ShieldAlert,
+  Sparkles,
   Square,
   Terminal,
   Unlock,
@@ -25,9 +27,129 @@ import {
 } from "lucide-react";
 import { CodeEditor } from "./CodeEditor";
 import { CommandPalette, type PaletteAction } from "./CommandPalette";
-import { EvaluationDecisionTab } from "./interviewer/EvaluationDecisionTab";
-import { NotesTimelineTab } from "./interviewer/NotesTimelineTab";
-import type { SessionDetail } from "./interviewer/types";
+
+interface RubricDim {
+  key: string;
+  name: string;
+  description: string;
+  weight: number;
+  anchors: Record<"1" | "2" | "3" | "4", string>;
+}
+
+interface HiddenPhaseItem {
+  id: string;
+  title: string;
+  files: Array<{ path: string; content: string; readOnly: boolean }>;
+}
+
+interface SessionDetail {
+  id: string;
+  candidateName: string;
+  candidateEmail: string;
+  status: string;
+  evaluationEpoch: number;
+  inviteToken: string;
+  hasCandidateBinding: boolean;
+  candidateOnline: boolean;
+  candidateActiveFile: string | null;
+  endedByInterviewer: boolean;
+  codingModel: { name: string; provider: string; modelId: string };
+  evaluatorModel: { name: string; provider: string; modelId: string };
+  problemVersion: number;
+  problemSnapshot: {
+    title: string;
+    language: string;
+    difficulty: string;
+    descriptionMd: string;
+    hiddenPhases?: HiddenPhaseItem[];
+  };
+  revealedPhaseIds: string[];
+  rubricSnapshot: RubricDim[];
+  followUpPrompts: Array<{ id: string; text: string; sentAt: string; authorName: string }>;
+  remainingSec: number;
+  aiTurnsUsed: number;
+  aiTokensUsed: number;
+  estimatedCodingCostUsd: number;
+  files: Array<{ path: string; content: string; readOnly: boolean; updatedAt: string }>;
+  snapshots: Array<{
+    id: string;
+    seq: number;
+    trigger: string;
+    files: Array<{ path: string; content: string; readOnly: boolean }>;
+    diffSummary: { filesChanged: number; linesAdded: number; linesRemoved: number };
+    createdAt: string;
+  }>;
+  aiMessages: Array<{
+    id: string;
+    seq: number;
+    role: string;
+    content: string;
+    planMode?: boolean;
+    inputTokens: number;
+    outputTokens: number;
+    appliedCount: number;
+    hunksKept?: number;
+    hunksUndone?: number;
+    createdAt: string;
+  }>;
+  runs: Array<{
+    id: string;
+    seq: number;
+    kind: string;
+    status: string;
+    sandboxMode: string;
+    passedCount: number;
+    totalCount: number;
+    durationMs: number;
+    stdout: string;
+    stderr: string;
+    createdAt: string;
+  }>;
+  notes: Array<{
+    id: string;
+    elapsedSec: number;
+    rubricDimensionKey: string | null;
+    content: string;
+    author: { name: string };
+    createdAt: string;
+  }>;
+  timeline: Array<{
+    id: string;
+    seq: number;
+    type: string;
+    actorRole: string;
+    payload: Record<string, unknown>;
+    createdAt: string;
+  }>;
+  evaluation: {
+    id: string;
+    evaluationEpoch?: number;
+    status: string;
+    errorMessage: string | null;
+    deterministicMetrics: Record<string, number | boolean | string>;
+    aiDimensionScores: Array<{
+      dimensionKey: string;
+      score: number;
+      rationale: string;
+      evidenceRefs: string[];
+      insufficientEvidence?: boolean;
+    }>;
+    aiWeightedScore: number | null;
+    aiSummary: string;
+    aiStrengths: string[];
+    aiRisks: string[];
+    openQuestions?: string[];
+    evaluatorCostUsd: number;
+    interviewerOverrides: Array<{ dimensionKey: string; score: number; note?: string }>;
+    finalWeightedScore: number | null;
+    humanAiDelta: number | null;
+    interviewerSummary: string | null;
+    decision: string | null;
+    decisionRationale: string | null;
+    decidedBy: { name: string } | null;
+    decidedAt: string | null;
+  } | null;
+}
 
 export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
   const [session, setSession] = useState<SessionDetail | null>(null);
@@ -863,36 +985,486 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
 
       {/* TAB 2: NOTES & TIMELINE */}
       {activeTab === "notes" && (
-        <NotesTimelineTab
-          session={session}
-          noteDim={noteDim}
-          noteText={noteText}
-          onNoteDimChange={setNoteDim}
-          onNoteTextChange={setNoteText}
-          onAddNote={handleAddNote}
-        />
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-5 bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+            <h2 className="font-semibold text-sm text-slate-900 flex items-center gap-1.5">
+              <MessageSquarePlus className="h-4 w-4 text-indigo-600" />
+              Private Interviewer Notes
+            </h2>
+            <form onSubmit={handleAddNote} className="space-y-2.5">
+              <select
+                value={noteDim}
+                onChange={(e) => setNoteDim(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs bg-white"
+              >
+                <option value="">General observation (no rubric tag)</option>
+                {session.rubricSnapshot.map((d) => (
+                  <option key={d.key} value={d.key}>
+                    Tag: {d.name}
+                  </option>
+                ))}
+              </select>
+              <textarea
+                data-testid="interviewer-note-input"
+                rows={3}
+                value={noteText}
+                onChange={(e) => setNoteText(e.target.value)}
+                placeholder="Record timestamped observation (never visible to candidate)..."
+                className="w-full rounded-lg border border-slate-200 p-3 text-xs"
+              />
+              <button
+                type="submit"
+                data-testid="interviewer-note-submit"
+                className="rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 text-xs font-medium cursor-pointer"
+              >
+                Add Timestamped Note
+              </button>
+            </form>
+
+            <div className="space-y-2 pt-2" data-testid="interviewer-notes-list">
+              {session.notes.map((n) => (
+                <div
+                  key={n.id}
+                  className="rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs space-y-1"
+                >
+                  <div className="flex items-center justify-between text-[11px] text-slate-500">
+                    <span className="font-semibold text-slate-700">{n.author.name}</span>
+                    <span className="font-mono">+{n.elapsedSec}s</span>
+                  </div>
+                  {n.rubricDimensionKey && (
+                    <span className="inline-block px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[10px] font-medium">
+                      #{n.rubricDimensionKey}
+                    </span>
+                  )}
+                  <p className="text-slate-800">{n.content}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="lg:col-span-7 bg-white rounded-xl border border-slate-200 p-5 space-y-3">
+            <h2 className="font-semibold text-sm text-slate-900">
+              Full Session Audit Timeline ({session.timeline.length} events)
+            </h2>
+            <div className="max-h-[520px] overflow-y-auto divide-y divide-slate-100 text-xs">
+              {[...session.timeline].reverse().map((evt) => (
+                <div key={evt.id} className="py-2.5 flex items-start justify-between gap-3">
+                  <div>
+                    <span className="font-mono text-[11px] text-slate-400 mr-2">#{evt.seq}</span>
+                    <span
+                      className={`font-semibold ${
+                        evt.type === "INTEGRITY_SIGNAL" || evt.type === "AI_ERROR"
+                          ? "text-amber-700"
+                          : "text-slate-800"
+                      }`}
+                    >
+                      {evt.type}
+                    </span>
+                    <span className="ml-2 text-[11px] text-slate-500">({evt.actorRole})</span>
+                    <div className="text-[11px] font-mono text-slate-500 mt-0.5 break-all">
+                      {JSON.stringify(evt.payload)}
+                    </div>
+                  </div>
+                  <span className="text-[11px] text-slate-400 whitespace-nowrap">
+                    {new Date(evt.createdAt).toLocaleTimeString()}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
       )}
 
-      {/* TAB 3: EVALUATION & DECISION */}
+      {/* TAB 3: EVALUATION & DECISION (Compact above-the-fold layout!) */}
       {activeTab === "evaluation" && (
-        <EvaluationDecisionTab
-          session={session}
-          overrides={overrides}
-          setOverrides={setOverrides}
-          previewFinalScore={previewFinalScore}
-          decision={decision}
-          interviewerSummary={interviewerSummary}
-          decisionRationale={decisionRationale}
-          submittingDecision={submittingDecision}
-          onRetryEvaluation={() =>
-            void handleControl({ action: "RERUN_EVALUATION" }, "Retrying evaluation...")
-          }
-          onJumpToEvidence={handleJumpToEvidence}
-          onDecisionChange={setDecision}
-          onInterviewerSummaryChange={setInterviewerSummary}
-          onDecisionRationaleChange={setDecisionRationale}
-          onSubmitDecision={handleSubmitDecision}
-        />
+        <div className="space-y-4">
+          {!session.evaluation ? (
+            <div className="bg-white rounded-xl border border-slate-200 p-10 text-center space-y-2">
+              <Sparkles className="h-8 w-8 text-indigo-500 mx-auto" />
+              <h2 className="font-semibold text-slate-900">Automated Evaluation Pending</h2>
+              <p className="text-xs text-slate-500">
+                Once the candidate submits (or you end the interview), hidden tests and grounded rubric evaluation run automatically.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {session.evaluation.status === "FAILED" && (
+                <div className="bg-rose-50 rounded-xl border border-rose-200 p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-800">
+                  <div>
+                    <div className="font-semibold flex items-center gap-1.5">
+                      <ShieldAlert className="h-4 w-4" /> Automated Evaluation Failed — Manual Scoring Available
+                    </div>
+                    <p className="mt-1">{session.evaluation.errorMessage}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleControl({ action: "RERUN_EVALUATION" }, "Retrying evaluation...")
+                    }
+                    className="rounded-lg bg-rose-600 text-white px-3 py-1.5 font-medium cursor-pointer"
+                  >
+                    Retry Evaluation
+                  </button>
+                </div>
+              )}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              {/* Left: Compact KPI strip + Rubric Dimensions immediately above the fold */}
+              <div className="lg:col-span-7 space-y-3">
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                  {[
+                    {
+                      label: "AI Score",
+                      value:
+                        session.evaluation.aiWeightedScore !== null
+                          ? `${session.evaluation.aiWeightedScore.toFixed(1)}`
+                          : "—",
+                      testId: "eval-ai-score",
+                    },
+                    {
+                      label: "Hidden Tests",
+                      value: (() => {
+                        const m = session.evaluation.deterministicMetrics;
+                        if (m.hiddenApplicable === false) return "N/A";
+                        const base = `${m.hiddenPassed ?? 0}/${m.hiddenTotal ?? 0}`;
+                        return m.hiddenStatus &&
+                          m.hiddenStatus !== "PASSED" &&
+                          m.hiddenStatus !== "FAILED"
+                          ? `${base} (${m.hiddenStatus})`
+                          : base;
+                      })(),
+                      testId: "eval-hidden-tests",
+                    },
+                    {
+                      label: "Visible Tests",
+                      value: (() => {
+                        const m = session.evaluation.deterministicMetrics;
+                        const base = `${m.visiblePassed ?? 0}/${m.visibleTotal ?? 0}`;
+                        return m.visibleStatus &&
+                          m.visibleStatus !== "PASSED" &&
+                          m.visibleStatus !== "FAILED"
+                          ? `${base} (${m.visibleStatus})`
+                          : base;
+                      })(),
+                      testId: "eval-visible-tests",
+                    },
+                    {
+                      label: "Hunks Kept/Undid",
+                      value: `${session.evaluation.deterministicMetrics.hunksKept ?? 0}/${session.evaluation.deterministicMetrics.hunksUndone ?? 0}`,
+                      testId: "eval-hunk-review",
+                    },
+                    {
+                      label: "AI Applies",
+                      value: `${session.evaluation.deterministicMetrics.aiApplyCount ?? 0}`,
+                      testId: "eval-ai-applies",
+                    },
+                  ].map((kpi) => (
+                    <div key={kpi.label} className="bg-white rounded-xl border border-slate-200 px-3 py-2.5">
+                      <div className="text-[10px] text-slate-500 uppercase tracking-wide">{kpi.label}</div>
+                      <div
+                        data-testid={kpi.testId}
+                        className="text-base font-semibold text-slate-900 tabular-nums mt-0.5"
+                      >
+                        {kpi.value}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Rubric Dimension Cards (visible immediately above the fold!) */}
+                <div className="space-y-2.5">
+                  {session.rubricSnapshot.map((dim) => {
+                    const dimPhaseId = (dim as { phaseId?: string }).phaseId;
+                    const isApplicable =
+                      !dimPhaseId || (session.revealedPhaseIds ?? []).includes(dimPhaseId);
+                    const aiDim = session.evaluation!.aiDimensionScores.find(
+                      (d) => d.dimensionKey === dim.key
+                    );
+                    const hasGroundedAi = Boolean(aiDim && !aiDim.insufficientEvidence);
+                    const overrideEntry = overrides[dim.key] as
+                      | { score: number; note: string }
+                      | undefined;
+                    const currentVal: number | "" =
+                      overrideEntry !== undefined
+                        ? overrideEntry.score
+                        : hasGroundedAi
+                          ? aiDim!.score
+                          : "";
+                    return (
+                      <div
+                        key={dim.key}
+                        className={`bg-white rounded-xl border border-slate-200 p-3.5 space-y-1.5 text-xs ${
+                          !isApplicable ? "opacity-60" : ""
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <span className="font-semibold text-slate-900">{dim.name}</span>
+                            <span className="ml-1.5 text-slate-400">({dim.weight}%)</span>
+                            {!isApplicable && (
+                              <span className="ml-2 px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-[10px]">
+                                N/A (Phase Unrevealed)
+                              </span>
+                            )}
+                          </div>
+                          {isApplicable && (
+                            <div className="flex items-center gap-3">
+                              <span className="text-slate-500">
+                                AI:{" "}
+                                <strong className="text-slate-800">
+                                  {hasGroundedAi ? `${aiDim!.score}/4` : "Insufficient evidence"}
+                                </strong>
+                              </span>
+                              <label className="flex items-center gap-1.5 font-medium text-indigo-700">
+                                Score:
+                                <select
+                                  data-testid={`override-score-${dim.key}`}
+                                  disabled={session.status === "DECIDED"}
+                                  value={currentVal}
+                                  onChange={(e) =>
+                                    setOverrides((prev) => ({
+                                      ...prev,
+                                      [dim.key]: {
+                                        score: Number(e.target.value),
+                                        note: prev[dim.key]?.note ?? "",
+                                      },
+                                    }))
+                                  }
+                                  className="rounded border border-indigo-300 bg-indigo-50 disabled:opacity-50 px-2 py-0.5 text-xs font-semibold"
+                                >
+                                  {currentVal === "" && <option value="">Select…</option>}
+                                  <option value={1}>1 / 4</option>
+                                  <option value={2}>2 / 4</option>
+                                  <option value={3}>3 / 4</option>
+                                  <option value={4}>4 / 4</option>
+                                </select>
+                              </label>
+                            </div>
+                          )}
+                        </div>
+
+                        <p className="text-slate-600">{aiDim?.rationale}</p>
+                        {isApplicable && (
+                          <input
+                            type="text"
+                            data-testid={`override-note-${dim.key}`}
+                            disabled={session.status === "DECIDED"}
+                            placeholder="Optional override rationale..."
+                            value={overrides[dim.key]?.note ?? ""}
+                            onChange={(e) => {
+                              const nextNote = e.target.value;
+                              setOverrides((prev) => {
+                                const existingScore =
+                                  prev[dim.key]?.score ?? (hasGroundedAi ? aiDim!.score : undefined);
+                                return {
+                                  ...prev,
+                                  [dim.key]: { score: existingScore, note: nextNote },
+                                };
+                              });
+                            }}
+                            className="w-full rounded border border-slate-200 bg-slate-50 disabled:opacity-50 px-2 py-1 text-[11px] text-slate-700"
+                          />
+                        )}
+                        {aiDim && aiDim.evidenceRefs.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {aiDim.evidenceRefs.map((ref, idx) => {
+                              const isJumpable =
+                                ref.startsWith("file:") ||
+                                ref.startsWith("run:") ||
+                                ref.startsWith("chat:");
+                              return isJumpable ? (
+                                <button
+                                  key={idx}
+                                  type="button"
+                                  data-testid="evidence-ref-btn"
+                                  onClick={() => handleJumpToEvidence(ref)}
+                                  title="Click to jump directly to this evidence in Replay view"
+                                  className="px-2 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 font-mono text-[10px] text-indigo-700 cursor-pointer transition"
+                                >
+                                  ↗ {ref}
+                                </button>
+                              ) : (
+                                <span
+                                  key={idx}
+                                  className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-[10px] text-slate-700"
+                                >
+                                  {ref}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Grounded AI Summary, Strengths & Risks */}
+                <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between">
+                    <h3 className="font-semibold text-slate-900">AI Grounded Summary</h3>
+                    <span className="text-[11px] text-slate-400">
+                      Evaluator: {session.evaluatorModel.name}
+                    </span>
+                  </div>
+                  <p className="text-slate-700 leading-relaxed" data-testid="eval-ai-summary">
+                    {session.evaluation.aiSummary}
+                  </p>
+                  <div className="grid grid-cols-2 gap-3 pt-1">
+                    <div className="rounded-lg bg-emerald-50/70 border border-emerald-200 p-2.5">
+                      <div className="font-semibold text-emerald-800 mb-1">Strengths</div>
+                      <ul className="list-disc list-inside space-y-0.5 text-emerald-900">
+                        {session.evaluation.aiStrengths.map((s, i) => (
+                          <li key={i}>{s}</li>
+                        ))}
+                      </ul>
+                    </div>
+                    <div className="rounded-lg bg-amber-50/70 border border-amber-200 p-2.5">
+                      <div className="font-semibold text-amber-800 mb-1">Risks / Gaps</div>
+                      <ul className="list-disc list-inside space-y-0.5 text-amber-900">
+                        {session.evaluation.aiRisks.map((r, i) => (
+                          <li key={i}>{r}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                  {session.evaluation.openQuestions && session.evaluation.openQuestions.length > 0 && (
+                    <div
+                      data-testid="eval-debrief-questions"
+                      className="rounded-lg bg-indigo-50/60 border border-indigo-200 p-2.5"
+                    >
+                      <div className="font-semibold text-indigo-900 mb-1">
+                        Recommended Debrief Questions
+                      </div>
+                      <ul className="list-disc list-inside space-y-0.5 text-indigo-950">
+                        {session.evaluation.openQuestions.map((q, i) => (
+                          <li key={i}>{q}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Right: Final Decision Form */}
+              <div className="lg:col-span-5">
+                <form
+                  onSubmit={handleSubmitDecision}
+                  className="bg-white rounded-xl border border-slate-200 p-5 space-y-4 sticky top-20"
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <h3 className="font-semibold text-sm text-slate-900">
+                      Interviewer Calibration &amp; Final Decision
+                    </h3>
+                    {previewFinalScore !== null && (
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          data-testid="final-weighted-preview"
+                          className="px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 font-mono text-xs font-semibold tabular-nums"
+                        >
+                          Final: {previewFinalScore.toFixed(1)} / 100
+                        </span>
+                        {session.evaluation.aiWeightedScore !== null && (
+                          <span
+                            data-testid="human-ai-delta-preview"
+                            className="px-2 py-1 rounded-lg bg-slate-100 text-slate-700 font-mono text-[11px] font-medium tabular-nums"
+                          >
+                            Delta:{" "}
+                            {(() => {
+                              const d =
+                                Math.round(
+                                  (previewFinalScore - session.evaluation.aiWeightedScore) * 10
+                                ) / 10;
+                              return `${d > 0 ? "+" : ""}${d.toFixed(1)}`;
+                            })()}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Hiring Decision
+                    </label>
+                    <select
+                      data-testid="decision-select"
+                      disabled={session.status === "DECIDED"}
+                      value={decision}
+                      onChange={(e) => setDecision(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 disabled:opacity-50 px-3 py-2 text-xs bg-white font-medium"
+                    >
+                      <option value="STRONG_HIRE">Strong Hire</option>
+                      <option value="HIRE">Hire</option>
+                      <option value="LEAN_HIRE">Lean Hire</option>
+                      <option value="LEAN_NO_HIRE">Lean No Hire</option>
+                      <option value="NO_HIRE">No Hire</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Interviewer Qualitative Summary
+                    </label>
+                    <textarea
+                      data-testid="interviewer-summary-input"
+                      disabled={session.status === "DECIDED"}
+                      required
+                      rows={3}
+                      value={interviewerSummary}
+                      onChange={(e) => setInterviewerSummary(e.target.value)}
+                      placeholder="Summarize engineering depth, AI verification discipline, and communication..."
+                      className="w-full rounded-lg border border-slate-300 disabled:opacity-50 p-2.5 text-xs"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Decision Rationale
+                    </label>
+                    <textarea
+                      data-testid="decision-rationale-input"
+                      disabled={session.status === "DECIDED"}
+                      required
+                      rows={3}
+                      value={decisionRationale}
+                      onChange={(e) => setDecisionRationale(e.target.value)}
+                      placeholder="Key evidence supporting this hiring recommendation..."
+                      className="w-full rounded-lg border border-slate-300 disabled:opacity-50 p-2.5 text-xs"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    data-testid="submit-decision-btn"
+                    disabled={submittingDecision || session.status === "DECIDED"}
+                    className="w-full rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-medium py-2.5 text-xs transition cursor-pointer"
+                  >
+                    {session.status === "DECIDED"
+                      ? "Final Decision Locked"
+                      : submittingDecision
+                        ? "Saving Final Decision..."
+                        : "Submit Final Decision"}
+                  </button>
+
+                  {session.evaluation.decidedAt && (
+                    <div
+                      data-testid="decision-recorded-banner"
+                      className="rounded-lg bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-800"
+                    >
+                      Decision <strong>{session.evaluation.decision}</strong> recorded by{" "}
+                      {session.evaluation.decidedBy?.name} (Human-AI Delta:{" "}
+                      {session.evaluation.humanAiDelta !== null
+                        ? session.evaluation.humanAiDelta
+                        : "N/A (Manual)"}
+                      ).
+                    </div>
+                  )}
+                </form>
+              </div>
+              </div>
+            </div>
+          )}
+        </div>
       )}
     </div>
   );
