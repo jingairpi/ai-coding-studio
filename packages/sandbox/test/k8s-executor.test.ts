@@ -5,7 +5,13 @@ import {
   estimateTarEntryBytes,
   MAX_EXERCISE_PACKAGE_TAR_BYTES,
 } from "@ais/shared";
-import { buildTarBuffer, executeInSandbox } from "../src/index.ts";
+import {
+  buildTarBuffer,
+  DEFAULT_SANDBOX_IMAGES,
+  executeInSandbox,
+  resolveDefaultSandboxTimeoutMs,
+  resolveSandboxImage,
+} from "../src/index.ts";
 import { buildNodeRunnerScript, buildPythonRunnerScript } from "../src/runners.ts";
 
 interface MockK8sBehavior {
@@ -378,6 +384,30 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       const resources = container.resources as { limits: { cpu: string; memory: string } };
       expect(resources.limits.cpu).toBe("2000m");
       expect(resources.limits.memory).toBe("512Mi");
+      expect(container.image).toBe(DEFAULT_SANDBOX_IMAGES.go);
+      expect(DEFAULT_SANDBOX_IMAGES.python).toContain("@sha256:");
+      expect(DEFAULT_SANDBOX_IMAGES.typescript).toContain("@sha256:");
+      expect(DEFAULT_SANDBOX_IMAGES.go).toContain("@sha256:");
+      expect(cmdStr).toContain("/opt/gocache");
+      // Verify per-language default timeouts (12s Python/TS, 30s Go) when SANDBOX_TIMEOUT_MS is unset
+      const prevTimeout = process.env.SANDBOX_TIMEOUT_MS;
+      delete process.env.SANDBOX_TIMEOUT_MS;
+      try {
+        expect(resolveDefaultSandboxTimeoutMs("python")).toBe(12_000);
+        expect(resolveDefaultSandboxTimeoutMs("typescript")).toBe(12_000);
+        expect(resolveDefaultSandboxTimeoutMs("go")).toBe(30_000);
+      } finally {
+        if (prevTimeout !== undefined) process.env.SANDBOX_TIMEOUT_MS = prevTimeout;
+      }
+      // Verify SANDBOX_IMAGE_GO override is honored dynamically
+      const prevGoImg = process.env.SANDBOX_IMAGE_GO;
+      process.env.SANDBOX_IMAGE_GO = "ghcr.io/example/warm-go:1.23-alpine";
+      try {
+        expect(resolveSandboxImage("go")).toBe("ghcr.io/example/warm-go:1.23-alpine");
+      } finally {
+        if (prevGoImg === undefined) delete process.env.SANDBOX_IMAGE_GO;
+        else process.env.SANDBOX_IMAGE_GO = prevGoImg;
+      }
     } finally {
       await mock.close();
     }

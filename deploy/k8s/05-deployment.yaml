@@ -29,7 +29,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: web
-          image: ghcr.io/jingairpi/ai-coding-studio:latest
+          # Pin to release tag or immutable commit digest in CI/CD via `kustomize edit set image`
+          image: ghcr.io/jingairpi/ai-coding-studio:1.0.0
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

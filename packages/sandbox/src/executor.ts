@@ -8,6 +8,7 @@ import {
   executeInK8sPod,
   isK8sSandboxConfigured,
   preserveHeadAndTailOutput,
+  resolveSandboxImage,
 } from "./k8s-executor.ts";
 import {
   buildGoExactTestRegex,
@@ -51,11 +52,9 @@ export function isDockerInfraFailure(exitCode: number): boolean {
   return exitCode === 125 || exitCode === 126 || exitCode === 127;
 }
 
-const DOCKER_IMAGES: Record<Language, string> = {
-  python: "python:3.12-alpine",
-  typescript: "node:22-alpine",
-  go: "golang:1.23-alpine",
-};
+export function resolveDefaultSandboxTimeoutMs(language: Language): number {
+  return Number(process.env.SANDBOX_TIMEOUT_MS) || (language === "go" ? DEFAULT_GO_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
+}
 
 function commandExists(cmd: string): boolean {
   const res = spawnSync("which", [cmd], { stdio: "ignore" });
@@ -236,7 +235,7 @@ function resolveMode(
   if (option === "auto" && isK8sSandboxConfigured()) {
     return { mode: "K8S_POD" };
   }
-  const image = DOCKER_IMAGES[language];
+  const image = resolveSandboxImage(language);
   const dockerReady = isDockerAvailableForImage(image);
   if (dockerReady) return { mode: "DOCKER" };
   if (strictRequired) {
@@ -271,10 +270,7 @@ export async function executeInSandbox(
   request: SandboxExecutionRequest
 ): Promise<SandboxExecutionResult> {
   const startedAt = Date.now();
-  const timeoutMs =
-    request.timeoutMs ??
-    (Number(process.env.SANDBOX_TIMEOUT_MS) ||
-      (request.language === "go" ? DEFAULT_GO_TIMEOUT_MS : DEFAULT_TIMEOUT_MS));
+  const timeoutMs = request.timeoutMs ?? resolveDefaultSandboxTimeoutMs(request.language);
   const safeFilter = sanitizeTestNameFilter(request.testNameFilter);
   const resolved = resolveMode(request.language, request.mode);
   const sandboxMode = resolved.mode;
@@ -396,15 +392,22 @@ export async function executeInSandbox(
     const dockerContainerName = sandboxMode === "DOCKER" ? `ais-run-${runNonce}` : null;
 
     if (sandboxMode === "DOCKER") {
-      const image = DOCKER_IMAGES[request.language];
+      const image = resolveSandboxImage(request.language);
+      const goTestArgs = resolvedGoFilter
+        ? ["-run", resolvedGoFilter.regex, resolvedGoFilter.pkgTarget]
+        : ["./..."];
       const innerCmd =
         request.language === "python"
           ? ["python3", "-I", "_ais_runner.py"]
           : request.language === "typescript"
             ? ["node", "--experimental-strip-types", "_ais_runner.mjs"]
-            : resolvedGoFilter
-              ? ["go", "test", "-vet=off", "-json", "-run", resolvedGoFilter.regex, resolvedGoFilter.pkgTarget]
-              : ["go", "test", "-vet=off", "-json", "./..."];
+            : [
+                "sh",
+                "-c",
+                'mkdir -p /work/.gocache && ([ ! -d /opt/gocache ] || cp -r /opt/gocache/. /work/.gocache/) && exec go test -vet=off -json "$@"',
+                "sh",
+                ...goTestArgs,
+              ];
 
       const uidGidFlags =
         typeof process.getuid === "function" && typeof process.getgid === "function"

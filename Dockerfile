@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM node:22-alpine AS builder
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS builder
 WORKDIR /app
 
 ARG PRISMA_PROVIDER=postgresql
@@ -28,7 +28,7 @@ RUN node scripts/prisma-prepare.mjs && \
 RUN mkdir -p /opt/prisma-cli && \
     npm install --prefix /opt/prisma-cli --no-save --omit=dev prisma@6.19.3
 
-FROM node:22-alpine AS runner
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production

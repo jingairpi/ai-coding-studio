@@ -20,11 +20,23 @@ const SA_CA_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
 const MAX_OUTPUT_BYTES = 65_536;
 const HALF_OUTPUT_BYTES = 32_768;
 
-const K8S_IMAGES: Record<Language, string> = {
-  python: process.env.SANDBOX_IMAGE_PYTHON || "python:3.12-alpine",
-  typescript: process.env.SANDBOX_IMAGE_TYPESCRIPT || "node:22-alpine",
-  go: process.env.SANDBOX_IMAGE_GO || "golang:1.23-alpine",
+export const DEFAULT_SANDBOX_IMAGES: Record<Language, string> = {
+  python:
+    "python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc",
+  typescript:
+    "node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400",
+  go: "golang:1.23-alpine@sha256:383395b794dffa5b53012a212365d40c8e37109a626ca30d6151c8348d380b5f",
 };
+
+export function resolveSandboxImage(language: Language): string {
+  if (language === "python") {
+    return process.env.SANDBOX_IMAGE_PYTHON?.trim() || DEFAULT_SANDBOX_IMAGES.python;
+  }
+  if (language === "typescript") {
+    return process.env.SANDBOX_IMAGE_TYPESCRIPT?.trim() || DEFAULT_SANDBOX_IMAGES.typescript;
+  }
+  return process.env.SANDBOX_IMAGE_GO?.trim() || DEFAULT_SANDBOX_IMAGES.go;
+}
 
 const INFRA_WAITING_REASONS = new Set([
   "ErrImagePull",
@@ -330,19 +342,21 @@ export async function executeInK8sPod(params: {
   const runName = `ais-run-${podId}`;
   const nsEncoded = encodeURIComponent(cfg.namespace);
   const tarBase64 = buildTarBuffer(params.files).toString("base64");
-  const image = K8S_IMAGES[params.language];
+  const image = resolveSandboxImage(params.language);
   const startupTimeoutMs =
     params.startupTimeoutMs ??
     (Number(process.env.K8S_SANDBOX_STARTUP_TIMEOUT_MS) || Math.max(20_000, params.timeoutMs));
 
+  const goPrep =
+    "mkdir -p /work/.tmp /work/.gocache && ([ ! -d /opt/gocache ] || cp -r /opt/gocache/. /work/.gocache/) && tar -xf /bundle/workspace.tar -C /work && cd /work";
   const execCommand =
     params.language === "python"
       ? "mkdir -p /work/.tmp && tar -xf /bundle/workspace.tar -C /work && cd /work && exec python3 -I _ais_runner.py"
       : params.language === "typescript"
         ? "mkdir -p /work/.tmp && tar -xf /bundle/workspace.tar -C /work && cd /work && exec node --experimental-strip-types _ais_runner.mjs"
         : params.safeFilter
-          ? 'mkdir -p /work/.tmp && tar -xf /bundle/workspace.tar -C /work && cd /work && exec go test -vet=off -json -run "$AIS_GO_RUN_REGEX" "$AIS_GO_PKG"'
-          : "mkdir -p /work/.tmp && tar -xf /bundle/workspace.tar -C /work && cd /work && exec go test -vet=off -json ./...";
+          ? `${goPrep} && exec go test -vet=off -json -run "$AIS_GO_RUN_REGEX" "$AIS_GO_PKG"`
+          : `${goPrep} && exec go test -vet=off -json ./...`;
 
   const envVars: Array<{ name: string; value: string }> = [
     { name: "HOME", value: "/work" },

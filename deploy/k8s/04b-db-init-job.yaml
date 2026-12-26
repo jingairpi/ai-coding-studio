@@ -22,7 +22,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: wait-for-postgres
-          image: postgres:16-alpine
+          image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
           command:
             - sh
             - -c
@@ -43,7 +43,8 @@ spec:
               memory: 64Mi
       containers:
         - name: db-init
-          image: ghcr.io/jingairpi/ai-coding-studio:latest
+          # Pin to release tag or immutable commit digest in CI/CD via `kustomize edit set image`
+          image: ghcr.io/jingairpi/ai-coding-studio:1.0.0
           imagePullPolicy: IfNotPresent
           command:
             - sh
