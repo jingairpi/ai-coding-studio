@@ -623,7 +623,57 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(uncaughtRes.status).toBe("ERROR");
   });
 
-  it("detects Go multi-package build failures and goroutine crashes as loadErrors even when another test passes", () => {
+  it("reports TypeScript premature process.exit(0) (single-file and multi-file) as ERROR, never false PASSED", async () => {
+    // Single-file: test 1 passes, test 2 exits with code 0 before finishing, test 3 never runs
+    const singleFileRes = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "app.ts", content: "export const ok = true;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/early_exit.test.ts",
+          content: [
+            'import test from "node:test";',
+            'import assert from "node:assert/strict";',
+            'test("t1", async () => { assert.equal(1, 1); });',
+            'test("t2", async () => { process.exit(0); });',
+            'test("t3", async () => { assert.equal(1, 2); });',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(singleFileRes.status).toBe("ERROR");
+
+    // Multi-file: file A passes 1/1, file B calls process.exit(0) inside its test
+    const multiFileRes = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "app.ts", content: "export const ok = true;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/a.test.ts",
+          content: [
+            'import test from "node:test";',
+            'import assert from "node:assert/strict";',
+            'test("a1", () => { assert.equal(1, 1); });',
+          ].join("\n"),
+          readOnly: true,
+        },
+        {
+          path: "tests/b.test.ts",
+          content: [
+            'import test from "node:test";',
+            'test("b1", () => { process.exit(0); });',
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(multiFileRes.status).toBe("ERROR");
+  });
+
+  it("detects Go multi-package build failures, mid-test panics, and unfinished exit(0) tests as loadErrors", () => {
     const sample = [
       '{"Action":"run","Package":"example/good","Test":"TestOk"}',
       '{"Action":"pass","Package":"example/good","Test":"TestOk","Elapsed":0.01}',
@@ -638,18 +688,27 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(parsed.loadErrors.length).toBeGreaterThan(0);
     expect(parsed.loadErrors[0]).toContain("undefined: MissingFunc");
 
-    // Package crash / goroutine panic after TestA passed (0 failed test cases, package Action=fail)
-    const panicSample = [
-      '{"Action":"run","Package":"example/app","Test":"TestA"}',
-      '{"Action":"pass","Package":"example/app","Test":"TestA","Elapsed":0.01}',
-      '{"Action":"run","Package":"example/app","Test":"TestB"}',
-      '{"Action":"output","Package":"example/app","Output":"panic: runtime error\\n"}',
+    // Mid-test unrecovered panic inside Test2 (aborts remaining tests in binary)
+    const midPanicSample = [
+      '{"Action":"run","Package":"example/app","Test":"Test1"}',
+      '{"Action":"pass","Package":"example/app","Test":"Test1","Elapsed":0.01}',
+      '{"Action":"run","Package":"example/app","Test":"Test2"}',
+      '{"Action":"output","Package":"example/app","Test":"Test2","Output":"panic: assignment to entry in nil map\\n"}',
+      '{"Action":"fail","Package":"example/app","Test":"Test2","Elapsed":0.01}',
       '{"Action":"fail","Package":"example/app","Elapsed":0.02}',
     ].join("\n");
-    const panicParsed = parseGoTestJsonOutput(panicSample);
-    expect(panicParsed.passed).toBe(1);
-    expect(panicParsed.total).toBe(1);
-    expect(panicParsed.loadErrors.length).toBe(1);
-    expect(panicParsed.loadErrors[0]).toContain("panic: runtime error");
+    const midPanicParsed = parseGoTestJsonOutput(midPanicSample);
+    expect(midPanicParsed.loadErrors.length).toBeGreaterThan(0);
+    expect(midPanicParsed.loadErrors[0]).toContain("panic:");
+
+    // Unfinished test (syscall.Exit(0) / premature exit mid-test)
+    const prematureExitSample = [
+      '{"Action":"run","Package":"example/app","Test":"Test1"}',
+      '{"Action":"pass","Package":"example/app","Test":"Test1","Elapsed":0.01}',
+      '{"Action":"run","Package":"example/app","Test":"Test2"}',
+    ].join("\n");
+    const prematureParsed = parseGoTestJsonOutput(prematureExitSample);
+    expect(prematureParsed.loadErrors.length).toBe(1);
+    expect(prematureParsed.loadErrors[0]).toContain('test "Test2" started but did not complete');
   });
 });

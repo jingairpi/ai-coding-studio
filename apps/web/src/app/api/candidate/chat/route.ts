@@ -53,28 +53,37 @@ export async function GET(req: Request) {
     return Response.json({ active: Boolean(getActiveTurn(auth.session.id)) });
   }
 
-  // Read latest messages BEFORE reading the authoritative DB lease so a turn that commits
-  // between the two reads is observed as unleased (204) rather than producing a stale baseline.
-  const [latestUser, latestAssistant] = await Promise.all([
-    prisma.aiMessage.findFirst({
-      where: { sessionId: auth.session.id, role: "USER" },
-      orderBy: { seq: "desc" },
-      select: { id: true, seq: true },
-    }),
-    prisma.aiMessage.findFirst({
-      where: { sessionId: auth.session.id, role: "ASSISTANT" },
-      orderBy: { seq: "desc" },
-      select: { id: true, seq: true },
-    }),
-  ]);
-  const latestSession = await prisma.interviewSession.findUnique({
-    where: { id: auth.session.id },
-    select: {
-      activeChatTurnToken: true,
-      activeChatTurnExpiresAt: true,
-      aiPolicySnapshotJson: true,
-    },
+  const rawAfterSeq = url.searchParams.get("afterSeq");
+  const parsedAfterSeq =
+    rawAfterSeq !== null && /^\d+$/.test(rawAfterSeq) ? Number.parseInt(rawAfterSeq, 10) : null;
+
+  // Read latest messages and authoritative session/lease counters in ONE transaction snapshot
+  // so completion reconciliation and budget counters are mutually consistent.
+  const { latestUser, latestAssistant, latestSession } = await prisma.$transaction(async (tx) => {
+    const [u, a, s] = await Promise.all([
+      tx.aiMessage.findFirst({
+        where: { sessionId: auth.session.id, role: "USER" },
+        orderBy: { seq: "desc" },
+        select: { id: true, seq: true },
+      }),
+      tx.aiMessage.findFirst({
+        where: { sessionId: auth.session.id, role: "ASSISTANT" },
+        orderBy: { seq: "desc" },
+      }),
+      tx.interviewSession.findUnique({
+        where: { id: auth.session.id },
+        select: {
+          activeChatTurnToken: true,
+          activeChatTurnExpiresAt: true,
+          aiPolicySnapshotJson: true,
+          aiTurnsUsed: true,
+          aiTokensUsed: true,
+        },
+      }),
+    ]);
+    return { latestUser: u, latestAssistant: a, latestSession: s };
   });
+
   const activeLeaseValid = Boolean(
     latestSession?.activeChatTurnToken &&
       latestSession.activeChatTurnExpiresAt &&
@@ -94,13 +103,66 @@ export async function GET(req: Request) {
       : undefined;
 
   if (!turn) {
+    // Reconcile any ASSISTANT reply that committed between client hydration (afterSeq) and replay,
+    // even when the lease has already cleared on another replica.
+    if (
+      !activeLeaseValid &&
+      latestSession &&
+      parsedAfterSeq !== null &&
+      latestAssistant &&
+      latestAssistant.seq > parsedAfterSeq
+    ) {
+      const aiPolicy = parseJsonWithSchema(
+        latestSession.aiPolicySnapshotJson,
+        AiPolicySnapshotSchema
+      );
+      const encoder = new TextEncoder();
+      const payload = {
+        assistantMessage: {
+          id: latestAssistant.id,
+          seq: latestAssistant.seq,
+          role: latestAssistant.role,
+          content: latestAssistant.content,
+          planMode: latestAssistant.planMode,
+          appliedCount: latestAssistant.appliedCount,
+          hunksKept: latestAssistant.hunksKept,
+          hunksUndone: latestAssistant.hunksUndone,
+          createdAt: latestAssistant.createdAt.toISOString(),
+        },
+        budget: {
+          turnsUsed: latestSession.aiTurnsUsed,
+          turnsRemaining: Math.max(0, aiPolicy.maxTurns - latestSession.aiTurnsUsed),
+          tokensUsed: latestSession.aiTokensUsed,
+          tokensRemaining: Math.max(0, aiPolicy.maxTokens - latestSession.aiTokensUsed),
+        },
+      };
+      const oneShot = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(`event: done\ndata: ${JSON.stringify(payload)}\n\n`)
+          );
+          controller.close();
+        },
+      });
+      return new Response(oneShot, {
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+        },
+      });
+    }
+
     // Cross-replica recovery: if another replica holds an active DB chat lease for this session,
     // wait for the committed ASSISTANT message (seq > baselineSeq) or lease release.
     if (!activeLeaseValid) {
       return new Response(null, { status: 204 });
     }
 
-    const baselineSeq = Math.max(latestUser?.seq ?? 0, latestAssistant?.seq ?? 0);
+    const baselineSeq =
+      parsedAfterSeq !== null
+        ? parsedAfterSeq
+        : Math.max(latestUser?.seq ?? 0, latestAssistant?.seq ?? 0);
     const aiPolicy = parseJsonWithSchema(
       latestSession!.aiPolicySnapshotJson,
       AiPolicySnapshotSchema
@@ -124,25 +186,28 @@ export async function GET(req: Request) {
         try {
           const deadline = Date.now() + 125_000;
           while (!closed && !req.signal.aborted && Date.now() < deadline) {
-            const [curSess, newerAssistant] = await Promise.all([
-              prisma.interviewSession.findUnique({
-                where: { id: auth.session.id },
-                select: {
-                  activeChatTurnToken: true,
-                  activeChatTurnExpiresAt: true,
-                  aiTurnsUsed: true,
-                  aiTokensUsed: true,
-                },
-              }),
-              prisma.aiMessage.findFirst({
-                where: {
-                  sessionId: auth.session.id,
-                  role: "ASSISTANT",
-                  seq: { gt: baselineSeq },
-                },
-                orderBy: { seq: "asc" },
-              }),
-            ]);
+            const { curSess, newerAssistant } = await prisma.$transaction(async (tx) => {
+              const [s, a] = await Promise.all([
+                tx.interviewSession.findUnique({
+                  where: { id: auth.session.id },
+                  select: {
+                    activeChatTurnToken: true,
+                    activeChatTurnExpiresAt: true,
+                    aiTurnsUsed: true,
+                    aiTokensUsed: true,
+                  },
+                }),
+                tx.aiMessage.findFirst({
+                  where: {
+                    sessionId: auth.session.id,
+                    role: "ASSISTANT",
+                    seq: { gt: baselineSeq },
+                  },
+                  orderBy: { seq: "asc" },
+                }),
+              ]);
+              return { curSess: s, newerAssistant: a };
+            });
 
             if (newerAssistant && curSess) {
               send("done", {
@@ -173,33 +238,42 @@ export async function GET(req: Request) {
                 curSess.activeChatTurnExpiresAt.getTime() > Date.now()
             );
             if (!stillLeased) {
-              // Final re-check after lease release in case ASSISTANT committed right as lease cleared
-              const finalAssistant = await prisma.aiMessage.findFirst({
-                where: {
-                  sessionId: auth.session.id,
-                  role: "ASSISTANT",
-                  seq: { gt: baselineSeq },
-                },
-                orderBy: { seq: "asc" },
+              // Final transactional re-check after lease release so reply & budget stay consistent
+              const finalSnap = await prisma.$transaction(async (tx) => {
+                const [s, a] = await Promise.all([
+                  tx.interviewSession.findUnique({
+                    where: { id: auth.session.id },
+                    select: { aiTurnsUsed: true, aiTokensUsed: true },
+                  }),
+                  tx.aiMessage.findFirst({
+                    where: {
+                      sessionId: auth.session.id,
+                      role: "ASSISTANT",
+                      seq: { gt: baselineSeq },
+                    },
+                    orderBy: { seq: "asc" },
+                  }),
+                ]);
+                return { s, a };
               });
-              if (finalAssistant && curSess) {
+              if (finalSnap.a && finalSnap.s) {
                 send("done", {
                   assistantMessage: {
-                    id: finalAssistant.id,
-                    seq: finalAssistant.seq,
-                    role: finalAssistant.role,
-                    content: finalAssistant.content,
-                    planMode: finalAssistant.planMode,
-                    appliedCount: finalAssistant.appliedCount,
-                    hunksKept: finalAssistant.hunksKept,
-                    hunksUndone: finalAssistant.hunksUndone,
-                    createdAt: finalAssistant.createdAt.toISOString(),
+                    id: finalSnap.a.id,
+                    seq: finalSnap.a.seq,
+                    role: finalSnap.a.role,
+                    content: finalSnap.a.content,
+                    planMode: finalSnap.a.planMode,
+                    appliedCount: finalSnap.a.appliedCount,
+                    hunksKept: finalSnap.a.hunksKept,
+                    hunksUndone: finalSnap.a.hunksUndone,
+                    createdAt: finalSnap.a.createdAt.toISOString(),
                   },
                   budget: {
-                    turnsUsed: curSess.aiTurnsUsed,
-                    turnsRemaining: Math.max(0, aiPolicy.maxTurns - curSess.aiTurnsUsed),
-                    tokensUsed: curSess.aiTokensUsed,
-                    tokensRemaining: Math.max(0, aiPolicy.maxTokens - curSess.aiTokensUsed),
+                    turnsUsed: finalSnap.s.aiTurnsUsed,
+                    turnsRemaining: Math.max(0, aiPolicy.maxTurns - finalSnap.s.aiTurnsUsed),
+                    tokensUsed: finalSnap.s.aiTokensUsed,
+                    tokensRemaining: Math.max(0, aiPolicy.maxTokens - finalSnap.s.aiTokensUsed),
                   },
                 });
               } else {

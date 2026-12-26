@@ -240,26 +240,32 @@ async function executeRun(pattern) {
   const localCases = [];
   const loadErrorItems = [];
   const matchedFiles = new Set();
+  const inFlightByFile = new Map();
   const runOpts = pattern ? { files, testNamePatterns: [pattern] } : { files };
   const stream = run(runOpts);
   for await (const event of stream) {
-    if (event.type === "test:pass") {
+    if (event.type === "test:start") {
       const isFileLevel =
         fileNameSet.has(event.data.name) || event.data.name === event.data.file;
-      if (
-        event.data.nesting === 0 &&
-        event.data.name &&
-        !event.data.skip &&
-        !event.data.todo &&
-        !isFileLevel
-      ) {
-        if (event.data.file) matchedFiles.add(event.data.file);
-        localCases.push({
-          name: event.data.name,
-          passed: true,
-          durationMs: Math.round((event.data.details?.duration_ms ?? 0) * 100) / 100,
-        });
-        console.log(\`[PASS] \${event.data.name}\`);
+      if (event.data.nesting === 0 && event.data.name && !isFileLevel) {
+        const fk = event.data.file || "";
+        inFlightByFile.set(fk, (inFlightByFile.get(fk) || 0) + 1);
+      }
+    } else if (event.type === "test:pass") {
+      const isFileLevel =
+        fileNameSet.has(event.data.name) || event.data.name === event.data.file;
+      if (event.data.nesting === 0 && event.data.name && !isFileLevel) {
+        const fk = event.data.file || "";
+        inFlightByFile.set(fk, Math.max(0, (inFlightByFile.get(fk) || 0) - 1));
+        if (!event.data.skip && !event.data.todo) {
+          if (event.data.file) matchedFiles.add(event.data.file);
+          localCases.push({
+            name: event.data.name,
+            passed: true,
+            durationMs: Math.round((event.data.details?.duration_ms ?? 0) * 100) / 100,
+          });
+          console.log(\`[PASS] \${event.data.name}\`);
+        }
       }
     } else if (event.type === "test:fail") {
       if (event.data.nesting === 0 && event.data.name) {
@@ -279,6 +285,8 @@ async function executeRun(pattern) {
           console.log(\`[LOAD_ERROR] \${loadMsg}\`);
           continue;
         }
+        const fk = event.data.file || "";
+        inFlightByFile.set(fk, Math.max(0, (inFlightByFile.get(fk) || 0) - 1));
         if (event.data.file) matchedFiles.add(event.data.file);
         localCases.push({
           name: event.data.name,
@@ -290,6 +298,29 @@ async function executeRun(pattern) {
       }
     }
   }
+
+  // Detect premature exit (e.g. process.exit(0)) where a test started and never finished
+  for (const [fk, remaining] of inFlightByFile.entries()) {
+    if (remaining > 0) {
+      const label = fk ? path.relative(process.cwd(), fk) : "test-file";
+      const msg = \`file:\${label}: process exited prematurely with \${remaining} unfinished test(s)\`;
+      loadErrorItems.push({ file: fk, message: msg });
+      console.log(\`[LOAD_ERROR] \${msg}\`);
+    }
+  }
+
+  // In unfiltered runs, every official test file must report at least one completed test
+  if (!pattern) {
+    for (const f of files) {
+      if (!matchedFiles.has(f) && !loadErrorItems.some((item) => item.file === f)) {
+        const label = path.relative(process.cwd(), f);
+        const msg = \`file:\${label}: exited without reporting any completed test cases\`;
+        loadErrorItems.push({ file: f, message: msg });
+        console.log(\`[LOAD_ERROR] \${msg}\`);
+      }
+    }
+  }
+
   return { localCases, loadErrorItems, matchedFiles };
 }
 
@@ -362,7 +393,7 @@ export function parseGoTestJsonOutput(stdout: string): {
   passed: number;
   total: number;
   cases: TestCaseResult[];
-  casePackages: Record<string, string>;
+  casePackages: Record<string, string[]>;
   loadErrors: string[];
   loadErrorItems: Array<{ pkg: string; message: string }>;
   cleanedStdout: string;
@@ -370,10 +401,21 @@ export function parseGoTestJsonOutput(stdout: string): {
   const outputByTest = new Map<string, string[]>();
   const packageBuildOutput = new Map<string, string[]>();
   const failedTestsByPackage = new Map<string, number>();
-  const casePackages: Record<string, string> = {};
-  const rawCases: TestCaseResult[] = [];
+  const casePackagesSet = new Map<string, Set<string>>();
+  const startedTests = new Map<string, { pkg: string; test: string }>();
+  const finishedTests = new Set<string>();
+  const rawCases: Array<TestCaseResult & { _pkg: string }> = [];
   const loadErrorItems: Array<{ pkg: string; message: string }> = [];
   const prettyLines: string[] = [];
+
+  const GO_PANIC_RE = /(?:^|\n)\s*(?:panic:|fatal error:)/;
+
+  const pushLoadError = (pkg: string, message: string) => {
+    if (!loadErrorItems.some((e) => e.pkg === pkg && e.message === message)) {
+      loadErrorItems.push({ pkg, message });
+      prettyLines.push(`[BUILD_ERROR] ${message}`);
+    }
+  };
 
   for (const rawLine of stdout.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -388,43 +430,70 @@ export function parseGoTestJsonOutput(stdout: string): {
         Elapsed?: number;
       };
       const pkgKey = evt.Package || evt.ImportPath || "";
+      const testKey = `${pkgKey}::${evt.Test ?? ""}`;
       if (evt.Action === "build-output" && evt.Output) {
         const arr = packageBuildOutput.get(pkgKey) ?? [];
         arr.push(evt.Output.trimEnd());
         packageBuildOutput.set(pkgKey, arr);
       } else if (evt.Action === "build-fail") {
         const detail = packageBuildOutput.get(pkgKey)?.join("\n") || "build failed";
-        const msg = `build:${pkgKey || "package"}: ${detail}`;
-        loadErrorItems.push({ pkg: pkgKey, message: msg });
-        prettyLines.push(`[BUILD_ERROR] ${pkgKey || "package"}: ${detail}`);
+        pushLoadError(pkgKey, `build:${pkgKey || "package"}: ${detail}`);
       } else if (!evt.Test && evt.Action === "output" && evt.Output && pkgKey) {
         const arr = packageBuildOutput.get(pkgKey) ?? [];
         arr.push(evt.Output.trimEnd());
         packageBuildOutput.set(pkgKey, arr);
+        if (GO_PANIC_RE.test(evt.Output)) {
+          pushLoadError(pkgKey, `panic:${pkgKey}: ${evt.Output.trim()}`);
+        }
       } else if (!evt.Test && evt.Action === "fail" && pkgKey) {
         const pkgFailedTests = failedTestsByPackage.get(pkgKey) ?? 0;
         const pkgLogs = (packageBuildOutput.get(pkgKey) ?? []).join("\n");
         // Package failed without any individual test failing -> build/setup failure or uncaught
         // runtime crash/panic/fatal error in a goroutine or TestMain.
         if (pkgFailedTests === 0) {
-          const msg = `pkg:${pkgKey}: ${pkgLogs || "package build, setup, or runtime crash"}`;
           if (!loadErrorItems.some((e) => e.pkg === pkgKey)) {
-            loadErrorItems.push({ pkg: pkgKey, message: msg });
-            prettyLines.push(`[BUILD_ERROR] ${msg}`);
+            pushLoadError(pkgKey, `pkg:${pkgKey}: ${pkgLogs || "package build, setup, or runtime crash"}`);
           }
         }
+      } else if (evt.Test && evt.Action === "run") {
+        startedTests.set(testKey, { pkg: pkgKey, test: evt.Test });
+        if (pkgKey) {
+          let pkgs = casePackagesSet.get(evt.Test);
+          if (!pkgs) {
+            pkgs = new Set();
+            casePackagesSet.set(evt.Test, pkgs);
+          }
+          pkgs.add(pkgKey);
+        }
       } else if (evt.Test && evt.Action === "output" && evt.Output) {
-        const arr = outputByTest.get(evt.Test) ?? [];
+        const arr = outputByTest.get(testKey) ?? [];
         arr.push(evt.Output.trimEnd());
-        outputByTest.set(evt.Test, arr);
+        outputByTest.set(testKey, arr);
+        if (GO_PANIC_RE.test(evt.Output)) {
+          pushLoadError(
+            pkgKey,
+            `panic:${pkgKey || "package"}: ${evt.Test} triggered unrecovered panic (${evt.Output.trim().slice(0, 160)})`
+          );
+        }
+      } else if (evt.Test && evt.Action === "skip") {
+        finishedTests.add(testKey);
       } else if (evt.Test && (evt.Action === "pass" || evt.Action === "fail")) {
+        finishedTests.add(testKey);
         const passed = evt.Action === "pass";
-        if (pkgKey) casePackages[evt.Test] = pkgKey;
+        if (pkgKey) {
+          let pkgs = casePackagesSet.get(evt.Test);
+          if (!pkgs) {
+            pkgs = new Set();
+            casePackagesSet.set(evt.Test, pkgs);
+          }
+          pkgs.add(pkgKey);
+        }
         if (!passed && pkgKey) {
           failedTestsByPackage.set(pkgKey, (failedTestsByPackage.get(pkgKey) ?? 0) + 1);
         }
-        const logs = outputByTest.get(evt.Test)?.join("\n");
+        const logs = outputByTest.get(testKey)?.join("\n");
         rawCases.push({
+          _pkg: pkgKey,
           name: evt.Test,
           passed,
           durationMs: typeof evt.Elapsed === "number" ? Math.round(evt.Elapsed * 1000) : undefined,
@@ -438,18 +507,38 @@ export function parseGoTestJsonOutput(stdout: string): {
     }
   }
 
-  // Filter out parent tests that have child subtests ONLY when the parent's outcome is
-  // explained by its children (keep an independently failed parent whose subtests all passed!).
-  const cases = rawCases.filter((c) => {
-    const children = rawCases.filter(
-      (other) => other.name !== c.name && other.name.startsWith(`${c.name}/`)
-    );
-    if (children.length === 0) return true;
-    if (!c.passed && children.every((ch) => ch.passed)) {
-      return true;
+  // Detect premature exit (e.g. os.Exit(0) / syscall.Exit(0) / crash) where a test started and never finished
+  for (const [key, info] of startedTests.entries()) {
+    if (!finishedTests.has(key)) {
+      pushLoadError(
+        info.pkg,
+        `crash:${info.pkg || "package"}: test "${info.test}" started but did not complete (premature exit or crash)`
+      );
     }
-    return false;
-  });
+  }
+
+  // Filter out parent tests that have child subtests within the SAME package ONLY when the
+  // parent's outcome is explained by its children (keep an independently failed parent whose subtests all passed!).
+  const cases: TestCaseResult[] = rawCases
+    .filter((c) => {
+      const children = rawCases.filter(
+        (other) =>
+          other._pkg === c._pkg &&
+          other.name !== c.name &&
+          other.name.startsWith(`${c.name}/`)
+      );
+      if (children.length === 0) return true;
+      if (!c.passed && children.every((ch) => ch.passed)) {
+        return true;
+      }
+      return false;
+    })
+    .map(({ _pkg: _ignored, ...rest }) => rest);
+
+  const casePackages: Record<string, string[]> = {};
+  for (const [testName, pkgs] of casePackagesSet.entries()) {
+    casePackages[testName] = Array.from(pkgs);
+  }
 
   const passed = cases.filter((c) => c.passed).length;
   return {

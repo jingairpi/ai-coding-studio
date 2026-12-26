@@ -673,11 +673,13 @@ export async function executeInK8sPod(params: {
     if (params.language === "go") {
       const parsed = parseGoTestJsonOutput(rawLogs);
       const exactGoHit = !params.safeFilter || parsed.cases.some((c) => c.name === params.safeFilter);
-      const matchedGoPkg = params.safeFilter ? parsed.casePackages[params.safeFilter] : undefined;
+      const matchedGoPkgs = new Set(
+        params.safeFilter ? parsed.casePackages[params.safeFilter] ?? [] : []
+      );
       const effectiveGoLoadErrors =
         params.safeFilter && parsed.total > 0 && exactGoHit
           ? parsed.loadErrorItems
-              .filter((e) => !e.pkg || !matchedGoPkg || e.pkg === matchedGoPkg)
+              .filter((e) => !e.pkg || matchedGoPkgs.size === 0 || matchedGoPkgs.has(e.pkg))
               .map((e) => e.message)
           : parsed.loadErrors;
       const hasGoLoadErrors = effectiveGoLoadErrors.length > 0;

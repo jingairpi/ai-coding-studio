@@ -513,4 +513,24 @@ describe("packages/ai — crypto, zero-leakage prompt, streaming errors, and gro
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("compacts full conversation history above 70% threshold without silently dropping early constraints", () => {
+    const history = Array.from({ length: 14 }, (_, i) => ({
+      role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+      content: `turn ${i} ${i === 0 ? "preserve the wire protocol" : ""} ${"x".repeat(3400)}`,
+    }));
+    const built = buildCodingPrompt({
+      problemTitle: "Protocol",
+      problemDescriptionMd: "Desc",
+      language: "typescript",
+      systemPrompt: "Be helpful.",
+      maxContextTokens: 16_000,
+      history,
+      userMessage: "What next?",
+    });
+    expect(built.compactedHistory).toBe(true);
+    // 1 compacted summary message + 4 tail messages + 1 new user message = 6
+    expect(built.messages).toHaveLength(6);
+    expect(built.messages[0].content).toContain("preserve the wire protocol");
+  });
 });

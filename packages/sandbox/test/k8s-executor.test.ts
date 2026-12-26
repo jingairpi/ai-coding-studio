@@ -548,4 +548,50 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       await mock.close();
     }
   });
+
+  it("reports ERROR for filtered duplicate Go test name when either matched package crashes regardless of event order", async () => {
+    const pkgAEvents = [
+      '{"Action":"run","Package":"example/a","Test":"TestOK"}',
+      '{"Action":"pass","Package":"example/a","Test":"TestOK","Elapsed":0.01}',
+      '{"Action":"fail","Package":"example/a","Elapsed":0.02}',
+    ];
+    const pkgBEvents = [
+      '{"Action":"run","Package":"example/b","Test":"TestOK"}',
+      '{"Action":"pass","Package":"example/b","Test":"TestOK","Elapsed":0.01}',
+      '{"Action":"pass","Package":"example/b","Elapsed":0.02}',
+    ];
+
+    for (const [label, lines] of [
+      ["A then B", [...pkgAEvents, ...pkgBEvents]],
+      ["B then A", [...pkgBEvents, ...pkgAEvents]],
+    ] as const) {
+      const mock = await startMockK8sServer({
+        onPodGet: () => ({
+          body: {
+            status: {
+              phase: "Failed",
+              containerStatuses: [{ state: { terminated: { exitCode: 1 } } }],
+            },
+          },
+        }),
+        onPodLogs: () => ({ body: lines.join("\n") }),
+      });
+      try {
+        process.env.K8S_API_URL = mock.apiUrl;
+        const res = await executeInSandbox({
+          language: "go",
+          mode: "k8s",
+          testNameFilter: "TestOK",
+          workspaceFiles: [
+            { path: "go.mod", content: "module example/dup\n\ngo 1.22\n", readOnly: true },
+            { path: "main.go", content: "package dup\n", readOnly: false },
+          ],
+          testFiles: [{ path: "main_test.go", content: "package dup\n", readOnly: true }],
+        });
+        expect(res.status, label).toBe("ERROR");
+      } finally {
+        await mock.close();
+      }
+    }
+  });
 });

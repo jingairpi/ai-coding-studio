@@ -707,6 +707,11 @@ export async function runEvaluationPipeline(
       .catch(() => undefined);
   }, EVAL_LEASE_RENEW_MS);
 
+  let computedMetrics: DeterministicMetrics | null = null;
+  let unrecordedEvalIn = 0;
+  let unrecordedEvalOut = 0;
+  let unrecordedEvalCost = 0;
+
   try {
     await appendTimelineEvent({
       sessionId,
@@ -983,6 +988,7 @@ export async function runEvaluationPipeline(
       largePasteCount,
       tabBlurCount,
     };
+    computedMetrics = metrics;
 
     const allRuns = [
       ...frozenPracticeRuns,
@@ -1017,22 +1023,27 @@ export async function runEvaluationPipeline(
         })),
         runs: allRuns,
         onUsage: async ({ inputTokens, outputTokens, estimatedCostUsd }) => {
-          // Record every billable evaluator LLM call immediately (even if schema validation fails)
-          await prisma.interviewSession
-            .update({
+          // Record every billable evaluator LLM call immediately (even if schema validation fails);
+          // if a transient DB error occurs, buffer the delta so the final commit transaction flushes it.
+          try {
+            await prisma.interviewSession.update({
               where: { id: sessionId },
               data: {
                 totalEvaluatorInputTokens: { increment: inputTokens },
                 totalEvaluatorOutputTokens: { increment: outputTokens },
                 totalEvaluatorCostUsd: { increment: estimatedCostUsd },
               },
-            })
-            .catch(() => undefined);
+            });
+          } catch {
+            unrecordedEvalIn += inputTokens;
+            unrecordedEvalOut += outputTokens;
+            unrecordedEvalCost += estimatedCostUsd;
+          }
         },
       }
     );
 
-    // Atomic epoch-guarded transaction: update status AND persist report together.
+    // Atomic epoch-guarded transaction: update status, flush any buffered evaluator spend, AND persist report together.
     const committed = await prisma.$transaction(async (tx) => {
       const finalized = await tx.interviewSession.updateMany({
         where: { id: sessionId, status: "EVALUATING", evaluationEpoch },
@@ -1040,6 +1051,15 @@ export async function runEvaluationPipeline(
           status: "REVIEWED",
           completedAt: new Date(),
           evaluationLeaseUntil: null,
+          ...(unrecordedEvalIn > 0
+            ? { totalEvaluatorInputTokens: { increment: unrecordedEvalIn } }
+            : {}),
+          ...(unrecordedEvalOut > 0
+            ? { totalEvaluatorOutputTokens: { increment: unrecordedEvalOut } }
+            : {}),
+          ...(unrecordedEvalCost > 0
+            ? { totalEvaluatorCostUsd: { increment: unrecordedEvalCost } }
+            : {}),
         },
       });
       if (finalized.count === 0) return false;
@@ -1100,10 +1120,23 @@ export async function runEvaluationPipeline(
     const failedCommitted = await prisma.$transaction(async (tx) => {
       const failedUpdate = await tx.interviewSession.updateMany({
         where: { id: sessionId, status: "EVALUATING", evaluationEpoch },
-        data: { status: "EVALUATION_FAILED", evaluationLeaseUntil: null },
+        data: {
+          status: "EVALUATION_FAILED",
+          evaluationLeaseUntil: null,
+          ...(unrecordedEvalIn > 0
+            ? { totalEvaluatorInputTokens: { increment: unrecordedEvalIn } }
+            : {}),
+          ...(unrecordedEvalOut > 0
+            ? { totalEvaluatorOutputTokens: { increment: unrecordedEvalOut } }
+            : {}),
+          ...(unrecordedEvalCost > 0
+            ? { totalEvaluatorCostUsd: { increment: unrecordedEvalCost } }
+            : {}),
+        },
       });
       if (failedUpdate.count === 0) return false;
       const session = await tx.interviewSession.findUnique({ where: { id: sessionId } });
+      const preservedMetricsJson = computedMetrics ? JSON.stringify(computedMetrics) : "{}";
       if (session) {
         await tx.evaluationReport.upsert({
           where: { sessionId },
@@ -1111,7 +1144,7 @@ export async function runEvaluationPipeline(
             evaluationEpoch,
             status: "FAILED",
             errorMessage: message,
-            deterministicMetricsJson: "{}",
+            deterministicMetricsJson: preservedMetricsJson,
             aiDimensionScoresJson: "[]",
             aiWeightedScore: null,
             aiSummary: "",
@@ -1131,7 +1164,7 @@ export async function runEvaluationPipeline(
             evaluatorModelId: session.evaluatorModelId,
             status: "FAILED",
             errorMessage: message,
-            deterministicMetricsJson: "{}",
+            deterministicMetricsJson: preservedMetricsJson,
             aiDimensionScoresJson: "[]",
             aiWeightedScore: null,
             aiSummary: "",

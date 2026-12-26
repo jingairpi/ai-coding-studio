@@ -70,14 +70,13 @@ function compactHistoryIfNeeded(
   history: CodingChatHistoryItem[],
   maxContextTokens: number
 ): { messages: CodingChatHistoryItem[]; compacted: boolean } {
-  const recent = history.slice(-12);
-  const totalTokens = recent.reduce((acc, m) => acc + estimateTokensRough(m.content), 0);
+  const totalTokens = history.reduce((acc, m) => acc + estimateTokensRough(m.content), 0);
   const threshold = Math.max(2000, Math.floor(maxContextTokens * 0.7));
-  if (totalTokens <= threshold || recent.length <= 4) {
-    return { messages: recent, compacted: false };
+  if ((totalTokens <= threshold && history.length <= 12) || history.length <= 4) {
+    return { messages: history, compacted: false };
   }
-  const older = recent.slice(0, -4);
-  const keptTail = recent.slice(-4);
+  const older = history.slice(0, -4);
+  const keptTail = history.slice(-4);
   const summaryLines = older.map(
     (m, i) => `- Turn ${i + 1} (${m.role}): ${m.content.replace(/\s+/g, " ").slice(0, 180)}`
   );

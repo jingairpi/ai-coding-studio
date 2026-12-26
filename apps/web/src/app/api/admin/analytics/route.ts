@@ -196,7 +196,12 @@ export async function GET(req: Request) {
           (iEntry.decisionCounts[s.evaluation.decision] ?? 0) + 1;
         if (HIRE_DECISIONS.has(s.evaluation.decision)) iEntry.hireCount += 1;
       }
-      if (hasCompletedAi) {
+      // Deterministic sandbox metrics (hidden pass rate, duration) are independent of whether
+      // the LLM rubric evaluator succeeded or the session was completed via manual decision.
+      if (
+        s.evaluation.deterministicMetricsJson &&
+        s.evaluation.deterministicMetricsJson !== "{}"
+      ) {
         try {
           const metrics = parseJsonWithSchema(
             s.evaluation.deterministicMetricsJson,

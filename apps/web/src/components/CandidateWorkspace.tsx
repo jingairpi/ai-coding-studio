@@ -273,13 +273,14 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     };
   }, [inviteToken, hydrate]);
 
-  // Replay any in-flight AI stream after a reload
+  // Replay any in-flight AI stream (or just-committed reply) after a reload
   useEffect(() => {
     if (!session || session.status !== "ACTIVE") return;
     let active = true;
+    const afterSeq = session.aiMessages.reduce((max, m) => Math.max(max, m.seq), 0);
     async function checkReplay() {
       try {
-        const res = await fetch("/api/candidate/chat?replay=1", {
+        const res = await fetch(`/api/candidate/chat?replay=1&afterSeq=${afterSeq}`, {
           headers: { Accept: "text/event-stream" },
         });
         if (!active || res.status === 204 || !res.ok || !res.body) return;
@@ -661,7 +662,8 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     } catch {
       // Attempt automatic same-page stream reconnect via replay endpoint before surfacing error
       try {
-        const replayRes = await fetch("/api/candidate/chat?replay=1");
+        const afterSeq = (session?.aiMessages ?? []).reduce((m, x) => Math.max(m, x.seq), 0);
+        const replayRes = await fetch(`/api/candidate/chat?replay=1&afterSeq=${afterSeq}`);
         if (replayRes.status === 200 && replayRes.body) {
           setStreamingText("");
           await consumeSseChatStream(replayRes.body);
