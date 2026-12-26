@@ -188,7 +188,7 @@ Dependencies are strictly acyclic: `apps/web -> packages/{ai, sandbox, shared}` 
 - **Cascading Session Artifacts** (`onDelete: Cascade`):
   - `WorkspaceFile`: `UNIQUE(sessionId, path)`
   - `WorkspaceSnapshot`: `INDEX(sessionId, seq)`, `trigger` (`INIT` | `PERIODIC` | `RUN` | `AI_APPLY` | `SUBMIT`)
-  - `AiMessage`: `INDEX(sessionId, seq)`, `UNIQUE(sessionId, clientRequestId)` for O(1) idempotency and reload replay lookups, tracks `planMode`, `appliedCount`, `hunksKept`, `hunksUndone`, token/cost metrics
+  - `AiMessage`: `INDEX(sessionId, seq)`, `INDEX(sessionId, clientRequestId)` for indexed idempotency and reload replay lookups (with backward-compatible `contextMetaJson` fallback for legacy NULL rows), tracks `planMode`, `appliedCount`, `hunksKept`, `hunksUndone`, token/cost metrics
   - `ExecutionRun`: `INDEX(sessionId, seq)`, tracks `evaluationEpoch`, `kind` (`VISIBLE` | `VISIBLE_EVAL` | `HIDDEN_EVAL`), `sandboxMode` (`K8S_POD` | `DOCKER` | `LOCAL_FALLBACK`), `status`, `passedCount`, `totalCount`, `testCasesJson`
   - `TimelineEvent`: `UNIQUE(sessionId, seq)`, `INDEX(sessionId, seq)`
   - `InterviewerNote`: `INDEX(sessionId, createdAt)`, references `authorId`

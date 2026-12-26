@@ -196,7 +196,7 @@ model AiMessage {
 
   session InterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
 
-  @@unique([sessionId, clientRequestId])
+  @@index([sessionId, clientRequestId])
   @@index([sessionId, seq])
 }
 

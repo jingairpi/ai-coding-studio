@@ -24,7 +24,7 @@ COPY scripts scripts
 # and bundle single-source sync-exercises.ts -> sync-exercises.mjs (zero tsx needed in runner)
 RUN node scripts/prisma-prepare.mjs && \
     npm run build -w @ais/web && \
-    npx esbuild scripts/sync-exercises.ts --bundle --platform=node --format=esm --external:@prisma/client --outfile=scripts/sync-exercises.mjs
+    npx --no-install esbuild scripts/sync-exercises.ts --bundle --platform=node --format=esm --external:@prisma/client --outfile=scripts/sync-exercises.mjs
 
 # Install self-contained Prisma CLI with full transitive dependencies for db-init / migrations
 RUN mkdir -p /opt/prisma-cli && \

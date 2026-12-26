@@ -58,21 +58,26 @@ export function toMessageDto(row: AiMessageRow, includeClientRequestId: boolean)
 }
 
 /**
- * O(1) lookup via the `@@unique([sessionId, clientRequestId])` database index
- * (replacing full-session `findMany` + `JSON.parse` scans).
+ * Indexed lookup via `@@index([sessionId, clientRequestId])`, with backward-compatible
+ * fallback to legacy rows where `clientRequestId` is NULL and the ID lives only in
+ * `contextMetaJson` (preserves idempotency and replay across rolling upgrades).
  */
 export async function findUserMessageByClientRequestId(
   tx: { aiMessage: typeof prisma.aiMessage },
   sessionId: string,
   clientRequestId: string
 ): Promise<AiMessageRow | null> {
-  const indexed = await tx.aiMessage.findUnique({
-    where: {
-      sessionId_clientRequestId: { sessionId, clientRequestId },
-    },
+  const indexed = await tx.aiMessage.findFirst({
+    where: { sessionId, clientRequestId, role: "USER" },
+    orderBy: { seq: "desc" },
   });
-  if (indexed && indexed.role === "USER") return indexed;
-  return null;
+  if (indexed) return indexed;
+
+  const legacyUsers = await tx.aiMessage.findMany({
+    where: { sessionId, role: "USER", clientRequestId: null },
+    orderBy: { seq: "desc" },
+  });
+  return legacyUsers.find((r) => extractClientRequestId(r) === clientRequestId) ?? null;
 }
 
 /**

@@ -20,6 +20,7 @@
     "typecheck": "npm run typecheck -w @ais/shared && npm run typecheck -w @ais/sandbox && npm run typecheck -w @ais/ai && npm run typecheck -w @ais/web"
   },
   "devDependencies": {
+    "esbuild": "^0.28.2",
     "typescript": "^5.8.3",
     "vitest": "^3.1.3"
   }

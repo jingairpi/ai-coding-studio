@@ -47,27 +47,24 @@ const { mockState, mockTx, claimChatTurnLeaseMock } = vi.hoisted(() => {
       findUnique: vi.fn(async () => state.session),
     },
     aiMessage: {
-      findUnique: vi.fn(async (args?: {
-        where?: { sessionId_clientRequestId?: { sessionId: string; clientRequestId: string } };
-      }) => {
-        const key = args?.where?.sessionId_clientRequestId;
-        if (!key) return null;
-        return (
-          state.messages.find(
-            (r) => r.sessionId === key.sessionId && r.clientRequestId === key.clientRequestId
-          ) ?? null
-        );
-      }),
       findFirst: vi.fn(async (args?: {
         where?: {
+          sessionId?: string;
           role?: string;
+          clientRequestId?: string | null;
           seq?: { gt?: number; lt?: number };
         };
         orderBy?: { seq?: "asc" | "desc" };
       }) => {
         let rows = [...state.messages];
+        if (args?.where?.sessionId) {
+          rows = rows.filter((r) => r.sessionId === args.where!.sessionId);
+        }
         if (args?.where?.role) {
           rows = rows.filter((r) => r.role === args.where!.role);
+        }
+        if (args?.where && "clientRequestId" in args.where) {
+          rows = rows.filter((r) => r.clientRequestId === args.where!.clientRequestId);
         }
         if (typeof args?.where?.seq?.gt === "number") {
           rows = rows.filter((r) => r.seq > args.where!.seq!.gt!);
@@ -81,13 +78,19 @@ const { mockState, mockTx, claimChatTurnLeaseMock } = vi.hoisted(() => {
         return rows[0] ?? null;
       }),
       findMany: vi.fn(async (args?: {
-        where?: { role?: string };
+        where?: { sessionId?: string; role?: string; clientRequestId?: string | null };
         orderBy?: { seq?: "asc" | "desc" };
         take?: number;
       }) => {
         let rows = [...state.messages];
+        if (args?.where?.sessionId) {
+          rows = rows.filter((r) => r.sessionId === args.where!.sessionId);
+        }
         if (args?.where?.role) {
           rows = rows.filter((r) => r.role === args.where!.role);
+        }
+        if (args?.where && "clientRequestId" in args.where) {
+          rows = rows.filter((r) => r.clientRequestId === args.where!.clientRequestId);
         }
         rows.sort((a, b) =>
           args?.orderBy?.seq === "asc" ? a.seq - b.seq : b.seq - a.seq
@@ -781,6 +784,74 @@ describe("apps/web — GET /api/candidate/chat?replay=1 route behavior", () => {
     expect(doneEvt).toBeTruthy();
     expect((doneEvt!.data.assistantMessage as { content: string }).content).toBe(
       "Generic reload done after handoff"
+    );
+  });
+
+  it("replays a completed legacy turn whose clientRequestId exists only in contextMetaJson (column NULL)", async () => {
+    mockState.session = {
+      id: mockState.sessionId,
+      activeChatTurnToken: null,
+      activeChatTurnExpiresAt: null,
+      aiPolicySnapshotJson: makeAiPolicyJson(),
+      aiTurnsUsed: 1,
+      aiTokensUsed: 100,
+    };
+    const legacyUser: MockMsgRow = {
+      ...makeMsg(1, "USER", "Legacy prompt", "req-legacy-get-1"),
+      clientRequestId: null,
+    };
+    mockState.messages = [legacyUser, makeMsg(2, "ASSISTANT", "Legacy completed reply")];
+
+    const res = await chatReplayGET(
+      new Request(
+        "http://localhost/api/candidate/chat?replay=1&afterSeq=0&clientRequestId=req-legacy-get-1"
+      )
+    );
+    expect(res.status).toBe(200);
+    const events = await readSseEvents(res);
+    const doneEvt = events.find((e) => e.event === "done");
+    expect(doneEvt).toBeTruthy();
+    expect((doneEvt!.data.assistantMessage as { content: string }).content).toBe(
+      "Legacy completed reply"
+    );
+  });
+
+  it("replays duplicate POST idempotently at maxTurns when legacy USER row has NULL clientRequestId column", async () => {
+    mockState.session = {
+      id: mockState.sessionId,
+      activeChatTurnToken: null,
+      activeChatTurnExpiresAt: null,
+      aiPolicySnapshotJson: JSON.stringify({
+        systemPrompt: "Help candidate.",
+        maxTurns: 1,
+        maxTokens: 20_000,
+        allowFileContext: true,
+      }),
+      aiTurnsUsed: 1,
+      aiTokensUsed: 120,
+    };
+    const legacyUser: MockMsgRow = {
+      ...makeMsg(1, "USER", "Legacy prompt at maxTurns", "req-legacy-post-1"),
+      clientRequestId: null,
+    };
+    mockState.messages = [legacyUser, makeMsg(2, "ASSISTANT", "Original legacy reply")];
+
+    const res = await chatPOST(
+      new Request("http://localhost/api/candidate/chat?stream=1", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        body: JSON.stringify({
+          message: "Legacy prompt at maxTurns",
+          clientRequestId: "req-legacy-post-1",
+        }),
+      })
+    );
+    expect(res.status).toBe(200);
+    const events = await readSseEvents(res);
+    const doneEvt = events.find((e) => e.event === "done");
+    expect(doneEvt).toBeTruthy();
+    expect((doneEvt!.data.assistantMessage as { content: string }).content).toBe(
+      "Original legacy reply"
     );
   });
 });

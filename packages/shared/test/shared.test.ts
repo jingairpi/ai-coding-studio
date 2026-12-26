@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  computeExerciseHash,
+  hashExistingDbProblem,
   loadExerciseFromFolder,
   loadRubricTemplates,
 } from "../../../scripts/exercise-loader.ts";
@@ -26,6 +28,7 @@ import {
   resolveRubricFromTemplate,
   revertDiffHunk,
   RubricSchema,
+  RubricTemplateSchema,
   sanitizeTestNameFilter,
   sanitizeWorkspacePath,
   SubmitDecisionSchema,
@@ -677,5 +680,106 @@ describe("packages/shared — workspace diff", () => {
     } finally {
       await fs.rm(tmpBase, { recursive: true, force: true });
     }
+  });
+
+  it("rejects whitespace-only rubric names, descriptions, and anchors across schemas and templates", () => {
+    const validDim = {
+      key: "correctness",
+      name: "Correctness",
+      description: "Passes tests",
+      weight: 100,
+      anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+    };
+    expect(() => RubricSchema.parse([validDim])).not.toThrow();
+    expect(() => RubricSchema.parse([{ ...validDim, name: "   " }])).toThrow();
+    expect(() => RubricSchema.parse([{ ...validDim, description: "\t\n " }])).toThrow();
+    expect(() =>
+      RubricSchema.parse([{ ...validDim, anchors: { ...validDim.anchors, "2": "  " } }])
+    ).toThrow();
+    expect(() =>
+      RubricTemplateSchema.parse({
+        id: "blank-anchor-tpl",
+        name: "Template",
+        dimensions: [{ ...validDim, anchors: { ...validDim.anchors, "4": "   " } }],
+      })
+    ).toThrow();
+  });
+
+  it("rejects non-string manifest slug/language and detects non-canonical persisted DB drift", async () => {
+    const repoRoot = path.resolve(process.cwd(), "../..");
+    const exercisesDir = path.join(repoRoot, "exercises");
+    const templates = await loadRubricTemplates(exercisesDir);
+    const srcFixture = path.join(exercisesDir, "gpu-billing-engine");
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "ais-loader-strict-"));
+    try {
+      for (const mutation of [
+        { label: "num-slug", patch: { slug: 42 } },
+        { label: "bool-slug", patch: { slug: true } },
+        { label: "arr-slug", patch: { slug: ["gpu-billing-engine"] } },
+        { label: "arr-lang", patch: { language: ["typescript"] } },
+      ]) {
+        const copyDir = path.join(tmpBase, mutation.label);
+        await fs.cp(srcFixture, copyDir, { recursive: true });
+        const manifestPath = path.join(copyDir, "exercise.json");
+        const manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+        Object.assign(manifest, mutation.patch);
+        await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
+        await expect(loadExerciseFromFolder(copyDir, templates)).rejects.toThrow();
+      }
+    } finally {
+      await fs.rm(tmpBase, { recursive: true, force: true });
+    }
+
+    // Verify hashExistingDbProblem hashes actual stored payload (not auto-normalized copy)
+    const canonical = await loadExerciseFromFolder(srcFixture, templates);
+    const canonicalHash = computeExerciseHash(canonical);
+    const baseRow = {
+      slug: canonical.slug,
+      title: canonical.title,
+      descriptionMd: canonical.descriptionMd,
+      assistantContext: canonical.assistantContext,
+      language: canonical.language,
+      difficulty: canonical.difficulty,
+      defaultDurationMin: canonical.defaultDurationMin,
+      starterFilesJson: JSON.stringify(canonical.starterFiles),
+      visibleTestsJson: JSON.stringify(canonical.visibleTests),
+      hiddenTestsJson: JSON.stringify(canonical.hiddenTests),
+      hiddenPhasesJson: JSON.stringify(canonical.hiddenPhases),
+      rubricJson: JSON.stringify(canonical.rubric),
+      defaultSystemPrompt: canonical.defaultSystemPrompt,
+      defaultMaxAiTurns: canonical.defaultMaxAiTurns,
+      defaultMaxAiTokens: canonical.defaultMaxAiTokens,
+    };
+    expect(hashExistingDbProblem(baseRow)).toBe(canonicalHash);
+
+    // 1. Starter path with trailing whitespace must NOT hash equal to canonical
+    const driftedStarter = canonical.starterFiles.map((f, i) =>
+      i === 0 ? { ...f, path: `${f.path} ` } : f
+    );
+    expect(
+      hashExistingDbProblem({ ...baseRow, starterFilesJson: JSON.stringify(driftedStarter) })
+    ).not.toBe(canonicalHash);
+
+    // 2. Visible test with readOnly: false must NOT hash equal to canonical
+    const driftedVisibleReadOnly = canonical.visibleTests.map((f, i) =>
+      i === 0 ? { ...f, readOnly: false } : f
+    );
+    expect(
+      hashExistingDbProblem({
+        ...baseRow,
+        visibleTestsJson: JSON.stringify(driftedVisibleReadOnly),
+      })
+    ).not.toBe(canonicalHash);
+
+    // 3. Visible test with unexpected phaseId must NOT hash equal to canonical
+    const driftedVisiblePhase = canonical.visibleTests.map((f, i) =>
+      i === 0 ? { ...f, phaseId: "phase-2" } : f
+    );
+    expect(
+      hashExistingDbProblem({
+        ...baseRow,
+        visibleTestsJson: JSON.stringify(driftedVisiblePhase),
+      })
+    ).not.toBe(canonicalHash);
   });
 });

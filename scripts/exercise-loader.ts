@@ -8,6 +8,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import {
   canonicalizeExerciseForHash,
+  ExercisePackageSchema,
+  LanguageSchema,
   normalizeAndValidateExercise,
   resolveRubricFromTemplate,
   RubricSchema,
@@ -30,6 +32,54 @@ export function computeExerciseHash(
   ex: Parameters<typeof canonicalizeExerciseForHash>[0]
 ): string {
   return crypto.createHash("sha256").update(canonicalizeExerciseForHash(ex)).digest("hex");
+}
+
+export interface PersistedProblemHashRow {
+  slug: string;
+  title: string;
+  descriptionMd: string;
+  assistantContext: string;
+  language: string;
+  difficulty: string;
+  defaultDurationMin: number;
+  starterFilesJson: string;
+  visibleTestsJson: string;
+  hiddenTestsJson: string;
+  hiddenPhasesJson: string;
+  rubricJson: string;
+  defaultSystemPrompt: string;
+  defaultMaxAiTurns: number;
+  defaultMaxAiTokens: number;
+}
+
+/**
+ * Validates a persisted DB Problem row and hashes its actual stored representation
+ * (not an auto-normalized copy) so non-canonical drift is detected and repaired on sync/seed.
+ */
+export function hashExistingDbProblem(row: PersistedProblemHashRow): string | null {
+  try {
+    const existing = {
+      slug: row.slug,
+      title: row.title,
+      descriptionMd: row.descriptionMd,
+      assistantContext: row.assistantContext,
+      language: row.language as NormalizedExercise["language"],
+      difficulty: row.difficulty as NormalizedExercise["difficulty"],
+      defaultDurationMin: row.defaultDurationMin,
+      starterFiles: JSON.parse(row.starterFilesJson),
+      visibleTests: JSON.parse(row.visibleTestsJson),
+      hiddenTests: JSON.parse(row.hiddenTestsJson),
+      hiddenPhases: JSON.parse(row.hiddenPhasesJson),
+      rubric: JSON.parse(row.rubricJson),
+      defaultSystemPrompt: row.defaultSystemPrompt,
+      defaultMaxAiTurns: row.defaultMaxAiTurns,
+      defaultMaxAiTokens: row.defaultMaxAiTokens,
+    };
+    normalizeAndValidateExercise(existing);
+    return computeExerciseHash(existing);
+  } catch {
+    return null;
+  }
 }
 
 async function readFilesRecursive(
@@ -152,8 +202,8 @@ export async function loadExerciseFromFolder(
   const descriptionMd = await fs.readFile(path.join(folder, "description.md"), "utf8");
   const rubric = await resolveRubric(manifest, folder, templates);
 
-  const slug = String(manifest.slug ?? "");
-  const language = String(manifest.language ?? "");
+  const slug = ExercisePackageSchema.shape.slug.parse(manifest.slug);
+  const language = LanguageSchema.parse(manifest.language);
   const readOnlyList = Array.isArray(manifest.readOnlyFiles)
     ? (manifest.readOnlyFiles as string[])
     : ["README.md"];
@@ -281,7 +331,7 @@ export async function loadExerciseFromFolder(
     title: manifest.title as string,
     descriptionMd,
     assistantContext: (manifest.assistantContext as string) || "",
-    language: language as NormalizedExercise["language"],
+    language,
     difficulty: (manifest.difficulty as NormalizedExercise["difficulty"]) || "MEDIUM",
     defaultDurationMin: (manifest.defaultDurationMin as number) ?? 45,
     starterFiles,

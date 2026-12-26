@@ -80,17 +80,23 @@ export const CodeFileSchema = z.object({
 });
 export type CodeFile = z.infer<typeof CodeFileSchema>;
 
+const nonBlank = (value: string) => value.trim().length > 0;
+
 export const RubricDimensionSchema = z.object({
   key: z.string().min(1).max(64).regex(/^[a-z0-9_]+$/),
-  name: z.string().min(1).max(120),
-  description: z.string().min(1).max(500),
+  name: z.string().min(1).max(120).refine(nonBlank, "Rubric dimension name must not be blank"),
+  description: z
+    .string()
+    .min(1)
+    .max(500)
+    .refine(nonBlank, "Rubric dimension description must not be blank"),
   weight: z.number().positive().max(100),
   phaseId: z.string().min(1).max(64).optional(),
   anchors: z.object({
-    "1": z.string().min(1),
-    "2": z.string().min(1),
-    "3": z.string().min(1),
-    "4": z.string().min(1),
+    "1": z.string().min(1).refine(nonBlank, "Rubric anchor 1 must not be blank"),
+    "2": z.string().min(1).refine(nonBlank, "Rubric anchor 2 must not be blank"),
+    "3": z.string().min(1).refine(nonBlank, "Rubric anchor 3 must not be blank"),
+    "4": z.string().min(1).refine(nonBlank, "Rubric anchor 4 must not be blank"),
   }),
 });
 export type RubricDimension = z.infer<typeof RubricDimensionSchema>;

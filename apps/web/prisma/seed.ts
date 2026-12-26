@@ -5,8 +5,8 @@ import { PrismaClient } from "@prisma/client";
 import { encryptSecret } from "@ais/ai";
 import {
   computeExerciseHash,
+  hashExistingDbProblem,
   loadAllExercises,
-  validateNormalizedExercise,
 } from "../../../scripts/exercise-loader.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -184,30 +184,7 @@ async function main() {
       continue;
     }
 
-    let existingHash: string | null = null;
-    try {
-      const existingPayload = {
-        slug: existing.slug,
-        title: existing.title,
-        descriptionMd: existing.descriptionMd,
-        assistantContext: existing.assistantContext,
-        language: existing.language,
-        difficulty: existing.difficulty,
-        defaultDurationMin: existing.defaultDurationMin,
-        starterFiles: JSON.parse(existing.starterFilesJson),
-        visibleTests: JSON.parse(existing.visibleTestsJson),
-        hiddenTests: JSON.parse(existing.hiddenTestsJson),
-        hiddenPhases: JSON.parse(existing.hiddenPhasesJson),
-        rubric: JSON.parse(existing.rubricJson),
-        defaultSystemPrompt: existing.defaultSystemPrompt,
-        defaultMaxAiTurns: existing.defaultMaxAiTurns,
-        defaultMaxAiTokens: existing.defaultMaxAiTokens,
-      };
-      validateNormalizedExercise(existingPayload);
-      existingHash = computeExerciseHash(existingPayload);
-    } catch {
-      existingHash = null;
-    }
+    const existingHash = hashExistingDbProblem(existing);
     if (existingHash !== incomingHash) {
       await prisma.problem.update({
         where: { slug: ex.slug },

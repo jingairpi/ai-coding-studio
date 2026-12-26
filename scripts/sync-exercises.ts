@@ -5,14 +5,19 @@
  * single-file `scripts/sync-exercises.mjs` bundle during production Docker image builds.
  *
  * Usage:
- *   npm run exercises:sync [-- --dir ./exercises] [--dry-run]
+ *   npm run exercises:sync -- --dry-run
+ *   npm run exercises:sync -- --dir ./exercises --dry-run
+ *   npm run exercises:sync -- --dir ./exercises
  */
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PrismaClient } from "@prisma/client";
-import { normalizeAndValidateExercise } from "@ais/shared";
-import { computeExerciseHash, loadAllExercises } from "./exercise-loader.ts";
+import {
+  computeExerciseHash,
+  hashExistingDbProblem,
+  loadAllExercises,
+} from "./exercise-loader.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -42,47 +47,6 @@ function parseArgs(argv: string[]) {
     }
   }
   return { exercisesDir, dryRun };
-}
-
-function hashExistingDbProblem(row: {
-  slug: string;
-  title: string;
-  descriptionMd: string;
-  assistantContext: string;
-  language: string;
-  difficulty: string;
-  defaultDurationMin: number;
-  starterFilesJson: string;
-  visibleTestsJson: string;
-  hiddenTestsJson: string;
-  hiddenPhasesJson: string;
-  rubricJson: string;
-  defaultSystemPrompt: string;
-  defaultMaxAiTurns: number;
-  defaultMaxAiTokens: number;
-}): string | null {
-  try {
-    const existing = normalizeAndValidateExercise({
-      slug: row.slug,
-      title: row.title,
-      descriptionMd: row.descriptionMd,
-      assistantContext: row.assistantContext,
-      language: row.language as "python" | "typescript" | "go",
-      difficulty: row.difficulty as "EASY" | "MEDIUM" | "HARD",
-      defaultDurationMin: row.defaultDurationMin,
-      starterFiles: JSON.parse(row.starterFilesJson),
-      visibleTests: JSON.parse(row.visibleTestsJson),
-      hiddenTests: JSON.parse(row.hiddenTestsJson),
-      hiddenPhases: JSON.parse(row.hiddenPhasesJson),
-      rubric: JSON.parse(row.rubricJson),
-      defaultSystemPrompt: row.defaultSystemPrompt,
-      defaultMaxAiTurns: row.defaultMaxAiTurns,
-      defaultMaxAiTokens: row.defaultMaxAiTokens,
-    });
-    return computeExerciseHash(existing);
-  } catch {
-    return null;
-  }
 }
 
 async function main() {
