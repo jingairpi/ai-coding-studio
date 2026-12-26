@@ -1675,7 +1675,7 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(hugeAfterRes.totalCount).toBe(1);
     expect(hugeAfterRes.stderr).toContain("boom_");
 
-    // 4,097 long-named Python & Node cases stay strictly <= 768 KiB with authoritative passed/total counts
+    // 4,097 long-named Python & Node cases with sole failure at index 3200: failing case MUST be retained & rerunnable with explicit truncation notice
     const manyPyRes = await executeInSandbox({
       language: "python",
       mode: "local-fallback",
@@ -1685,17 +1685,20 @@ describe("packages/sandbox — execution & security isolation", () => {
           path: "tests/test_many_names.py",
           content: [
             "import unittest",
-            "class T(unittest.TestCase):",
-            "    def test_base(self): pass",
-            'for i in range(4096): setattr(T, "test_" + "a" * 240 + str(i), lambda self: None)',
+            "class T(unittest.TestCase): pass",
+            'for i in range(4097): setattr(T, "test_" + "a" * 231 + f"{i:04}", lambda self, i=i: self.assertNotEqual(i, 3200, "only failure"))',
           ].join("\n"),
           readOnly: true,
         },
       ],
     });
-    expect(manyPyRes.status).toBe("PASSED");
-    expect(manyPyRes.passedCount).toBe(4097);
+    expect(manyPyRes.status).toBe("FAILED");
+    expect(manyPyRes.passedCount).toBe(4096);
     expect(manyPyRes.totalCount).toBe(4097);
+    expect(manyPyRes.testCases[0].passed).toBe(false);
+    expect(manyPyRes.testCases[0].name).toContain("3200");
+    expect(manyPyRes.testCases[0].error).toContain("only failure");
+    expect(manyPyRes.stderr).toContain("Case list truncated:");
 
     const manyNodeRes = await executeInSandbox({
       language: "typescript",
@@ -1706,16 +1709,57 @@ describe("packages/sandbox — execution & security isolation", () => {
           path: "tests/many_names.test.ts",
           content: [
             'import test from "node:test";',
-            'test("base", () => {});',
-            'for (let i = 0; i < 4096; i++) test("test_" + "a".repeat(240) + i, () => {});',
+            'for (let i = 0; i < 4097; i++) test("a".repeat(236) + String(i).padStart(4, "0"), () => { if (i === 3200) throw new Error("only failure"); });',
           ].join("\n"),
           readOnly: true,
         },
       ],
     });
-    expect(manyNodeRes.status).toBe("PASSED");
-    expect(manyNodeRes.passedCount).toBe(4097);
+    expect(manyNodeRes.status).toBe("FAILED");
+    expect(manyNodeRes.passedCount).toBe(4096);
     expect(manyNodeRes.totalCount).toBe(4097);
+    expect(manyNodeRes.testCases[0].passed).toBe(false);
+    expect(manyNodeRes.testCases[0].name).toContain("3200");
+    expect(manyNodeRes.testCases[0].error).toContain("only failure");
+    expect(manyNodeRes.stderr).toContain("Case list truncated:");
+
+    // Python daemon child process & closed/None stderr MUST exit cleanly (sys.exit cleanup, no hang or false FAIL)
+    const pyDaemonRes = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      timeoutMs: 8_000,
+      workspaceFiles: [
+        {
+          path: "app.py",
+          content: [
+            "import multiprocessing as mp, time",
+            "def _loop():",
+            "    while True: time.sleep(0.1)",
+            "def run_bg():",
+            '    ctx = mp.get_context("fork")',
+            "    ctx.Process(target=_loop, daemon=True).start()",
+            "    return 1",
+          ].join("\n"),
+          readOnly: false,
+        },
+      ],
+      testFiles: [
+        {
+          path: "tests/test_daemon.py",
+          content: [
+            "import unittest, sys",
+            "from app import run_bg",
+            "class T(unittest.TestCase):",
+            "    def test_bg(self): self.assertEqual(run_bg(), 1)",
+            "    def test_closed_stderr(self): sys.stderr.close()",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(pyDaemonRes.status).toBe("PASSED");
+    expect(pyDaemonRes.passedCount).toBe(2);
+    expect(pyDaemonRes.totalCount).toBe(2);
 
     // Python atexit 2.1 MB shutdown output & unpaired surrogate failure never clip/crash structured outcomes
     const pyAtexitRes = await executeInSandbox({

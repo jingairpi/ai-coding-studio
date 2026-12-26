@@ -181,7 +181,8 @@ def main():
     total = len(result.cases)
     for c in result.cases:
         status = "PASS" if c["passed"] else "FAIL"
-        print(f"[{status}] {c['name']} ({c['durationMs']}ms)")
+        safe_name = c["name"].encode("utf-8", "backslashreplace").decode("utf-8")
+        print(f"[{status}] {safe_name} ({c['durationMs']}ms)")
         if not c["passed"] and c.get("error"):
             err_text = c["error"].strip()
             print(err_text.encode("utf-8", "backslashreplace").decode("utf-8"))
@@ -196,44 +197,51 @@ def main():
     for msg in effective_load_errors:
         print("[LOAD_ERROR] " + msg.encode("utf-8", "backslashreplace").decode("utf-8"))
     payload = {"passed": passed, "total": total, "cases": result.cases, "loadErrors": effective_load_errors}
-    def _fit_payload(p, limit=786432):
+    marker_overhead = len("${marker}".encode("utf-8")) + 1
+    def _fit_payload(p, limit=786432 - marker_overhead):
         s = json.dumps(p)
         if len(s.encode("utf-8")) <= limit:
             return s
-        for cap in (16384, 4096, 1024, 256, 64, 0):
-            for item in p["cases"]:
-                if item.get("error"):
-                    item["error"] = (item["error"][:cap] + "...") if cap > 0 else "[truncated]"
-            p["loadErrors"] = [(m[:cap] + "...") if cap > 0 else "[truncated]" for m in p["loadErrors"]]
+        orig_errs = [item.get("error") for item in p["cases"]]
+        for cap in (16384, 4096, 1024, 256, 64):
+            for idx, item in enumerate(p["cases"]):
+                err = orig_errs[idx]
+                if err and len(err) > cap:
+                    item["error"] = "..." + err[-cap:]
+            p["loadErrors"] = [(m[:cap] + "...") if len(m) > cap else m for m in p["loadErrors"]]
             s = json.dumps(p)
             if len(s.encode("utf-8")) <= limit:
                 return s
-        for item in p["cases"]:
-            item.pop("error", None)
+        # Still over budget due to many cases: restore bounded errors (<=4 KiB) on failures and trim passing cases first
+        for idx, item in enumerate(p["cases"]):
+            err = orig_errs[idx]
+            if err:
+                item["error"] = ("..." + err[-4096:]) if len(err) > 4096 else err
         p["loadErrors"] = p["loadErrors"][:16]
-        s = json.dumps(p)
-        if len(s.encode("utf-8")) <= limit:
-            return s
-        orig = p["cases"]
-        lo, hi = 0, len(orig)
+        ordered = [item for item in p["cases"] if not item["passed"]] + [item for item in p["cases"] if item["passed"]]
+        lo, hi = 0, len(ordered)
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            p["cases"] = orig[:mid]
+            p["cases"] = ordered[:mid]
+            p["truncatedCases"] = len(ordered) - mid
             if len(json.dumps(p).encode("utf-8")) <= limit:
                 lo = mid
             else:
                 hi = mid - 1
-        p["cases"] = orig[:lo]
+        p["cases"] = ordered[:lo]
+        if lo < len(ordered):
+            p["truncatedCases"] = len(ordered) - lo
+        else:
+            p.pop("truncatedCases", None)
         s = json.dumps(p)
         if len(s.encode("utf-8")) <= limit:
             return s
         p["cases"] = []
+        p["truncatedCases"] = len(ordered)
         p["loadErrors"] = [m[:128] for m in p["loadErrors"][:4]]
         return json.dumps(p)
     print("${marker}" + _fit_payload(payload), flush=True)
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(0 if total > 0 and passed == total and result.wasSuccessful() and not effective_load_errors else 1)
+    sys.exit(0 if total > 0 and passed == total and result.wasSuccessful() and not effective_load_errors else 1)
 
 if __name__ == "__main__":
     main()
@@ -511,21 +519,24 @@ const passed = cases.filter((c) => c.passed).length;
 const total = cases.length;
 const effectiveLoadErrors = loadErrorItems.map((item) => item.message);
 const fitPayload = (p) => {
-  const fit = (obj) => { const s = JSON.stringify(obj); return Buffer.byteLength(s, "utf8") <= 786432 ? s : null; };
+  const limit = 786432 - Buffer.byteLength("${marker}", "utf8") - 1;
+  const fit = (obj) => { const s = JSON.stringify(obj); return Buffer.byteLength(s, "utf8") <= limit ? s : null; };
   let s = fit(p); if (s) return s;
-  for (const cap of [16384, 4096, 1024, 256, 64, 0]) {
-    for (const c of p.cases) if (c.error) c.error = cap > 0 ? c.error.slice(0, cap) + "..." : "[truncated]";
-    p.loadErrors = p.loadErrors.map((m) => (cap > 0 ? m.slice(0, cap) + "..." : "[truncated]"));
+  const origErrs = p.cases.map((c) => c.error);
+  for (const cap of [16384, 4096, 1024, 256, 64]) {
+    p.cases.forEach((c, i) => { const e = origErrs[i]; if (e && e.length > cap) c.error = e.slice(0, cap) + "..."; });
+    p.loadErrors = p.loadErrors.map((m) => (m.length > cap ? m.slice(0, cap) + "..." : m));
     s = fit(p); if (s) return s;
   }
-  for (const c of p.cases) delete c.error;
+  p.cases.forEach((c, i) => { const e = origErrs[i]; if (e) c.error = e.length > 4096 ? e.slice(0, 4096) + "..." : e; });
   p.loadErrors = p.loadErrors.slice(0, 16);
+  const ordered = [...p.cases.filter((c) => !c.passed), ...p.cases.filter((c) => c.passed)];
+  let lo = 0, hi = ordered.length;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; p.cases = ordered.slice(0, mid); p.truncatedCases = ordered.length - mid; if (fit(p)) lo = mid; else hi = mid - 1; }
+  p.cases = ordered.slice(0, lo);
+  if (lo < ordered.length) p.truncatedCases = ordered.length - lo; else delete p.truncatedCases;
   s = fit(p); if (s) return s;
-  const orig = p.cases; let lo = 0, hi = orig.length;
-  while (lo < hi) { const mid = (lo + hi + 1) >> 1; p.cases = orig.slice(0, mid); if (fit(p)) lo = mid; else hi = mid - 1; }
-  p.cases = orig.slice(0, lo);
-  s = fit(p); if (s) return s;
-  p.cases = []; p.loadErrors = p.loadErrors.slice(0, 4).map((m) => m.slice(0, 128));
+  p.cases = []; p.truncatedCases = ordered.length; p.loadErrors = p.loadErrors.slice(0, 4).map((m) => m.slice(0, 128));
   return JSON.stringify(p);
 };
 console.log("${marker}" + fitPayload({ passed, total, cases, loadErrors: effectiveLoadErrors }));
@@ -543,6 +554,7 @@ export function parseMarkerOutput(
   total: number;
   cases: TestCaseResult[];
   loadErrors?: string[];
+  truncatedCases?: number;
   cleanedStdout: string;
 } | null {
   const lines = stdout.split(/\r?\n/);
@@ -551,6 +563,7 @@ export function parseMarkerOutput(
     total: number;
     cases: TestCaseResult[];
     loadErrors?: string[];
+    truncatedCases?: number;
   } | null = null;
   const keptLines: string[] = [];
 
@@ -956,7 +969,7 @@ export function parseGoTestJsonOutput(stdout: string): {
  * `truncated = true` and retains an exact, chunk-size-independent `headCapBytes` head
  * plus `"\n"` line boundary plus exact `tailCapBytes` trailing bytes with O(1) per-push cost.
  * When `markerPrefix` is supplied (Python/Node runner nonce marker), also preserves the last
- * complete line matching `markerPrefix` (up to 800 KiB) in a zero-overhead sideband so
+ * complete line matching `markerPrefix` (up to 800 KiB) in a low-overhead linear sideband so
  * post-marker shutdown noise (e.g. `atexit` or `process.on("exit")`) can never displace it.
  */
 export function createBoundedOutputCapture(
@@ -1035,8 +1048,9 @@ export function createBoundedOutputCapture(
             capturingChunks.push(Buffer.from(chunk.subarray(pos, segEnd)));
             capturingLen += segLen;
           } else {
-            // Exceeds max marker line budget; abort capturing this line
+            // Exceeds max marker line budget; abort capturing this line and reset prefix state cleanly
             lineState = "skipping";
+            matchedPrefixLen = 0;
             capturingChunks = [];
             capturingLen = 0;
             pos = nl === -1 ? len : nl + 1;

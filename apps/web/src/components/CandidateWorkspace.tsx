@@ -2148,6 +2148,14 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                 </div>
               ) : (
                 <>
+                  {latestRun.totalCount > latestRun.testCases.length && (
+                    <div className="rounded bg-amber-950/40 border border-amber-800/60 px-2.5 py-1.5 text-[11px] font-sans text-amber-200">
+                      Showing {latestRun.testCases.length} of {latestRun.totalCount} test cases
+                      (failing cases prioritized;{" "}
+                      {latestRun.totalCount - latestRun.testCases.length} additional case(s) omitted
+                      due to the 768 KiB structured output budget).
+                    </div>
+                  )}
                   {latestRun.testCases.length > 0 && (
                     <div className="grid grid-cols-1 gap-1">
                       {latestRun.testCases.map((tc, idx) => {

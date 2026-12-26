@@ -90,12 +90,16 @@ async function main() {
       continue;
     }
 
+    const runTimeoutMs = Number(
+      process.env.SANDBOX_TIMEOUT_MS || (ex.language === "go" ? 30_000 : 15_000)
+    );
+
     // 1. Starter code MUST execute and intentionally FAIL visible tests with positive case count
     const starterVisible = await executeInSandbox({
       language: ex.language,
       workspaceFiles: ex.starterFiles,
       testFiles: ex.visibleTests,
-      timeoutMs: 15_000,
+      timeoutMs: runTimeoutMs,
     });
     if (starterVisible.status === "UNAVAILABLE") {
       console.error(`  [FAIL] Sandbox unavailable for ${ex.language}: ${starterVisible.stderr}`);
@@ -125,7 +129,7 @@ async function main() {
       language: ex.language,
       workspaceFiles: baseSolvedWorkspace,
       testFiles: ex.visibleTests,
-      timeoutMs: 15_000,
+      timeoutMs: runTimeoutMs,
     });
     if (
       refVisible.status !== "PASSED" ||
@@ -148,7 +152,7 @@ async function main() {
         language: ex.language,
         workspaceFiles: baseSolvedWorkspace,
         testFiles: baseHiddenTests,
-        timeoutMs: 15_000,
+        timeoutMs: runTimeoutMs,
       });
       if (
         refBaseHidden.status !== "PASSED" ||
@@ -177,7 +181,7 @@ async function main() {
         language: ex.language,
         workspaceFiles: phasedWorkspace,
         testFiles: ex.visibleTests,
-        timeoutMs: 15_000,
+        timeoutMs: runTimeoutMs,
       });
       if (
         refPhasedVisible.status !== "PASSED" ||
@@ -195,7 +199,7 @@ async function main() {
           language: ex.language,
           workspaceFiles: phasedWorkspace,
           testFiles: ex.hiddenTests,
-          timeoutMs: 15_000,
+          timeoutMs: runTimeoutMs,
         });
         if (
           refAllHidden.status !== "PASSED" ||

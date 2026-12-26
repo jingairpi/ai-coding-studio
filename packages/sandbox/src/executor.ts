@@ -676,6 +676,10 @@ export async function executeInSandbox(
         ? `No test matched exact filter "${safeFilter}".`
         : "";
     const loadErrText = hasLoadErrors ? parsed.loadErrors!.join("\n") : "";
+    const truncatedCasesNote =
+      (parsed.truncatedCases ?? 0) > 0
+        ? `Case list truncated: ${parsed.truncatedCases} additional test case(s) omitted to stay within the 768 KiB structured result budget (failing cases prioritized).`
+        : "";
 
     return {
       status,
@@ -685,7 +689,9 @@ export async function executeInSandbox(
       exitCode: runResult.exitCode,
       durationMs,
       stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
-      stderr: [zeroMatchNote, loadErrText, displayStderr].filter(Boolean).join("\n"),
+      stderr: [zeroMatchNote, loadErrText, truncatedCasesNote, displayStderr]
+        .filter(Boolean)
+        .join("\n"),
       testCases: parsed.cases,
     };
   } finally {

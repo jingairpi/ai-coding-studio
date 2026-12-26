@@ -797,6 +797,10 @@ export async function executeInK8sPod(params: {
         ? `No test matched exact filter "${params.safeFilter}".`
         : "";
     const loadErrText = hasLoadErrors ? parsed.loadErrors!.join("\n") : "";
+    const truncatedCasesNote =
+      (parsed.truncatedCases ?? 0) > 0
+        ? `Case list truncated: ${parsed.truncatedCases} additional test case(s) omitted to stay within the 768 KiB structured result budget (failing cases prioritized).`
+        : "";
 
     return {
       status,
@@ -806,7 +810,7 @@ export async function executeInK8sPod(params: {
       exitCode: terminatedExitCode,
       durationMs,
       stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
-      stderr: [zeroMatchNote, loadErrText].filter(Boolean).join("\n"),
+      stderr: [zeroMatchNote, loadErrText, truncatedCasesNote].filter(Boolean).join("\n"),
       testCases: parsed.cases,
     };
   } catch (err) {
