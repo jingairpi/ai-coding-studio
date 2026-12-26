@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createCoalescedReconciler,
+  evaluatePendingChatHydration,
   inspectTargetedTurnStatus,
 } from "../src/lib/chat-recovery.ts";
 import { finishActiveTurn, startActiveTurn } from "../src/lib/turn-store.ts";
@@ -239,6 +240,67 @@ describe("apps/web — targeted turn pairing and coalesced reconciliation", () =
     await reconciler.trigger();
     expect(calls).toBe(6);
     expect(reconciler.hasPending()).toBe(false);
+  });
+
+  it("resolves generic reload hydration against immutable baselineSeq without missing committed replies", () => {
+    const pending = {
+      baselineSeq: 10,
+      cursorSeq: 10,
+      userAdmitted: true,
+    };
+    const msgs = [
+      { id: "m10", seq: 10, role: "USER" },
+      { id: "m11", seq: 11, role: "ASSISTANT" },
+    ];
+    // Even as cursorSeq advances to 11, comparing against baselineSeq (10) detects seq 11 reply!
+    const decision = evaluatePendingChatHydration(pending, msgs, false, 0);
+    expect(decision).toEqual({
+      action: "RESOLVED_COMPLETED",
+      nextCursorSeq: 11,
+      userAdmitted: true,
+    });
+
+    // On idle reload (2 consecutive 204s, no newer reply), exits cleanly as RESOLVED_IDLE
+    const idleDecision = evaluatePendingChatHydration(
+      pending,
+      [{ id: "m10", seq: 10, role: "USER" }],
+      true,
+      2
+    );
+    expect(idleDecision.action).toBe("RESOLVED_IDLE");
+  });
+
+  it("keeps ambiguous outage sends pending until authoritative admission or double-204 non-admission", () => {
+    const ambiguous = {
+      clientRequestId: "req-outage-1",
+      baselineSeq: 5,
+      cursorSeq: 5,
+      userAdmitted: false,
+    };
+
+    // Single 204 without USER row -> still wait (do not prematurely restore draft)
+    const afterOne204 = evaluatePendingChatHydration(ambiguous, [], true, 1);
+    expect(afterOne204.action).toBe("KEEP_WAITING");
+
+    // Two consecutive 204s without USER row -> definitively NOT_ADMITTED (safe to restore draft)
+    const afterTwo204 = evaluatePendingChatHydration(ambiguous, [], true, 2);
+    expect(afterTwo204.action).toBe("RESOLVED_NOT_ADMITTED");
+
+    // If the server actually admitted and committed the reply while client was offline -> RESOLVED_COMPLETED
+    const committedWhileOffline = evaluatePendingChatHydration(
+      ambiguous,
+      [
+        { id: "m6", seq: 6, role: "USER", clientRequestId: "req-outage-1" },
+        { id: "m7", seq: 7, role: "ASSISTANT" },
+      ],
+      false,
+      0
+    );
+    expect(committedWhileOffline).toEqual({
+      action: "RESOLVED_COMPLETED",
+      nextCursorSeq: 7,
+      userAdmitted: true,
+    });
   });
 });
 

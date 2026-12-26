@@ -120,21 +120,55 @@ export async function PUT(req: Request) {
       if (body.createOnly && existingFile) {
         return { kind: "ALREADY_EXISTS" as const };
       }
-      // Count only candidate-editable (!readOnly) files toward candidate quotas so interviewer-revealed
-      // read-only phase briefs never lock a candidate out of saving existing files.
+      // Quota enforcement applies only to candidate-authored additions so revealing official
+      // starter/phase files (read-only OR editable) can never lock a candidate out of saving
+      // existing files or submitting their work.
+      const officialEditablePaths = new Set<string>([
+        ...problemSnapshot.starterFiles.filter((f) => !f.readOnly).map((f) => f.path),
+        ...(problemSnapshot.hiddenPhases ?? [])
+          .flatMap((ph) => ph.files)
+          .filter((f) => !f.readOnly)
+          .map((f) => f.path),
+      ]);
+      const officialBaselineBytesByPath = new Map<string, number>();
+      for (const f of [
+        ...problemSnapshot.starterFiles,
+        ...(problemSnapshot.hiddenPhases ?? []).flatMap((ph) => ph.files),
+      ]) {
+        if (f.readOnly) continue;
+        const bytes = Buffer.byteLength(f.content, "utf8");
+        const prev = officialBaselineBytesByPath.get(f.path) ?? 0;
+        if (bytes > prev) officialBaselineBytesByPath.set(f.path, bytes);
+      }
+      const officialBaselineBytes = Array.from(officialBaselineBytesByPath.values()).reduce(
+        (sum, b) => sum + b,
+        0
+      );
+
       const editableFiles = allCurrentFiles.filter((f) => !f.readOnly);
-      const nextFileCount = existingFile ? editableFiles.length : editableFiles.length + 1;
-      if (nextFileCount > MAX_WORKSPACE_FILES) {
-        return { kind: "LIMIT_EXCEEDED" as const, reason: `Workspace cannot exceed ${MAX_WORKSPACE_FILES} editable files.` };
+      if (!existingFile && !officialEditablePaths.has(safePath)) {
+        const candidateCreatedCount = editableFiles.filter(
+          (f) => !officialEditablePaths.has(f.path)
+        ).length;
+        if (candidateCreatedCount + 1 > MAX_WORKSPACE_FILES) {
+          return {
+            kind: "LIMIT_EXCEEDED" as const,
+            reason: `Workspace cannot exceed ${MAX_WORKSPACE_FILES} candidate-created files.`,
+          };
+        }
       }
       const otherBytes = editableFiles
         .filter((f) => f.path !== safePath)
         .reduce((acc, f) => acc + Buffer.byteLength(f.content, "utf8"), 0);
       const nextTotalBytes = otherBytes + Buffer.byteLength(body.content, "utf8");
-      if (nextTotalBytes > MAX_WORKSPACE_TOTAL_BYTES) {
+      const effectiveTotalByteLimit = Math.max(
+        MAX_WORKSPACE_TOTAL_BYTES,
+        officialBaselineBytes + MAX_WORKSPACE_TOTAL_BYTES
+      );
+      if (nextTotalBytes > effectiveTotalByteLimit) {
         return {
           kind: "LIMIT_EXCEEDED" as const,
-          reason: `Workspace editable content cannot exceed ${Math.round(MAX_WORKSPACE_TOTAL_BYTES / 1000)} KB.`,
+          reason: `Workspace editable content cannot exceed ${Math.round(effectiveTotalByteLimit / 1000)} KB.`,
         };
       }
       const row = await tx.workspaceFile.upsert({

@@ -42,6 +42,75 @@ export function inspectTargetedTurnStatus<T extends MinimalChatMsg>(
   return { status: "PENDING", userMessage };
 }
 
+export interface PendingChatTurnState {
+  clientRequestId?: string;
+  /** Immutable starting sequence when recovery began; never overwritten by cursor updates. */
+  baselineSeq: number;
+  /** Advancing sequence cursor passed to `?replay=1&afterSeq=...`. */
+  cursorSeq: number;
+  userAdmitted: boolean;
+  /** Original prompt text retained ONLY until admission is confirmed or non-admission restores it. */
+  draftText?: string;
+  startedAt: number;
+}
+
+export type PendingHydrationDecision =
+  | { action: "RESOLVED_COMPLETED"; nextCursorSeq: number; userAdmitted: true }
+  | { action: "RESOLVED_FAILED"; nextCursorSeq: number; userAdmitted: true }
+  | { action: "RESOLVED_NOT_ADMITTED"; nextCursorSeq: number; userAdmitted: false }
+  | { action: "RESOLVED_IDLE"; nextCursorSeq: number; userAdmitted: boolean }
+  | { action: "KEEP_WAITING"; nextCursorSeq: number; userAdmitted: boolean };
+
+/**
+ * Pure state-transition decision for persistent chat recovery upon receiving an authoritative
+ * session hydration snapshot. Compares generic reload completion against immutable `baselineSeq`
+ * (never the advancing `cursorSeq`) and confirms non-admission only after two consecutive 204s.
+ */
+export function evaluatePendingChatHydration(
+  pending: Pick<PendingChatTurnState, "clientRequestId" | "baselineSeq" | "cursorSeq" | "userAdmitted">,
+  messages: ReadonlyArray<MinimalChatMsg>,
+  got204: boolean,
+  consecutive204: number
+): PendingHydrationDecision {
+  const nextCursorSeq = messages.reduce((m, x) => Math.max(m, x.seq), pending.cursorSeq);
+
+  if (pending.clientRequestId) {
+    const turnStatus = inspectTargetedTurnStatus(messages, pending.clientRequestId);
+    if (turnStatus.status === "COMPLETED") {
+      return { action: "RESOLVED_COMPLETED", nextCursorSeq, userAdmitted: true };
+    }
+    if (turnStatus.status === "SUPERSEDED_FAILED") {
+      return { action: "RESOLVED_FAILED", nextCursorSeq, userAdmitted: true };
+    }
+    if (turnStatus.status === "PENDING") {
+      if (got204 && consecutive204 >= 2) {
+        return { action: "RESOLVED_FAILED", nextCursorSeq, userAdmitted: true };
+      }
+      return { action: "KEEP_WAITING", nextCursorSeq, userAdmitted: true };
+    }
+    // NOT_FOUND
+    if (!pending.userAdmitted && got204 && consecutive204 >= 2) {
+      return { action: "RESOLVED_NOT_ADMITTED", nextCursorSeq, userAdmitted: false };
+    }
+    return { action: "KEEP_WAITING", nextCursorSeq, userAdmitted: pending.userAdmitted };
+  }
+
+  // Generic reload (no clientRequestId): compare against immutable baselineSeq!
+  const sawUser =
+    pending.userAdmitted ||
+    messages.some((m) => m.role === "USER" && m.seq > pending.baselineSeq);
+  const hasCommittedReply = messages.some(
+    (m) => m.role === "ASSISTANT" && m.seq > pending.baselineSeq
+  );
+  if (hasCommittedReply) {
+    return { action: "RESOLVED_COMPLETED", nextCursorSeq, userAdmitted: true };
+  }
+  if (got204 && consecutive204 >= 2) {
+    return { action: "RESOLVED_IDLE", nextCursorSeq, userAdmitted: sawUser };
+  }
+  return { action: "KEEP_WAITING", nextCursorSeq, userAdmitted: sawUser };
+}
+
 export type ReconcileOutcome = "ok" | "auth_error" | "retryable_error";
 
 export interface CoalescedReconciler {

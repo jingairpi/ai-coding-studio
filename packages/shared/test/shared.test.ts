@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+// @ts-expect-error Pure-Node ESM loader validated for strict parity with ExercisePackageSchema
+import { validateNormalizedExercise } from "../../../scripts/exercise-loader.mjs";
 import {
   applyDiffHunk,
   assertCandidateCanWritePath,
@@ -455,8 +457,14 @@ describe("packages/shared — workspace diff", () => {
       slug: "multi-phase-mode-check",
       title: "Multi-Phase Check",
       descriptionMd: "# Multi-Phase Task\nImplement run() and helper().",
+      assistantContext: "",
       language: "python" as const,
       difficulty: "MEDIUM" as const,
+      defaultDurationMin: 45,
+      defaultSystemPrompt: "You are a helpful coding assistant.",
+      defaultMaxAiTurns: 10,
+      defaultMaxAiTokens: 20000,
+      tags: [] as string[],
       starterFiles: starter,
       visibleTests: [{ path: "tests/test_vis.py", content: "pass", readOnly: true }],
       hiddenTests: [{ path: "tests/test_hid.py", content: "pass", readOnly: true }],
@@ -471,38 +479,68 @@ describe("packages/shared — workspace diff", () => {
       ],
     };
 
-    // Compatible editable overlap across Phase 2 and Phase 3 is accepted
-    expect(() =>
-      normalizeAndValidateExercise({ ...basePkg, hiddenPhases: phases })
-    ).not.toThrow();
+    // Compatible editable overlap across Phase 2 and Phase 3 is accepted by BOTH shared and sync loader
+    const validOverlap = { ...basePkg, hiddenPhases: phases };
+    expect(() => normalizeAndValidateExercise(validOverlap)).not.toThrow();
+    expect(() => validateNormalizedExercise(validOverlap)).not.toThrow();
 
-    // Conflicting readOnly vs editable across Phase 2 and Phase 3 is rejected
-    expect(() =>
-      normalizeAndValidateExercise({
-        ...basePkg,
-        hiddenPhases: [
-          phases[0],
-          {
-            id: "phase-3",
-            title: "Phase 3",
-            files: [{ path: "helper.py", content: "# locked", readOnly: true }],
-          },
-        ],
-      })
-    ).toThrow(/conflicts with hiddenPhases\[phase-2\] readOnly setting/);
+    // Conflicting readOnly vs editable across Phase 2 and Phase 3 is rejected by BOTH validators
+    const editableToReadOnlyPhases = {
+      ...basePkg,
+      hiddenPhases: [
+        phases[0],
+        {
+          id: "phase-3",
+          title: "Phase 3",
+          files: [{ path: "helper.py", content: "# locked", readOnly: true }],
+        },
+      ],
+    };
+    expect(() => normalizeAndValidateExercise(editableToReadOnlyPhases)).toThrow(
+      /conflicts with hiddenPhases\[phase-2\] readOnly setting/
+    );
+    expect(() => validateNormalizedExercise(editableToReadOnlyPhases)).toThrow(
+      /conflicts with hiddenPhases\[phase-2\] readOnly setting/
+    );
 
-    // Turning an editable starter file read-only in a hidden phase is rejected
-    expect(() =>
-      normalizeAndValidateExercise({
-        ...basePkg,
-        hiddenPhases: [
-          {
-            id: "phase-2",
-            title: "Phase 2",
-            files: [{ path: "app.py", content: "# locked", readOnly: true }],
-          },
-        ],
-      })
-    ).toThrow(/cannot turn editable starter file read-only/);
+    const readOnlyToEditablePhases = {
+      ...basePkg,
+      hiddenPhases: [
+        {
+          id: "phase-2",
+          title: "Phase 2",
+          files: [{ path: "helper.py", content: "# locked", readOnly: true }],
+        },
+        {
+          id: "phase-3",
+          title: "Phase 3",
+          files: [{ path: "helper.py", content: "def h(): return 2\n", readOnly: false }],
+        },
+      ],
+    };
+    expect(() => normalizeAndValidateExercise(readOnlyToEditablePhases)).toThrow(
+      /conflicts with hiddenPhases\[phase-2\] readOnly setting/
+    );
+    expect(() => validateNormalizedExercise(readOnlyToEditablePhases)).toThrow(
+      /conflicts with hiddenPhases\[phase-2\] readOnly setting/
+    );
+
+    // Turning an editable starter file read-only in a hidden phase is rejected by BOTH validators
+    const editableStarterToReadOnly = {
+      ...basePkg,
+      hiddenPhases: [
+        {
+          id: "phase-2",
+          title: "Phase 2",
+          files: [{ path: "app.py", content: "# locked", readOnly: true }],
+        },
+      ],
+    };
+    expect(() => normalizeAndValidateExercise(editableStarterToReadOnly)).toThrow(
+      /cannot turn editable starter file read-only/
+    );
+    expect(() => validateNormalizedExercise(editableStarterToReadOnly)).toThrow(
+      /cannot turn editable starter file read-only/
+    );
   });
 });

@@ -1,4 +1,3 @@
-import { appendTimelineEvent } from "@/lib/event-bus";
 import { prisma } from "@/lib/prisma";
 import {
   checkAndEnforceTimeout,
@@ -15,20 +14,12 @@ export async function POST() {
   if (!latest) return Response.json({ error: "Session not found" }, { status: 404 });
 
   if (latest.status === "ACTIVE") {
-    const froze = await freezeSubmissionAndCreateSnapshot(latest.id, "SUBMITTED");
+    const froze = await freezeSubmissionAndCreateSnapshot(latest.id, "SUBMITTED", {
+      actorRole: "CANDIDATE",
+    });
 
     if (froze.transitioned) {
-      await appendTimelineEvent({
-        sessionId: latest.id,
-        type: "STATUS_CHANGED",
-        actorRole: froze.finalStatus === "TIMED_OUT" ? "SYSTEM" : "CANDIDATE",
-        visibility: "ALL",
-        payload:
-          froze.finalStatus === "TIMED_OUT"
-            ? { from: "ACTIVE", to: "TIMED_OUT", reason: "Timer expired" }
-            : { from: "ACTIVE", to: "SUBMITTED" },
-      });
-      // Non-blocking evaluation trigger
+      // Non-blocking evaluation trigger (STATUS_CHANGED event was persisted & broadcast atomically)
       triggerEvaluationAsync(latest.id);
     }
   }

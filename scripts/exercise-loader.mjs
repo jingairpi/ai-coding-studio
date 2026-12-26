@@ -330,6 +330,7 @@ export function validateNormalizedExercise(ex) {
     ...ex.hiddenTests.map((t) => t.path),
   ]);
   const readOnlyStarterPaths = new Set(ex.starterFiles.filter((f) => f.readOnly).map((f) => f.path));
+  const editableStarterPaths = new Set(ex.starterFiles.filter((f) => !f.readOnly).map((f) => f.path));
   for (const sf of ex.starterFiles) {
     if (officialTestPaths.has(sf.path)) {
       throw new Error(
@@ -337,6 +338,7 @@ export function validateNormalizedExercise(ex) {
       );
     }
   }
+  const seenPhaseFileModes = new Map();
   for (const ph of ex.hiddenPhases) {
     for (const pf of ph.files) {
       if (officialTestPaths.has(pf.path)) {
@@ -348,6 +350,20 @@ export function validateNormalizedExercise(ex) {
         throw new Error(
           `Exercise "${ex.slug}": hiddenPhase "${ph.id}" file "${pf.path}" cannot turn a read-only starter file editable`
         );
+      }
+      if (editableStarterPaths.has(pf.path) && pf.readOnly) {
+        throw new Error(
+          `Exercise "${ex.slug}": hiddenPhase "${ph.id}" file "${pf.path}" cannot turn editable starter file read-only`
+        );
+      }
+      const prevPhase = seenPhaseFileModes.get(pf.path);
+      if (prevPhase && prevPhase.readOnly !== Boolean(pf.readOnly)) {
+        throw new Error(
+          `Exercise "${ex.slug}": hiddenPhase "${ph.id}" file "${pf.path}" conflicts with hiddenPhases[${prevPhase.phaseId}] readOnly setting`
+        );
+      }
+      if (!prevPhase) {
+        seenPhaseFileModes.set(pf.path, { phaseId: ph.id, readOnly: Boolean(pf.readOnly) });
       }
     }
   }

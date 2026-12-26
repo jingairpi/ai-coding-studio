@@ -22,7 +22,7 @@ import {
   type RuntimeModelConfig,
 } from "@ais/ai";
 import { getCandidateCookie } from "./auth.ts";
-import { appendTimelineEvent } from "./event-bus.ts";
+import { appendTimelineEvent, broadcastTimelineEvent } from "./event-bus.ts";
 import { ensureDbReady, prisma } from "./prisma.ts";
 import type {
   AiMessage,
@@ -292,7 +292,11 @@ export async function createWorkspaceSnapshot(
 export async function freezeSubmissionAndCreateSnapshot(
   sessionId: string,
   targetStatus: "SUBMITTED" | "TIMED_OUT",
-  extraData: { endedByInterviewer?: boolean } = {}
+  extraData: {
+    endedByInterviewer?: boolean;
+    endedByName?: string;
+    actorRole?: "CANDIDATE" | "INTERVIEWER" | "ADMIN" | "SYSTEM";
+  } = {}
 ): Promise<{ transitioned: boolean; finalStatus: "SUBMITTED" | "TIMED_OUT" | null }> {
   await ensureDbReady();
   const result = await prisma.$transaction(async (tx) => {
@@ -312,7 +316,11 @@ export async function freezeSubmissionAndCreateSnapshot(
       },
     });
     if (res.count === 0) {
-      return { transitioned: false, finalStatus: null as "SUBMITTED" | "TIMED_OUT" | null };
+      return {
+        transitioned: false,
+        finalStatus: null as "SUBMITTED" | "TIMED_OUT" | null,
+        statusEvt: null,
+      };
     }
 
     const session = await tx.interviewSession.findUnique({
@@ -320,7 +328,11 @@ export async function freezeSubmissionAndCreateSnapshot(
       include: { files: true },
     });
     if (!session) {
-      return { transitioned: false, finalStatus: null as "SUBMITTED" | "TIMED_OUT" | null };
+      return {
+        transitioned: false,
+        finalStatus: null as "SUBMITTED" | "TIMED_OUT" | null,
+        statusEvt: null,
+      };
     }
 
     // Resolve overdue ACTIVE sessions consistently to TIMED_OUT with authoritative deadline
@@ -345,16 +357,19 @@ export async function freezeSubmissionAndCreateSnapshot(
     }));
     const { summary } = computeWorkspaceDiff(problemSnapshot.starterFiles, currentFiles);
 
+    // Reserve two sequential slots atomically: SNAPSHOT_CREATED (seq-1) + candidate-visible status event (seq)
     const updated = await tx.interviewSession.update({
       where: { id: sessionId },
-      data: { lastSeq: { increment: 1 } },
+      data: { lastSeq: { increment: 2 } },
       select: { lastSeq: true },
     });
+    const snapshotSeq = updated.lastSeq - 1;
+    const statusSeq = updated.lastSeq;
 
     await tx.timelineEvent.create({
       data: {
         sessionId,
-        seq: updated.lastSeq,
+        seq: snapshotSeq,
         type: "SNAPSHOT_CREATED",
         actorRole: "SYSTEM",
         visibility: "INTERVIEWER_ONLY",
@@ -365,17 +380,58 @@ export async function freezeSubmissionAndCreateSnapshot(
     await tx.workspaceSnapshot.create({
       data: {
         sessionId,
-        seq: updated.lastSeq,
+        seq: snapshotSeq,
         trigger: "SUBMIT",
         filesJson: JSON.stringify(currentFiles),
         diffSummaryJson: JSON.stringify(summary),
       },
     });
 
-    return { transitioned: true, finalStatus };
+    const isInterviewerEnd = Boolean(extraData.endedByInterviewer) && finalStatus === "SUBMITTED";
+    const statusType = isInterviewerEnd ? "INTERVIEW_ENDED" : "STATUS_CHANGED";
+    const statusActorRole: "CANDIDATE" | "INTERVIEWER" | "ADMIN" | "SYSTEM" =
+      finalStatus === "TIMED_OUT"
+        ? "SYSTEM"
+        : extraData.actorRole ?? (isInterviewerEnd ? "INTERVIEWER" : "CANDIDATE");
+    const statusPayload =
+      finalStatus === "TIMED_OUT"
+        ? { from: "ACTIVE", to: "TIMED_OUT", reason: "Timer expired" }
+        : isInterviewerEnd
+          ? { endedBy: extraData.endedByName ?? "Interviewer" }
+          : { from: "ACTIVE", to: "SUBMITTED" };
+
+    const evtRow = await tx.timelineEvent.create({
+      data: {
+        sessionId,
+        seq: statusSeq,
+        type: statusType,
+        actorRole: statusActorRole,
+        visibility: "ALL",
+        payloadJson: JSON.stringify(statusPayload),
+      },
+    });
+
+    return {
+      transitioned: true,
+      finalStatus,
+      statusEvt: {
+        id: evtRow.id,
+        sessionId: evtRow.sessionId,
+        seq: evtRow.seq,
+        type: statusType as "INTERVIEW_ENDED" | "STATUS_CHANGED",
+        actorRole: statusActorRole,
+        visibility: "ALL" as const,
+        payload: statusPayload,
+        createdAt: evtRow.createdAt.toISOString(),
+      },
+    };
   });
 
-  return result;
+  if (result.transitioned && result.statusEvt) {
+    broadcastTimelineEvent(result.statusEvt);
+  }
+
+  return { transitioned: result.transitioned, finalStatus: result.finalStatus };
 }
 
 export async function checkAndEnforceTimeout(sessionId: string): Promise<InterviewSession | null> {
@@ -387,13 +443,6 @@ export async function checkAndEnforceTimeout(sessionId: string): Promise<Intervi
 
   const froze = await freezeSubmissionAndCreateSnapshot(sessionId, "TIMED_OUT");
   if (froze.transitioned) {
-    await appendTimelineEvent({
-      sessionId,
-      type: "STATUS_CHANGED",
-      actorRole: "SYSTEM",
-      visibility: "ALL",
-      payload: { from: "ACTIVE", to: "TIMED_OUT", reason: "Timer expired" },
-    });
     triggerEvaluationAsync(sessionId);
   }
 

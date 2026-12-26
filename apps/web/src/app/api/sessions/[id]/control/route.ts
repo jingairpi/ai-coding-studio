@@ -320,25 +320,10 @@ export async function POST(
     if (cmd.action === "END_INTERVIEW") {
       const froze = await freezeSubmissionAndCreateSnapshot(id, "SUBMITTED", {
         endedByInterviewer: true,
+        endedByName: auth.staff.name,
+        actorRole: auth.staff.role,
       });
       if (froze.transitioned) {
-        if (froze.finalStatus === "TIMED_OUT") {
-          await appendTimelineEvent({
-            sessionId: id,
-            type: "STATUS_CHANGED",
-            actorRole: "SYSTEM",
-            visibility: "ALL",
-            payload: { from: "ACTIVE", to: "TIMED_OUT", reason: "Timer expired" },
-          });
-        } else {
-          await appendTimelineEvent({
-            sessionId: id,
-            type: "INTERVIEW_ENDED",
-            actorRole: auth.staff.role,
-            visibility: "ALL",
-            payload: { endedBy: auth.staff.name },
-          });
-        }
         triggerEvaluationAsync(id);
         return Response.json({ ok: true, status: froze.finalStatus });
       }
@@ -360,7 +345,11 @@ export async function POST(
           ? new Date(now + Math.max(requestedExtraMs, 5 * 60 * 1000))
           : new Date(existingExpiryMs + requestedExtraMs);
 
-      const resumedCount = await prisma.$transaction(async (tx) => {
+      const resumePayload = {
+        resumedBy: auth.staff.name,
+        expiresAt: nextExpiresAt.toISOString(),
+      };
+      const resumeResult = await prisma.$transaction(async (tx) => {
         const resumed = await tx.interviewSession.updateMany({
           where: {
             id,
@@ -376,65 +365,83 @@ export async function POST(
             expiresAt: nextExpiresAt,
             submittedAt: null,
             completedAt: null,
+            lastSeq: { increment: 1 },
           },
         });
-        if (resumed.count > 0) {
-          // Preserve legacy pre-backfill evaluator usage before deleting the pre-decision report
-          const existingSession = await tx.interviewSession.findUnique({
-            where: { id },
-            select: {
-              totalEvaluatorInputTokens: true,
-              totalEvaluatorOutputTokens: true,
-              totalEvaluatorCostUsd: true,
-              evaluation: {
-                select: {
-                  decidedAt: true,
-                  evaluatorInputTokens: true,
-                  evaluatorOutputTokens: true,
-                  evaluatorCostUsd: true,
-                },
+        if (resumed.count === 0) {
+          return { resumed: false as const };
+        }
+        // Preserve legacy pre-backfill evaluator usage before deleting the pre-decision report
+        const existingSession = await tx.interviewSession.findUnique({
+          where: { id },
+          select: {
+            lastSeq: true,
+            totalEvaluatorInputTokens: true,
+            totalEvaluatorOutputTokens: true,
+            totalEvaluatorCostUsd: true,
+            evaluation: {
+              select: {
+                decidedAt: true,
+                evaluatorInputTokens: true,
+                evaluatorOutputTokens: true,
+                evaluatorCostUsd: true,
               },
             },
-          });
-          if (
-            existingSession?.evaluation &&
-            !existingSession.evaluation.decidedAt &&
-            existingSession.totalEvaluatorInputTokens === 0 &&
-            existingSession.totalEvaluatorOutputTokens === 0 &&
-            existingSession.totalEvaluatorCostUsd === 0 &&
-            (existingSession.evaluation.evaluatorInputTokens > 0 ||
-              existingSession.evaluation.evaluatorOutputTokens > 0 ||
-              existingSession.evaluation.evaluatorCostUsd > 0)
-          ) {
-            await tx.interviewSession.update({
-              where: { id },
-              data: {
-                totalEvaluatorInputTokens: existingSession.evaluation.evaluatorInputTokens,
-                totalEvaluatorOutputTokens: existingSession.evaluation.evaluatorOutputTokens,
-                totalEvaluatorCostUsd: existingSession.evaluation.evaluatorCostUsd,
-              },
-            });
-          }
-          // Clear any pre-decision EvaluationReport so stale scores from the prior attempt
-          // can never bleed into the next submission's review or manual fallback.
-          await tx.evaluationReport.deleteMany({
-            where: { sessionId: id, decidedAt: null },
+          },
+        });
+        if (
+          existingSession?.evaluation &&
+          !existingSession.evaluation.decidedAt &&
+          existingSession.totalEvaluatorInputTokens === 0 &&
+          existingSession.totalEvaluatorOutputTokens === 0 &&
+          existingSession.totalEvaluatorCostUsd === 0 &&
+          (existingSession.evaluation.evaluatorInputTokens > 0 ||
+            existingSession.evaluation.evaluatorOutputTokens > 0 ||
+            existingSession.evaluation.evaluatorCostUsd > 0)
+        ) {
+          await tx.interviewSession.update({
+            where: { id },
+            data: {
+              totalEvaluatorInputTokens: existingSession.evaluation.evaluatorInputTokens,
+              totalEvaluatorOutputTokens: existingSession.evaluation.evaluatorOutputTokens,
+              totalEvaluatorCostUsd: existingSession.evaluation.evaluatorCostUsd,
+            },
           });
         }
-        return resumed.count;
+        // Clear any pre-decision EvaluationReport so stale scores from the prior attempt
+        // can never bleed into the next submission's review or manual fallback.
+        await tx.evaluationReport.deleteMany({
+          where: { sessionId: id, decidedAt: null },
+        });
+        // Persist INTERVIEW_RESUMED atomically with the ACTIVE transition so a candidate can
+        // never be stranded on the submitted screen with a running clock if event write fails.
+        const evtRecord = await tx.timelineEvent.create({
+          data: {
+            sessionId: id,
+            seq: existingSession!.lastSeq,
+            type: "INTERVIEW_RESUMED",
+            actorRole: auth.staff.role,
+            visibility: "ALL",
+            payloadJson: JSON.stringify(resumePayload),
+          },
+        });
+        return { resumed: true as const, evtRecord };
       });
-      if (resumedCount === 0) {
+      if (!resumeResult.resumed) {
         return Response.json(
           { error: "Session cannot be resumed from its current status" },
           { status: 409 }
         );
       }
-      await appendTimelineEvent({
-        sessionId: id,
+      broadcastTimelineEvent({
+        id: resumeResult.evtRecord.id,
+        sessionId: resumeResult.evtRecord.sessionId,
+        seq: resumeResult.evtRecord.seq,
         type: "INTERVIEW_RESUMED",
         actorRole: auth.staff.role,
         visibility: "ALL",
-        payload: { resumedBy: auth.staff.name, expiresAt: nextExpiresAt.toISOString() },
+        payload: resumePayload,
+        createdAt: resumeResult.evtRecord.createdAt.toISOString(),
       });
       return Response.json({ ok: true, expiresAt: nextExpiresAt.toISOString() });
     }
