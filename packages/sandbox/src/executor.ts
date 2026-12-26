@@ -94,12 +94,19 @@ function runSubprocess(
     timeoutMs: number;
     onTimeout?: () => void;
   }
-): Promise<{ exitCode: number; stdout: string; stderr: string; timedOut: boolean }> {
+): Promise<{
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  stdoutTruncated: boolean;
+}> {
   return new Promise((resolve) => {
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
+    let stdoutTruncated = false;
     const CAP_BYTES = 2 * 1024 * 1024;
     let timedOut = false;
 
@@ -130,7 +137,12 @@ function runSubprocess(
       killTree();
     }, options.timeoutMs);
 
-    const pushChunk = (chunks: Buffer[], currentBytes: number, chunk: Buffer): number => {
+    const pushChunk = (
+      chunks: Buffer[],
+      currentBytes: number,
+      chunk: Buffer,
+      onTruncate?: () => void
+    ): number => {
       if (currentBytes < CAP_BYTES) {
         chunks.push(chunk);
         return currentBytes + chunk.length;
@@ -139,12 +151,15 @@ function runSubprocess(
       chunks.push(chunk);
       if (chunks.length > 64) {
         chunks.splice(1, chunks.length - 33);
+        onTruncate?.();
       }
       return currentBytes;
     };
 
     child.stdout.on("data", (chunk: Buffer) => {
-      stdoutBytes = pushChunk(stdoutChunks, stdoutBytes, chunk);
+      stdoutBytes = pushChunk(stdoutChunks, stdoutBytes, chunk, () => {
+        stdoutTruncated = true;
+      });
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
@@ -159,6 +174,7 @@ function runSubprocess(
         stdout: Buffer.concat(stdoutChunks).toString("utf8"),
         stderr: stderr ? `${stderr}\n${err.message}` : err.message,
         timedOut: false,
+        stdoutTruncated,
       });
     });
 
@@ -169,6 +185,7 @@ function runSubprocess(
         stdout: Buffer.concat(stdoutChunks).toString("utf8"),
         stderr: Buffer.concat(stderrChunks).toString("utf8"),
         timedOut,
+        stdoutTruncated,
       });
     });
   });
@@ -569,13 +586,25 @@ export async function executeInSandbox(
     if (request.language === "go") {
       const parsed = parseGoTestJsonOutput(runResult.stdout);
       const parsedGoFilter = safeFilter ? parseGoTestFilter(safeFilter) : null;
+      const rootGoTestName =
+        parsedGoFilter && !parsedGoFilter.packageName && parsedGoFilter.testName.includes("/")
+          ? parsedGoFilter.testName.split("/")[0]
+          : null;
+      const ownCasePkgs = (key: string): string[] =>
+        Object.prototype.hasOwnProperty.call(parsed.casePackages, key)
+          ? parsed.casePackages[key]
+          : [];
       const exactGoHit =
         !safeFilter ||
         parsed.cases.some((c) => matchesGoTestFilter(c.name, safeFilter)) ||
         (parsed.total > 0 &&
-          Boolean(parsed.casePackages[safeFilter]?.length) &&
+          ownCasePkgs(safeFilter).length > 0 &&
           parsed.cases.some((c) => matchesGoTestParentFilter(c.name, safeFilter)));
-      const matchedGoPkgs = new Set(safeFilter ? parsed.casePackages[safeFilter] ?? [] : []);
+      const matchedGoPkgs = new Set(
+        safeFilter
+          ? [...ownCasePkgs(safeFilter), ...(rootGoTestName ? ownCasePkgs(rootGoTestName) : [])]
+          : []
+      );
       const ambiguousGoBareFilter = Boolean(
         safeFilter && parsedGoFilter && !parsedGoFilter.packageName && matchedGoPkgs.size > 1
       );
@@ -591,16 +620,24 @@ export async function executeInSandbox(
         exactGoHit &&
         !hasGoLoadErrors &&
         !ambiguousGoBareFilter &&
+        !runResult.stdoutTruncated &&
         parsed.loadErrorItems.length > 0;
       const status =
-        parsed.total === 0 || !exactGoHit || hasGoLoadErrors || ambiguousGoBareFilter
+        runResult.stdoutTruncated ||
+        parsed.total === 0 ||
+        !exactGoHit ||
+        hasGoLoadErrors ||
+        ambiguousGoBareFilter
           ? "ERROR"
           : parsed.passed === parsed.total &&
               (runResult.exitCode === 0 || unrelatedPkgBuildFailure)
             ? "PASSED"
             : "FAILED";
+      const truncatedGoNote = runResult.stdoutTruncated
+        ? "Go structured test output exceeded the 2 MiB capture limit and was truncated; complete test outcomes cannot be verified."
+        : "";
       const zeroMatchNote =
-        (parsed.total === 0 || !exactGoHit) && safeFilter
+        !runResult.stdoutTruncated && (parsed.total === 0 || !exactGoHit) && safeFilter
           ? `No test matched exact filter "${safeFilter}".`
           : "";
       const ambiguityGoNote = ambiguousGoBareFilter
@@ -615,7 +652,7 @@ export async function executeInSandbox(
         exitCode: runResult.exitCode,
         durationMs,
         stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
-        stderr: [zeroMatchNote, ambiguityGoNote, goLoadErrText, displayStderr]
+        stderr: [truncatedGoNote, zeroMatchNote, ambiguityGoNote, goLoadErrText, displayStderr]
           .filter(Boolean)
           .join("\n"),
         testCases: parsed.cases,

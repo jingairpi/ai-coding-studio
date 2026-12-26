@@ -309,10 +309,13 @@ async function executeRun(exactTopTestName) {
       if (data.name !== entryFile && data.name !== realEntryFile) return false;
       if (data.details?.type === "suite") return false;
       if (eventType === "test:fail" && data.details?.error?.failureType === "hookFailed") return true;
+      if (data.entryFile) return false;
       return data.line == null || (data.line === 1 && data.column === 1);
     };
     let matchedTopCasesInFile = 0;
     const unrelatedSuitesExecuted = new Set();
+    let currentSuiteLeafTotal = 0;
+    let currentSuiteLeafActive = 0;
 
     const stream = run({
       files: [entryFile],
@@ -333,6 +336,11 @@ async function executeRun(exactTopTestName) {
             }
           }
         }
+      } else if (event.type === "test:start") {
+        if (event.data.nesting === 0 && event.data.name && !isSyntheticFileEvent(event.type, event.data)) {
+          currentSuiteLeafTotal = 0;
+          currentSuiteLeafActive = 0;
+        }
       } else if (event.type === "test:enqueue") {
         if (event.data.nesting === 0 && event.data.name && !isSyntheticFileEvent(event.type, event.data)) {
           pendingByFile.set(entryFile, (pendingByFile.get(entryFile) || 0) + 1);
@@ -342,7 +350,14 @@ async function executeRun(exactTopTestName) {
           pendingByFile.set(entryFile, Math.max(0, (pendingByFile.get(entryFile) || 0) - 1));
         }
       } else if (event.type === "test:pass") {
-        if (event.data.nesting === 0 && event.data.name && !isSyntheticFileEvent(event.type, event.data)) {
+        if (event.data.nesting > 0) {
+          if (event.data.details?.type !== "suite") {
+            currentSuiteLeafTotal += 1;
+            if (!isSkippedOrTodo(event.data)) currentSuiteLeafActive += 1;
+          } else if (isSkippedOrTodo(event.data)) {
+            currentSuiteLeafTotal += 1;
+          }
+        } else if (event.data.nesting === 0 && event.data.name && !isSyntheticFileEvent(event.type, event.data)) {
           reportedFiles.add(entryFile);
           if (exactTopTestName) {
             if (event.data.name !== exactTopTestName) {
@@ -353,7 +368,11 @@ async function executeRun(exactTopTestName) {
             totalMatchedTopCases += 1;
             matchedFilterFiles.add(entryFile);
           }
-          if (isSkippedOrTodo(event.data)) continue;
+          const isSuiteWithOnlySkippedOrTodo =
+            event.data.details?.type === "suite" &&
+            currentSuiteLeafTotal > 0 &&
+            currentSuiteLeafActive === 0;
+          if (isSkippedOrTodo(event.data) || isSuiteWithOnlySkippedOrTodo) continue;
           const qualifiedName = \`\${relEntryFile}::\${event.data.name}\`;
           localCases.push({
             name: qualifiedName,
@@ -363,7 +382,14 @@ async function executeRun(exactTopTestName) {
           console.log(\`[PASS] \${qualifiedName}\`);
         }
       } else if (event.type === "test:fail") {
-        if (event.data.nesting === 0 && event.data.name) {
+        if (event.data.nesting > 0) {
+          if (event.data.details?.type !== "suite") {
+            currentSuiteLeafTotal += 1;
+            if (!isSkippedOrTodo(event.data)) currentSuiteLeafActive += 1;
+          } else if (isSkippedOrTodo(event.data)) {
+            currentSuiteLeafTotal += 1;
+          }
+        } else if (event.data.nesting === 0 && event.data.name) {
           const rawErr = event.data.details?.error;
           const errMsg = rawErr?.cause?.message
             || rawErr?.message
@@ -721,6 +747,16 @@ export function parseGoTestJsonOutput(stdout: string): {
         outputByTest.set(testKey, arr);
       } else if (evt.Test && evt.Action === "skip") {
         finishedTests.add(testKey);
+        if (pkgKey) {
+          for (const keyName of [evt.Test, `${pkgKey}::${evt.Test}`]) {
+            let pkgs = casePackagesSet.get(keyName);
+            if (!pkgs) {
+              pkgs = new Set();
+              casePackagesSet.set(keyName, pkgs);
+            }
+            pkgs.add(pkgKey);
+          }
+        }
       } else if (evt.Test && (evt.Action === "pass" || evt.Action === "fail")) {
         const existingPanic = testLevelPanicByPkg.get(pkgKey);
         if (existingPanic && existingPanic.test !== evt.Test) {
@@ -817,7 +853,7 @@ export function parseGoTestJsonOutput(stdout: string): {
       name: _pkg ? `${_pkg}::${rest.name}` : rest.name,
     }));
 
-  const casePackages: Record<string, string[]> = {};
+  const casePackages: Record<string, string[]> = Object.create(null);
   for (const [testName, pkgs] of casePackagesSet.entries()) {
     casePackages[testName] = Array.from(pkgs);
   }

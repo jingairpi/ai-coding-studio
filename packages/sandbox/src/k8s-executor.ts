@@ -208,6 +208,7 @@ export function preserveHeadAndTailOutput(raw: string, maxBytes = MAX_OUTPUT_BYT
 interface K8sHttpResponse {
   status: number;
   body: string;
+  truncated: boolean;
 }
 
 function k8sRequest(
@@ -247,6 +248,7 @@ function k8sRequest(
         let settled = false;
         const chunks: Buffer[] = [];
         let totalBytes = 0;
+        let truncated = false;
         const capBytes = preserveTail ? 2 * 1024 * 1024 : MAX_OUTPUT_BYTES * 2;
         const finishErr = (err: Error) => {
           if (settled) return;
@@ -261,7 +263,10 @@ function k8sRequest(
             chunks.push(chunk);
             if (chunks.length > 64) {
               chunks.splice(1, chunks.length - 33);
+              truncated = true;
             }
+          } else {
+            truncated = true;
           }
         });
         res.on("error", (err) => finishErr(err));
@@ -275,7 +280,7 @@ function k8sRequest(
           if (settled) return;
           settled = true;
           const text = Buffer.concat(chunks).toString("utf8");
-          resolve({ status: res.statusCode ?? 0, body: text });
+          resolve({ status: res.statusCode ?? 0, body: text, truncated });
         });
       }
     );
@@ -610,6 +615,7 @@ export async function executeInK8sPod(params: {
     let rawLogs = "";
     let combinedLogs = "";
     let logFetchFailed = false;
+    let logsTruncated = false;
     try {
       const logRes = await k8sRequest(
         cfg,
@@ -621,6 +627,7 @@ export async function executeInK8sPod(params: {
       );
       if (logRes.status >= 200 && logRes.status < 300) {
         rawLogs = logRes.body;
+        logsTruncated = logRes.truncated;
         combinedLogs = preserveHeadAndTailOutput(rawLogs, MAX_OUTPUT_BYTES);
       } else {
         logFetchFailed = true;
@@ -683,14 +690,27 @@ export async function executeInK8sPod(params: {
     if (params.language === "go") {
       const parsed = parseGoTestJsonOutput(rawLogs);
       const parsedGoFilter = params.safeFilter ? parseGoTestFilter(params.safeFilter) : null;
+      const rootGoTestName =
+        parsedGoFilter && !parsedGoFilter.packageName && parsedGoFilter.testName.includes("/")
+          ? parsedGoFilter.testName.split("/")[0]
+          : null;
+      const ownCasePkgs = (key: string): string[] =>
+        Object.prototype.hasOwnProperty.call(parsed.casePackages, key)
+          ? parsed.casePackages[key]
+          : [];
       const exactGoHit =
         !params.safeFilter ||
         parsed.cases.some((c) => matchesGoTestFilter(c.name, params.safeFilter!)) ||
         (parsed.total > 0 &&
-          Boolean(parsed.casePackages[params.safeFilter]?.length) &&
+          ownCasePkgs(params.safeFilter).length > 0 &&
           parsed.cases.some((c) => matchesGoTestParentFilter(c.name, params.safeFilter!)));
       const matchedGoPkgs = new Set(
-        params.safeFilter ? parsed.casePackages[params.safeFilter] ?? [] : []
+        params.safeFilter
+          ? [
+              ...ownCasePkgs(params.safeFilter),
+              ...(rootGoTestName ? ownCasePkgs(rootGoTestName) : []),
+            ]
+          : []
       );
       const ambiguousGoBareFilter = Boolean(
         params.safeFilter && parsedGoFilter && !parsedGoFilter.packageName && matchedGoPkgs.size > 1
@@ -707,16 +727,24 @@ export async function executeInK8sPod(params: {
         exactGoHit &&
         !hasGoLoadErrors &&
         !ambiguousGoBareFilter &&
+        !logsTruncated &&
         parsed.loadErrorItems.length > 0;
       const status =
-        parsed.total === 0 || !exactGoHit || hasGoLoadErrors || ambiguousGoBareFilter
+        logsTruncated ||
+        parsed.total === 0 ||
+        !exactGoHit ||
+        hasGoLoadErrors ||
+        ambiguousGoBareFilter
           ? "ERROR"
           : parsed.passed === parsed.total &&
               (terminatedExitCode === 0 || unrelatedPkgBuildFailure)
             ? "PASSED"
             : "FAILED";
+      const truncatedGoNote = logsTruncated
+        ? "Go structured test output exceeded the 2 MiB capture limit and was truncated; complete test outcomes cannot be verified."
+        : "";
       const zeroMatchNote =
-        (parsed.total === 0 || !exactGoHit) && params.safeFilter
+        !logsTruncated && (parsed.total === 0 || !exactGoHit) && params.safeFilter
           ? `No test matched exact filter "${params.safeFilter}".`
           : "";
       const ambiguityGoNote = ambiguousGoBareFilter
@@ -731,7 +759,9 @@ export async function executeInK8sPod(params: {
         exitCode: terminatedExitCode,
         durationMs,
         stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
-        stderr: [zeroMatchNote, ambiguityGoNote, goLoadErrText].filter(Boolean).join("\n"),
+        stderr: [truncatedGoNote, zeroMatchNote, ambiguityGoNote, goLoadErrText]
+          .filter(Boolean)
+          .join("\n"),
         testCases: parsed.cases,
       };
     }

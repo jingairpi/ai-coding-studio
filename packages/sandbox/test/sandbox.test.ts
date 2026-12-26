@@ -1286,7 +1286,7 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(fnameSuiteCollision.status).toBe("ERROR");
     expect(fnameSuiteCollision.stderr).toContain("Ambiguous exact filter");
 
-    // Ordinary passing test named import.meta.filename is not dropped
+    // Ordinary passing test named import.meta.filename is not dropped — even at line 1, col 1 (before import)
     const fnameTestRes = await executeInSandbox({
       language: "typescript",
       mode: "local-fallback",
@@ -1294,7 +1294,7 @@ describe("packages/sandbox — execution & security isolation", () => {
       testFiles: [
         {
           path: "tests/fname_test.test.ts",
-          content: 'import test from "node:test";\ntest(import.meta.filename, () => {});\n',
+          content: 'test(import.meta.filename, () => {});\nimport test from "node:test";\n',
           readOnly: true,
         },
       ],
@@ -1302,6 +1302,112 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(fnameTestRes.status).toBe("PASSED");
     expect(fnameTestRes.passedCount).toBe(1);
     expect(fnameTestRes.totalCount).toBe(1);
+
+    // Duplicate filename-named tests starting at line 1, col 1 MUST report ambiguity ERROR (never PASSED 1/1)
+    const fnameDupDir = fs.mkdtempSync(path.join(os.tmpdir(), "ais-fname-dup-"));
+    try {
+      fs.mkdirSync(path.join(fnameDupDir, "tests"), { recursive: true });
+      const dupFile = path.join(fnameDupDir, "tests/fname_dup.test.mjs");
+      fs.writeFileSync(
+        dupFile,
+        'test(import.meta.filename, () => {});\nimport test from "node:test";\ntest(import.meta.filename, () => {});\n'
+      );
+      const runnerFile = path.join(fnameDupDir, "_ais_runner.mjs");
+      fs.writeFileSync(
+        runnerFile,
+        buildNodeRunnerScript(RESULT_MARKER, ["tests/fname_dup.test.mjs"])
+      );
+      let stdout = "";
+      let exitCode = 0;
+      try {
+        stdout = execFileSync(process.execPath, [runnerFile], {
+          cwd: fnameDupDir,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            AIS_TEST_FILTER: `tests/fname_dup.test.mjs::${fs.realpathSync(dupFile)}`,
+          },
+        });
+      } catch (err: unknown) {
+        const e = err as { status?: number; stdout?: string };
+        exitCode = e.status ?? 1;
+        stdout = e.stdout ?? "";
+      }
+      expect(exitCode).toBe(1);
+      const parsed = parseMarkerOutput(stdout, RESULT_MARKER);
+      expect(parsed?.loadErrors?.some((m) => m.includes("Ambiguous exact filter"))).toBe(true);
+    } finally {
+      fs.rmSync(fnameDupDir, { recursive: true, force: true });
+    }
+
+    // Suites containing exclusively skipped or TODO children MUST NOT report a false PASSED 1/1
+    const suiteOnlySkippedTodo = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/suite_skip_todo.test.ts",
+          content: [
+            'import { describe, it } from "node:test";',
+            'describe("works", () => {',
+            '  it("pending", (t) => t.todo(""));',
+            '  it("disabled", (t) => t.skip(""));',
+            '  it.todo("throwing_todo", () => { throw new Error("expected"); });',
+            "});",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(suiteOnlySkippedTodo.status).toBe("ERROR");
+    expect(suiteOnlySkippedTodo.totalCount).toBe(0);
+
+    const suiteOnlySkippedTodoFiltered = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/suite_skip_todo.test.ts::works",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/suite_skip_todo.test.ts",
+          content: [
+            'import { describe, it } from "node:test";',
+            'describe("works", () => {',
+            '  it("pending", (t) => t.todo(""));',
+            '  it("disabled", (t) => t.skip(""));',
+            "});",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(suiteOnlySkippedTodoFiltered.status).toBe("ERROR");
+    expect(suiteOnlySkippedTodoFiltered.totalCount).toBe(0);
+
+    // Suite with at least one real passing child alongside skipped/todo children still reports PASSED 1/1
+    const suiteMixedActive = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/suite_mixed.test.ts::works",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/suite_mixed.test.ts",
+          content: [
+            'import { describe, it } from "node:test";',
+            'describe("works", () => {',
+            '  it("real", () => {});',
+            '  it("disabled", (t) => t.skip(""));',
+            "});",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(suiteMixedActive.status).toBe("PASSED");
+    expect(suiteMixedActive.passedCount).toBe(1);
+    expect(suiteMixedActive.totalCount).toBe(1);
 
     // Empty-string skip("") and todo("") reasons MUST remain skipped/todo (ERROR 0/0, never PASSED 1/1)
     const emptySkipRes = await executeInSandbox({

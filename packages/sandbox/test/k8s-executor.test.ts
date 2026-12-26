@@ -792,5 +792,87 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
         await bareMock.close();
       }
     }
+
+    // Truncated (>2 MiB) Go structured JSON log stream MUST fail closed with ERROR (never false PASSED 1/1)
+    const hugeLines = [
+      '{"Action":"run","Package":"example/a","Test":"TestOK"}',
+      '{"Action":"pass","Package":"example/a","Test":"TestOK","Elapsed":0.01}',
+      '{"Action":"pass","Package":"example/a","Elapsed":0.02}',
+      ...Array.from(
+        { length: 650 },
+        (_, i) =>
+          `{"Action":"output","Package":"example/b","Test":"TestOK","Output":"${i}:${"x".repeat(4000)}\\n"}`
+      ),
+      '{"Action":"skip","Package":"example/b","Test":"TestOK","Elapsed":0.01}',
+      '{"Action":"pass","Package":"example/b","Elapsed":0.02}',
+    ].join("\n");
+    const truncMock = await startMockK8sServer({
+      onPodGet: () => ({
+        body: {
+          status: {
+            phase: "Succeeded",
+            containerStatuses: [{ state: { terminated: { exitCode: 0 } } }],
+          },
+        },
+      }),
+      onPodLogs: () => ({ body: hugeLines }),
+    });
+    try {
+      process.env.K8S_API_URL = truncMock.apiUrl;
+      const truncRes = await executeInSandbox({
+        language: "go",
+        mode: "k8s",
+        testNameFilter: "TestOK",
+        workspaceFiles: [
+          { path: "go.mod", content: "module example\n\ngo 1.22\n", readOnly: true },
+          { path: "a/a.go", content: "package a\n", readOnly: false },
+          { path: "b/b.go", content: "package b\n", readOnly: false },
+        ],
+        testFiles: [
+          { path: "a/a_test.go", content: "package a\n", readOnly: true },
+          { path: "b/b_test.go", content: "package b\n", readOnly: true },
+        ],
+      });
+      expect(truncRes.status).toBe("ERROR");
+      expect(truncRes.stderr).toMatch(/truncated|Ambiguous exact filter/i);
+    } finally {
+      await truncMock.close();
+    }
+
+    // Prototype key filter ("constructor") must never throw on casePackages lookup
+    const protoMock = await startMockK8sServer({
+      onPodGet: () => ({
+        body: {
+          status: {
+            phase: "Succeeded",
+            containerStatuses: [{ state: { terminated: { exitCode: 0 } } }],
+          },
+        },
+      }),
+      onPodLogs: () => ({
+        body: [
+          '{"Action":"run","Package":"example/a","Test":"TestOK"}',
+          '{"Action":"pass","Package":"example/a","Test":"TestOK","Elapsed":0.01}',
+          '{"Action":"pass","Package":"example/a","Elapsed":0.02}',
+        ].join("\n"),
+      }),
+    });
+    try {
+      process.env.K8S_API_URL = protoMock.apiUrl;
+      const protoRes = await executeInSandbox({
+        language: "go",
+        mode: "k8s",
+        testNameFilter: "constructor",
+        workspaceFiles: [
+          { path: "go.mod", content: "module example\n\ngo 1.22\n", readOnly: true },
+          { path: "a/a.go", content: "package a\n", readOnly: false },
+        ],
+        testFiles: [{ path: "a/a_test.go", content: "package a\n", readOnly: true }],
+      });
+      expect(protoRes.status).toBe("ERROR");
+      expect(protoRes.stderr).toContain('No test matched exact filter "constructor"');
+    } finally {
+      await protoMock.close();
+    }
   });
 });
