@@ -1054,16 +1054,17 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(emptyQualified.status).toBe("ERROR");
     expect(emptyQualified.totalCount).toBe(0);
 
-    // Same-file nested duplicate name: top-level test("works") vs describe("group", () => it("works", throw))
+    // Same-file nested duplicate name: ambiguous collision MUST return ERROR (never false pass via nested side effects)
     const nestedFiles = [
       {
         path: "tests/nested.test.ts",
         content: [
           'import test, { describe, it } from "node:test";',
-          'test("works", () => {});',
+          "let ready = false;",
           'describe("group", () => {',
-          '  it("works", () => { throw new Error("should not run"); });',
+          '  it("works", () => { ready = true; throw new Error("nested fails"); });',
           "});",
+          'test("works", () => { if (!ready) throw new Error("needs nested side effect"); });',
         ].join("\n"),
         readOnly: true,
       },
@@ -1075,10 +1076,31 @@ describe("packages/sandbox — execution & security isolation", () => {
       workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
       testFiles: nestedFiles,
     });
-    expect(nestedTopOnly.status).toBe("PASSED");
-    expect(nestedTopOnly.passedCount).toBe(1);
-    expect(nestedTopOnly.totalCount).toBe(1);
-    expect(nestedTopOnly.testCases.map((c) => c.name)).toEqual(["tests/nested.test.ts::works"]);
+    expect(nestedTopOnly.status).toBe("ERROR");
+    expect(nestedTopOnly.stderr).toContain("Ambiguous exact filter");
+
+    // Side-effecting nested collision where nested it("works") mutates state to make top-level pass -> MUST still be ERROR
+    const nestedSideEffectFiles = [
+      {
+        path: "tests/nested_se.test.ts",
+        content: [
+          'import test, { describe, it } from "node:test";',
+          "let ready = false;",
+          'describe("unrelated", () => { it("works", () => { ready = true; }); });',
+          'test("works", () => { if (!ready) throw new Error("broken"); });',
+        ].join("\n"),
+        readOnly: true,
+      },
+    ];
+    const nestedSideEffect = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/nested_se.test.ts::works",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: nestedSideEffectFiles,
+    });
+    expect(nestedSideEffect.status).toBe("ERROR");
+    expect(nestedSideEffect.stderr).toContain("Ambiguous exact filter");
 
     const nestedGroupOnly = await executeInSandbox({
       language: "typescript",
@@ -1091,6 +1113,28 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(nestedGroupOnly.passedCount).toBe(0);
     expect(nestedGroupOnly.totalCount).toBe(1);
     expect(nestedGroupOnly.testCases.map((c) => c.name)).toEqual(["tests/nested.test.ts::group"]);
+
+    // Duplicate top-level test names within one file -> explicit ambiguity ERROR
+    const dupTopFiles = [
+      {
+        path: "tests/dup.test.ts",
+        content: [
+          'import test from "node:test";',
+          'test("works", () => {});',
+          'test("works", () => { throw new Error("broken"); });',
+        ].join("\n"),
+        readOnly: true,
+      },
+    ];
+    const dupTopRes = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/dup.test.ts::works",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: dupTopFiles,
+    });
+    expect(dupTopRes.status).toBe("ERROR");
+    expect(dupTopRes.stderr).toContain("Ambiguous exact filter");
   });
 
   it("handles native node:test filtering across CJS, .only/.describe aliases, async suites, callback (t, done), named exports, todo failures, and leading-space names", async () => {
@@ -1308,6 +1352,169 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(spaceDistinct.passedCount).toBe(0);
     expect(spaceDistinct.totalCount).toBe(1);
     expect(spaceDistinct.testCases.map((c) => c.name)).toEqual(["tests/space.test.ts:: works"]);
+
+    // 8. Punctuation-rich valid Node test names (apostrophe, ?, %, <anonymous>) rerun cleanly
+    const punctName = "doesn't crash? 50% <anonymous>";
+    const punctRes = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: `tests/punct.test.ts::${punctName}`,
+      workspaceFiles: noopWs,
+      testFiles: [
+        {
+          path: "tests/punct.test.ts",
+          content: `import test from "node:test";\ntest(${JSON.stringify(punctName)}, () => {});\n`,
+          readOnly: true,
+        },
+      ],
+    });
+    expect(punctRes.status).toBe("PASSED");
+    expect(punctRes.passedCount).toBe(1);
+    expect(punctRes.totalCount).toBe(1);
+    expect(punctRes.testCases.map((c) => c.name)).toEqual([`tests/punct.test.ts::${punctName}`]);
+
+    // 9. Test named after its own file is reported & rerunnable (not mistaken for synthetic file event)
+    const sameNameRes = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: noopWs,
+      testFiles: [
+        {
+          path: "tests/same.test.ts",
+          content: 'import test from "node:test";\ntest("same.test.ts", () => {});\n',
+          readOnly: true,
+        },
+      ],
+    });
+    expect(sameNameRes.status).toBe("PASSED");
+    expect(sameNameRes.testCases.map((c) => c.name)).toEqual(["tests/same.test.ts::same.test.ts"]);
+
+    const sameNameFiltered = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/same.test.ts::same.test.ts",
+      workspaceFiles: noopWs,
+      testFiles: [
+        {
+          path: "tests/same.test.ts",
+          content: 'import test from "node:test";\ntest("same.test.ts", () => {});\n',
+          readOnly: true,
+        },
+      ],
+    });
+    expect(sameNameFiltered.status).toBe("PASSED");
+    expect(sameNameFiltered.passedCount).toBe(1);
+    expect(sameNameFiltered.totalCount).toBe(1);
+
+    // 10. TODO-only official file alongside a passing file does not trigger spurious empty-file ERROR
+    const todoOnlySecondFile = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: noopWs,
+      testFiles: [
+        {
+          path: "tests/pass.test.ts",
+          content: 'import test from "node:test";\ntest("ok", () => {});\n',
+          readOnly: true,
+        },
+        {
+          path: "tests/todo_only.test.ts",
+          content: 'import test from "node:test";\ntest.todo("pending", () => { throw new Error("todo"); });\n',
+          readOnly: true,
+        },
+      ],
+    });
+    expect(todoOnlySecondFile.status).toBe("PASSED");
+    expect(todoOnlySecondFile.passedCount).toBe(1);
+    expect(todoOnlySecondFile.totalCount).toBe(1);
+  }, 45_000);
+
+  it("attributes helper-registered TypeScript tests to their authoritative official entry file across single and multi-file suites", async () => {
+    // Case A: Single official test file registering tests through a helper module
+    const helperWorkspace = [
+      {
+        path: "tests/helpers.ts",
+        content: 'import test from "node:test";\nexport const check = (n: string, f: () => void) => test(n, f);\n',
+        readOnly: true,
+      },
+    ];
+    const singleHelperTest = [
+      {
+        path: "tests/a.test.ts",
+        content: 'import { check } from "./helpers.ts";\ncheck("adds", () => {});\n',
+        readOnly: true,
+      },
+    ];
+    const singleUnfiltered = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: helperWorkspace,
+      testFiles: singleHelperTest,
+    });
+    expect(singleUnfiltered.status).toBe("PASSED");
+    expect(singleUnfiltered.testCases.map((c) => c.name)).toEqual(["tests/a.test.ts::adds"]);
+
+    const singleRerun = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/a.test.ts::adds",
+      workspaceFiles: helperWorkspace,
+      testFiles: singleHelperTest,
+    });
+    expect(singleRerun.status).toBe("PASSED");
+    expect(singleRerun.passedCount).toBe(1);
+    expect(singleRerun.totalCount).toBe(1);
+
+    // Case B: Two official files where b.test.ts calls a helper exported from a.test.ts
+    const crossHelperTests = [
+      {
+        path: "tests/a.test.ts",
+        content: [
+          'import test from "node:test";',
+          "export function register(ok: boolean) {",
+          '  test("works", () => { if (!ok) throw new Error("broken"); });',
+          "}",
+          'if (process.argv[1]?.endsWith("a.test.ts")) register(true);',
+        ].join("\n"),
+        readOnly: true,
+      },
+      {
+        path: "tests/b.test.ts",
+        content: [
+          'import test from "node:test";',
+          'import { register } from "./a.test.ts";',
+          'test("smoke", () => {});',
+          "register(false);",
+        ].join("\n"),
+        readOnly: true,
+      },
+    ];
+    const crossFull = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: crossHelperTests,
+    });
+    expect(crossFull.status).toBe("FAILED");
+    expect(crossFull.passedCount).toBe(2);
+    expect(crossFull.totalCount).toBe(3);
+    expect(crossFull.testCases.map((c) => `${c.name}:${c.passed}`).sort()).toEqual([
+      "tests/a.test.ts::works:true",
+      "tests/b.test.ts::smoke:true",
+      "tests/b.test.ts::works:false",
+    ]);
+
+    const rerunFailed = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/b.test.ts::works",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: crossHelperTests,
+    });
+    expect(rerunFailed.status).toBe("FAILED");
+    expect(rerunFailed.passedCount).toBe(0);
+    expect(rerunFailed.totalCount).toBe(1);
+    expect(rerunFailed.testCases.map((c) => c.name)).toEqual(["tests/b.test.ts::works"]);
   }, 45_000);
 
   it("reports multi-file bare-filter premature exit and missing manifest test files as ERROR", async () => {

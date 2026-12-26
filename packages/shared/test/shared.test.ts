@@ -257,7 +257,12 @@ describe("packages/shared — workspace diff", () => {
     expect(sanitizeTestNameFilter("handles edge case (a, b) [v2]")).toBe(
       "handles edge case (a, b) [v2]"
     );
+    expect(sanitizeTestNameFilter("tests/a.test.ts::doesn't crash? 50% <anonymous>")).toBe(
+      "tests/a.test.ts::doesn't crash? 50% <anonymous>"
+    );
+    expect(sanitizeTestNameFilter("tests/a.test.ts:: works")).toBe("tests/a.test.ts:: works");
     expect(() => sanitizeTestNameFilter("test; rm -rf /")).toThrow();
+    expect(() => sanitizeTestNameFilter("test && whoami")).toThrow();
     expect(validateLogoUrl("https://example.com/logo.png")).toBe("https://example.com/logo.png");
     expect(() => validateLogoUrl("javascript:alert(1)")).toThrow();
     expect(() => validateLogoUrl("data:image/svg+xml;base64,PHNjcmlwdD4=")).toThrow();
