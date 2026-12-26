@@ -31,6 +31,7 @@ import {
   RubricTemplateSchema,
   sanitizeTestNameFilter,
   sanitizeWorkspacePath,
+  StrictRubricSchema,
   SubmitDecisionSchema,
   validateLogoUrl,
 } from "../src/index.ts";
@@ -682,7 +683,7 @@ describe("packages/shared — workspace diff", () => {
     }
   });
 
-  it("rejects whitespace-only rubric names, descriptions, and anchors across schemas and templates", () => {
+  it("rejects whitespace-only rubric text on authoring schemas while preserving stored-snapshot compatibility", () => {
     const validDim = {
       key: "correctness",
       name: "Correctness",
@@ -690,19 +691,31 @@ describe("packages/shared — workspace diff", () => {
       weight: 100,
       anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
     };
-    expect(() => RubricSchema.parse([validDim])).not.toThrow();
-    expect(() => RubricSchema.parse([{ ...validDim, name: "   " }])).toThrow();
-    expect(() => RubricSchema.parse([{ ...validDim, description: "\t\n " }])).toThrow();
-    expect(() =>
-      RubricSchema.parse([{ ...validDim, anchors: { ...validDim.anchors, "2": "  " } }])
-    ).toThrow();
+    const legacyBlankAnchorDim = {
+      ...validDim,
+      anchors: { ...validDim.anchors, "2": "  " },
+    };
+
+    // Authoring schemas strictly reject blank rubric fields
+    expect(() => StrictRubricSchema.parse([validDim])).not.toThrow();
+    expect(() => StrictRubricSchema.parse([{ ...validDim, name: "   " }])).toThrow();
+    expect(() => StrictRubricSchema.parse([{ ...validDim, description: "\t\n " }])).toThrow();
+    expect(() => StrictRubricSchema.parse([legacyBlankAnchorDim])).toThrow();
     expect(() =>
       RubricTemplateSchema.parse({
         id: "blank-anchor-tpl",
         name: "Template",
+        description: "Valid template description",
         dimensions: [{ ...validDim, anchors: { ...validDim.anchors, "4": "   " } }],
       })
     ).toThrow();
+
+    // Stored-snapshot RubricSchema stays backward-compatible so existing sessions
+    // can still be evaluated, manually decided, and exported after upgrade
+    expect(() => RubricSchema.parse([legacyBlankAnchorDim])).not.toThrow();
+    expect(() =>
+      RubricSchema.parse([{ ...validDim, name: " ", description: " " }])
+    ).not.toThrow();
   });
 
   it("rejects non-string manifest slug/language and detects non-canonical persisted DB drift", async () => {

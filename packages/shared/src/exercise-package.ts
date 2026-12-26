@@ -5,8 +5,8 @@ import {
   DifficultySchema,
   HiddenPhaseSchema,
   LanguageSchema,
-  RubricDimensionSchema,
-  RubricSchema,
+  StrictRubricDimensionSchema,
+  StrictRubricSchema,
   type CodeFile,
   type HiddenPhase,
   type RubricDimension,
@@ -16,7 +16,7 @@ export const RubricTemplateSchema = z.object({
   id: z.string().min(2).max(80).regex(/^[a-z0-9-]+$/),
   name: z.string().min(2).max(120),
   description: z.string().min(4).max(500),
-  dimensions: RubricSchema,
+  dimensions: StrictRubricSchema,
 });
 export type RubricTemplate = z.infer<typeof RubricTemplateSchema>;
 
@@ -32,7 +32,7 @@ export const ExercisePackageSchema = z.object({
   visibleTests: z.array(CodeFileSchema).min(1),
   hiddenTests: z.array(CodeFileSchema).default([]),
   hiddenPhases: z.array(HiddenPhaseSchema).default([]),
-  rubric: RubricSchema,
+  rubric: StrictRubricSchema,
   defaultCodingModelId: z.string().nullable().optional(),
   defaultSystemPrompt: z
     .string()
@@ -461,6 +461,6 @@ export function resolveRubricFromTemplate(
       ...d,
       weight: overrides[d.key] !== undefined ? overrides[d.key] : d.weight,
     }));
-  const extraDims = (options?.addDimensions ?? []).map((d) => RubricDimensionSchema.parse(d));
-  return RubricSchema.parse([...baseDims, ...extraDims]);
+  const extraDims = (options?.addDimensions ?? []).map((d) => StrictRubricDimensionSchema.parse(d));
+  return StrictRubricSchema.parse([...baseDims, ...extraDims]);
 }

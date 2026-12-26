@@ -291,4 +291,81 @@ describe("apps/web — zero-leakage security DTO projections", () => {
     expect(rendered).not.toContain("<script>alert(1)</script>");
     expect(rendered).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
   });
+
+  it("allows persisted legacy sessions with whitespace-only rubric fields to be parsed, scored, and exported", async () => {
+    const { RubricSchema, computeFinalScoreWithOverrides } = await import("@ais/shared");
+    const legacyRubricJson = JSON.stringify([
+      {
+        key: "correctness",
+        name: "Correctness",
+        description: " ",
+        weight: 100,
+        anchors: { "1": "Low", "2": " ", "3": "Good", "4": "Great" },
+      },
+    ]);
+    const parsed = RubricSchema.parse(JSON.parse(legacyRubricJson));
+    expect(parsed).toHaveLength(1);
+    const manualFinal = computeFinalScoreWithOverrides(parsed, [], [
+      { dimensionKey: "correctness", score: 3 },
+    ]);
+    expect(manualFinal.finalWeightedScore).toBe(66.7);
+
+    const html = formatPacketAsHtml(
+      {
+        exportedAt: new Date().toISOString(),
+        session: {
+          id: "sess-legacy-rubric",
+          status: "DECIDED",
+          candidateName: "Legacy Candidate",
+          candidateEmail: "legacy@example.com",
+          interviewer: { id: "u1", name: "Staff", email: "s@b.com" },
+          codingModel: { id: "m1", name: "Mock", provider: "MOCK", modelId: "mock" },
+          evaluatorModel: { id: "m1", name: "Mock", provider: "MOCK", modelId: "mock" },
+          startedAt: new Date().toISOString(),
+          submittedAt: new Date().toISOString(),
+          aiTurnsUsed: 0,
+          aiTokensUsed: 0,
+          estimatedCodingCostUsd: 0,
+        },
+        problem: { title: "Legacy Task", language: "python", difficulty: "MEDIUM", version: 1 },
+        revealedPhaseIds: [],
+        rubric: parsed,
+        evaluation: {
+          status: "COMPLETED",
+          aiWeightedScore: null,
+          finalWeightedScore: manualFinal.finalWeightedScore,
+          humanAiDelta: null,
+          decision: "HIRE",
+          decisionRationale: "Manually calibrated",
+          decidedBy: "Staff",
+          decidedAt: new Date().toISOString(),
+          aiSummary: "Manual fallback",
+          aiStrengths: [],
+          aiRisks: [],
+          openQuestionsForDebrief: [],
+          interviewerSummary: "Solid work",
+          metrics: null,
+          aiDimensions: [],
+          interviewerOverrides: [{ dimensionKey: "correctness", score: 3 }],
+        },
+        interviewerNotes: [],
+        runs: [],
+        aiTranscript: [],
+        finalFiles: [{ path: "app.py", content: "x = 1\n" }],
+        snapshotCount: 1,
+        timelineCount: 1,
+      },
+      {
+        appName: "Acme Hire",
+        tagline: "Tech",
+        logoUrl: null,
+        primaryColor: "#4f46e5",
+        accentColor: "#059669",
+        surfaceColor: "#f8fafc",
+        ideSurfaceColor: "#0f172a",
+      }
+    );
+    expect(html).toContain("Legacy Candidate");
+    expect(html).toContain("Final: <b>3/4</b>");
+  });
 });

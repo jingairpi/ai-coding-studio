@@ -12,9 +12,9 @@ import {
   LanguageSchema,
   normalizeAndValidateExercise,
   resolveRubricFromTemplate,
-  RubricSchema,
   RubricTemplateSchema,
   sanitizeWorkspacePath,
+  StrictRubricSchema,
   type CodeFile,
   type HiddenPhase,
   type NormalizedExercise,
@@ -179,7 +179,7 @@ async function resolveRubric(
   }
 
   const raw = await fs.readFile(rubricPath, "utf8");
-  return RubricSchema.parse(JSON.parse(raw));
+  return StrictRubricSchema.parse(JSON.parse(raw));
 }
 
 function mapTestPath(rel: string, language: string, testPathPrefix?: unknown): string {
