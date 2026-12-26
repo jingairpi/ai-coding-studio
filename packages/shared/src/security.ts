@@ -1,4 +1,4 @@
-import type { CodeFile } from "./types.ts";
+import type { CodeFile, HiddenPhase } from "./types.ts";
 
 const RESERVED_FILENAMES = new Set([
   "_ais_runner.py",
@@ -57,6 +57,30 @@ export function sanitizeWorkspacePath(rawPath: string): string {
 
 function pathsCollideAsAncestorOrDescendant(a: string, b: string): boolean {
   return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+/**
+ * Returns files from unrevealed phases that remain write-protected for the candidate.
+ * Any path already introduced as editable (!readOnly) in starterFiles OR in an already-revealed
+ * phase remains writable even if a later unrevealed phase also references that path.
+ */
+export function getProtectedUnrevealedPhaseFiles(
+  starterFiles: ReadonlyArray<CodeFile>,
+  hiddenPhases: ReadonlyArray<HiddenPhase> = [],
+  revealedPhaseIds: ReadonlySet<string> = new Set()
+): CodeFile[] {
+  const alreadyEditablePaths = new Set<string>([
+    ...starterFiles.filter((f) => !f.readOnly).map((f) => sanitizeWorkspacePath(f.path)),
+    ...hiddenPhases
+      .filter((ph) => revealedPhaseIds.has(ph.id))
+      .flatMap((ph) => ph.files)
+      .filter((f) => !f.readOnly)
+      .map((f) => sanitizeWorkspacePath(f.path)),
+  ]);
+  return hiddenPhases
+    .filter((ph) => !revealedPhaseIds.has(ph.id))
+    .flatMap((ph) => ph.files)
+    .filter((f) => !alreadyEditablePaths.has(sanitizeWorkspacePath(f.path)));
 }
 
 export function assertCandidateCanWritePath(

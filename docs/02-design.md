@@ -143,7 +143,7 @@ sequenceDiagram
 
   I->>Ctrl: POST REVEAL_PHASE (phaseId)
   Ctrl->>DB: Lock ACTIVE session row; create missing files or update existing readOnly files only (never overwrite candidate edits)
-  Ctrl->>DB: Persist revealedPhaseIdsJson, create snapshot, append PHASE_REVEALED(ALL)
+  Ctrl->>DB: Persist revealedPhaseIdsJson and PHASE_REVEALED(ALL) atomically, then create best-effort snapshot
   Ctrl->>Bus: Emit wake-up signal
   Bus-->>C: Candidate SSE catches up ordered DB events and refreshes file tree + notice
 ```

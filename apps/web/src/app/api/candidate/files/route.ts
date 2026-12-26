@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   assertCandidateCanWritePath,
+  getProtectedUnrevealedPhaseFiles,
   parseJsonWithSchema,
   ProblemSnapshotSchema,
 } from "@ais/shared";
@@ -41,12 +42,12 @@ export async function PUT(req: Request) {
       ProblemSnapshotSchema
     );
 
-    const starterPaths = new Set(problemSnapshot.starterFiles.map((f) => f.path));
     const revealedIds = new Set(JSON.parse(latest.revealedPhaseIdsJson || "[]") as string[]);
-    const unrevealedPhaseFiles = (problemSnapshot.hiddenPhases ?? [])
-      .filter((ph) => !revealedIds.has(ph.id))
-      .flatMap((ph) => ph.files)
-      .filter((f) => !starterPaths.has(f.path));
+    const unrevealedPhaseFiles = getProtectedUnrevealedPhaseFiles(
+      problemSnapshot.starterFiles,
+      problemSnapshot.hiddenPhases ?? [],
+      revealedIds
+    );
 
     const existingWorkspaceRows = await prisma.workspaceFile.findMany({
       where: { sessionId: latest.id },
@@ -81,6 +82,18 @@ export async function PUT(req: Request) {
       if (activeLock.count === 0) {
         return { kind: "NOT_ACTIVE" as const };
       }
+      const freshSession = await tx.interviewSession.findUnique({
+        where: { id: latest.id },
+        select: { revealedPhaseIdsJson: true },
+      });
+      const freshRevealedIds = new Set(
+        JSON.parse(freshSession?.revealedPhaseIdsJson || "[]") as string[]
+      );
+      const freshUnrevealedPhaseFiles = getProtectedUnrevealedPhaseFiles(
+        problemSnapshot.starterFiles,
+        problemSnapshot.hiddenPhases ?? [],
+        freshRevealedIds
+      );
       const allCurrentFiles = await tx.workspaceFile.findMany({
         where: { sessionId: latest.id },
         select: { path: true, content: true, readOnly: true },
@@ -94,7 +107,7 @@ export async function PUT(req: Request) {
           ...problemSnapshot.visibleTests.map((t) => ({ ...t, readOnly: true })),
         ],
         problemSnapshot.hiddenTests,
-        unrevealedPhaseFiles,
+        freshUnrevealedPhaseFiles,
         [
           ...allCurrentFiles.map((r) => r.path),
           ...allPhaseFiles.map((f) => f.path),

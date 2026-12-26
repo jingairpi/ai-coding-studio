@@ -1,0 +1,372 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  createCoalescedReconciler,
+  inspectTargetedTurnStatus,
+} from "../src/lib/chat-recovery.ts";
+import { finishActiveTurn, startActiveTurn } from "../src/lib/turn-store.ts";
+
+// Mock session-service and prisma so we can exercise GET /api/candidate/chat?replay=1
+// directly against controlled DB states without touching the local SQLite database.
+type MockMsgRow = {
+  id: string;
+  sessionId: string;
+  seq: number;
+  role: "USER" | "ASSISTANT";
+  content: string;
+  planMode: boolean;
+  contextMetaJson: string | null;
+  appliedCount: number;
+  hunksKept: number;
+  hunksUndone: number;
+  createdAt: Date;
+};
+
+type MockSessionRow = {
+  id: string;
+  activeChatTurnToken: string | null;
+  activeChatTurnExpiresAt: Date | null;
+  aiPolicySnapshotJson: string;
+  aiTurnsUsed: number;
+  aiTokensUsed: number;
+};
+
+const { mockState, mockTx } = vi.hoisted(() => {
+  const state = {
+    sessionId: "sess-replay-test",
+    session: null as MockSessionRow | null,
+    messages: [] as MockMsgRow[],
+    onSnapshotTick: null as (() => void) | null,
+  };
+
+  const tx = {
+    interviewSession: {
+      findUnique: vi.fn(async () => state.session),
+    },
+    aiMessage: {
+      findFirst: vi.fn(async (args?: {
+        where?: {
+          role?: string;
+          seq?: { gt?: number; lt?: number };
+        };
+        orderBy?: { seq?: "asc" | "desc" };
+      }) => {
+        let rows = [...state.messages];
+        if (args?.where?.role) {
+          rows = rows.filter((r) => r.role === args.where!.role);
+        }
+        if (typeof args?.where?.seq?.gt === "number") {
+          rows = rows.filter((r) => r.seq > args.where!.seq!.gt!);
+        }
+        if (typeof args?.where?.seq?.lt === "number") {
+          rows = rows.filter((r) => r.seq < args.where!.seq!.lt!);
+        }
+        rows.sort((a, b) =>
+          args?.orderBy?.seq === "asc" ? a.seq - b.seq : b.seq - a.seq
+        );
+        return rows[0] ?? null;
+      }),
+      findMany: vi.fn(async (args?: {
+        where?: { role?: string };
+        orderBy?: { seq?: "asc" | "desc" };
+        take?: number;
+      }) => {
+        let rows = [...state.messages];
+        if (args?.where?.role) {
+          rows = rows.filter((r) => r.role === args.where!.role);
+        }
+        rows.sort((a, b) =>
+          args?.orderBy?.seq === "asc" ? a.seq - b.seq : b.seq - a.seq
+        );
+        return typeof args?.take === "number" ? rows.slice(0, args.take) : rows;
+      }),
+    },
+  };
+
+  return { mockState: state, mockTx: tx };
+});
+
+vi.mock("@/lib/prisma", () => ({
+  ensureDbReady: vi.fn(async () => undefined),
+  prisma: {
+    $transaction: vi.fn(async (fn: (tx: typeof mockTx) => Promise<unknown>) => {
+      mockState.onSnapshotTick?.();
+      return fn(mockTx);
+    }),
+    aiMessage: mockTx.aiMessage,
+  },
+}));
+
+vi.mock("@/lib/session-service", () => ({
+  requireCandidateSession: vi.fn(async () => ({
+    session: { id: mockState.sessionId },
+  })),
+  checkAndEnforceTimeout: vi.fn(),
+  claimChatTurnLease: vi.fn(),
+  releaseChatTurnLease: vi.fn(),
+  renewChatTurnLease: vi.fn(),
+  toRuntimeModelConfig: vi.fn(),
+}));
+
+import { GET as chatReplayGET } from "../src/app/api/candidate/chat/route.ts";
+
+function makeAiPolicyJson() {
+  return JSON.stringify({
+    systemPrompt: "Help candidate.",
+    maxTurns: 10,
+    maxTokens: 20_000,
+    allowFileContext: true,
+  });
+}
+
+function makeMsg(
+  seq: number,
+  role: "USER" | "ASSISTANT",
+  content: string,
+  clientRequestId?: string
+): MockMsgRow {
+  return {
+    id: `msg-${seq}`,
+    sessionId: mockState.sessionId,
+    seq,
+    role,
+    content,
+    planMode: false,
+    contextMetaJson: clientRequestId ? JSON.stringify({ clientRequestId }) : null,
+    appliedCount: 0,
+    hunksKept: 0,
+    hunksUndone: 0,
+    createdAt: new Date("2026-01-01T00:00:00Z"),
+  };
+}
+
+async function readSseEvents(res: Response): Promise<Array<{ event: string; data: Record<string, unknown> }>> {
+  const text = await res.text();
+  const events: Array<{ event: string; data: Record<string, unknown> }> = [];
+  for (const frame of text.split("\n\n")) {
+    if (!frame.trim() || frame.trim().startsWith(":")) continue;
+    let event = "message";
+    let dataStr = "";
+    for (const line of frame.split("\n")) {
+      if (line.startsWith("event:")) event = line.slice(6).trim();
+      else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+    }
+    if (dataStr) events.push({ event, data: JSON.parse(dataStr) });
+  }
+  return events;
+}
+
+describe("apps/web — targeted turn pairing and coalesced reconciliation", () => {
+  it("never attributes a later turn's ASSISTANT response to an earlier failed USER prompt", () => {
+    const msgs = [
+      { id: "m10", seq: 10, role: "USER", clientRequestId: "req-A" },
+      { id: "m12", seq: 12, role: "USER", clientRequestId: "req-B" },
+      { id: "m13", seq: 13, role: "ASSISTANT" },
+    ];
+
+    const statusA = inspectTargetedTurnStatus(msgs, "req-A");
+    expect(statusA.status).toBe("SUPERSEDED_FAILED");
+
+    const statusB = inspectTargetedTurnStatus(msgs, "req-B");
+    expect(statusB.status).toBe("COMPLETED");
+    if (statusB.status === "COMPLETED") {
+      expect(statusB.assistantMessage.seq).toBe(13);
+    }
+
+    expect(inspectTargetedTurnStatus([{ id: "m10", seq: 10, role: "USER", clientRequestId: "req-A" }], "req-A").status).toBe(
+      "PENDING"
+    );
+    expect(inspectTargetedTurnStatus(msgs, "req-missing").status).toBe("NOT_FOUND");
+  });
+
+  it("coalesces concurrent reconciliation triggers without invalidating an in-flight slow refresh", async () => {
+    let appliedCount = 0;
+    const resolvers: Array<() => void> = [];
+
+    const reconciler = createCoalescedReconciler(
+      () =>
+        new Promise((resolve) => {
+          resolvers.push(() => {
+            appliedCount += 1;
+            resolve("ok");
+          });
+        }),
+      { sleep: async () => undefined }
+    );
+
+    // Start slow refresh #1 (simulating 11s latency)
+    const p1 = reconciler.trigger();
+    expect(reconciler.isRunning()).toBe(true);
+    expect(resolvers).toHaveLength(1);
+
+    // Simulate multiple heartbeats / CLOSED reconnects arriving while #1 is still in flight
+    const p2 = reconciler.trigger();
+    const p3 = reconciler.trigger();
+    expect(p2).toBe(p1);
+    expect(p3).toBe(p1);
+    expect(resolvers).toHaveLength(1);
+
+    // Slow refresh #1 finishes — its result is applied (NOT discarded!)
+    resolvers[0]();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(appliedCount).toBe(1);
+
+    // Exactly ONE coalesced follow-up pass runs because triggers arrived during #1
+    expect(resolvers).toHaveLength(2);
+    resolvers[1]();
+    await p1;
+    expect(appliedCount).toBe(2);
+    expect(reconciler.hasPending()).toBe(false);
+    expect(reconciler.isRunning()).toBe(false);
+  });
+
+  it("retains hasPending() after retry burst exhaustion so a later heartbeat recovers", async () => {
+    let calls = 0;
+    const reconciler = createCoalescedReconciler(
+      async () => {
+        calls += 1;
+        return calls <= 5 ? "retryable_error" : "ok";
+      },
+      { backoffsMs: [1, 1, 1, 1], sleep: async () => undefined }
+    );
+
+    await reconciler.trigger();
+    expect(calls).toBe(5);
+    expect(reconciler.hasPending()).toBe(true);
+    expect(reconciler.isRunning()).toBe(false);
+
+    // Subsequent heartbeat triggers recovery
+    await reconciler.trigger();
+    expect(calls).toBe(6);
+    expect(reconciler.hasPending()).toBe(false);
+  });
+});
+
+describe("apps/web — GET /api/candidate/chat?replay=1 route behavior", () => {
+  beforeEach(() => {
+    mockState.sessionId = `sess-${Math.random().toString(36).slice(2, 10)}`;
+    mockState.onSnapshotTick = null;
+    mockState.messages = [];
+    mockState.session = {
+      id: mockState.sessionId,
+      activeChatTurnToken: null,
+      activeChatTurnExpiresAt: null,
+      aiPolicySnapshotJson: makeAiPolicyJson(),
+      aiTurnsUsed: 1,
+      aiTokensUsed: 250,
+    };
+  });
+
+  it("rejects cross-turn attribution when targeted USER A failed before USER B + ASSISTANT B", async () => {
+    mockState.messages = [
+      makeMsg(10, "USER", "Prompt A", "req-A"),
+      makeMsg(12, "USER", "Prompt B", "req-B"),
+      makeMsg(13, "ASSISTANT", "Reply to B"),
+    ];
+
+    const res = await chatReplayGET(
+      new Request("http://localhost/api/candidate/chat?replay=1&afterSeq=9&clientRequestId=req-A")
+    );
+    expect(res.status).toBe(200);
+    const events = await readSseEvents(res);
+    expect(events).toHaveLength(1);
+    expect(events[0].event).toBe("error");
+    expect(events[0].data.clientRequestId).toBe("req-A");
+    expect(JSON.stringify(events)).not.toContain("Reply to B");
+  });
+
+  it("waits on an active pre-admission lease instead of prematurely returning 204", async () => {
+    mockState.session = {
+      id: mockState.sessionId,
+      activeChatTurnToken: "lease-token-1",
+      activeChatTurnExpiresAt: new Date(Date.now() + 60_000),
+      aiPolicySnapshotJson: makeAiPolicyJson(),
+      aiTurnsUsed: 0,
+      aiTokensUsed: 0,
+    };
+    let tick = 0;
+    mockState.onSnapshotTick = () => {
+      tick += 1;
+      if (tick === 2) {
+        // POST commits USER A while replay is waiting on the active lease
+        mockState.messages.push(makeMsg(10, "USER", "Prompt A", "req-A"));
+      } else if (tick === 3) {
+        // POST commits ASSISTANT A and clears lease
+        mockState.messages.push(makeMsg(11, "ASSISTANT", "Reply A"));
+        mockState.session!.activeChatTurnToken = null;
+        mockState.session!.activeChatTurnExpiresAt = null;
+        mockState.session!.aiTurnsUsed = 1;
+      }
+    };
+
+    const res = await chatReplayGET(
+      new Request("http://localhost/api/candidate/chat?replay=1&afterSeq=0&clientRequestId=req-A")
+    );
+    expect(res.status).toBe(200);
+    const events = await readSseEvents(res);
+    expect(events.some((e) => e.event === "user" && (e.data.userMessage as { clientRequestId?: string }).clientRequestId === "req-A")).toBe(true);
+    const done = events.find((e) => e.event === "done");
+    expect(done).toBeTruthy();
+    expect((done!.data.assistantMessage as { content: string }).content).toBe("Reply A");
+    expect((done!.data.userMessage as { clientRequestId?: string }).clientRequestId).toBe("req-A");
+  });
+
+  it("emits definitive not_found when an active pre-admission lease ends without admitting the targeted request", async () => {
+    mockState.session = {
+      id: mockState.sessionId,
+      activeChatTurnToken: "lease-token-other",
+      activeChatTurnExpiresAt: new Date(Date.now() + 60_000),
+      aiPolicySnapshotJson: makeAiPolicyJson(),
+      aiTurnsUsed: 0,
+      aiTokensUsed: 0,
+    };
+    let tick = 0;
+    mockState.onSnapshotTick = () => {
+      tick += 1;
+      if (tick === 2) {
+        // Lease finishes without ever inserting req-missing
+        mockState.session!.activeChatTurnToken = null;
+        mockState.session!.activeChatTurnExpiresAt = null;
+      }
+    };
+
+    const res = await chatReplayGET(
+      new Request("http://localhost/api/candidate/chat?replay=1&afterSeq=0&clientRequestId=req-missing")
+    );
+    expect(res.status).toBe(200);
+    const events = await readSseEvents(res);
+    expect(events).toEqual([{ event: "not_found", data: { clientRequestId: "req-missing" } }]);
+  });
+
+  it("returns cached local failed turn error for matching clientRequestId even when afterSeq reached user seq", async () => {
+    const userRow = makeMsg(10, "USER", "Prompt A", "req-failed-A");
+    mockState.messages = [userRow];
+    startActiveTurn(mockState.sessionId, userRow.id, "tok-failed", {
+      id: userRow.id,
+      seq: 10,
+      role: "USER",
+      content: userRow.content,
+      planMode: false,
+      clientRequestId: "req-failed-A",
+      appliedCount: 0,
+      hunksKept: 0,
+      hunksUndone: 0,
+      createdAt: userRow.createdAt.toISOString(),
+    });
+    finishActiveTurn(mockState.sessionId, {
+      error: "Provider rate limited; please retry.",
+    });
+
+    const res = await chatReplayGET(
+      new Request(
+        "http://localhost/api/candidate/chat?replay=1&afterSeq=10&clientRequestId=req-failed-A"
+      )
+    );
+    expect(res.status).toBe(200);
+    const events = await readSseEvents(res);
+    const errEvt = events.find((e) => e.event === "error");
+    expect(errEvt).toBeTruthy();
+    expect(errEvt!.data.clientRequestId).toBe("req-failed-A");
+    expect(errEvt!.data.message).toBe("Provider rate limited; please retry.");
+  });
+});

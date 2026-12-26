@@ -87,12 +87,12 @@ export async function POST(
               },
             ],
           },
-          data: { extraTimeSec: { increment: addSec } },
+          data: { extraTimeSec: { increment: addSec }, lastSeq: { increment: 1 } },
         });
         if (activeLock.count === 0) return { notAllowed: true as const, newExpiresAt: null };
         const current = await tx.interviewSession.findUnique({
           where: { id },
-          select: { expiresAt: true },
+          select: { expiresAt: true, lastSeq: true },
         });
         const newExpiresAt = current?.expiresAt
           ? new Date(current.expiresAt.getTime() + addSec * 1000)
@@ -103,7 +103,21 @@ export async function POST(
             data: { expiresAt: newExpiresAt },
           });
         }
-        return { notAllowed: false as const, newExpiresAt };
+        const payload = {
+          addedMinutes: cmd.minutes,
+          newExpiresAt: newExpiresAt?.toISOString() ?? null,
+        };
+        const evtRecord = await tx.timelineEvent.create({
+          data: {
+            sessionId: id,
+            seq: current!.lastSeq,
+            type: "TIME_EXTENDED",
+            actorRole: auth.staff.role,
+            visibility: "ALL",
+            payloadJson: JSON.stringify(payload),
+          },
+        });
+        return { notAllowed: false as const, newExpiresAt, evtRecord, payload };
       });
       if (extendResult.notAllowed) {
         return Response.json(
@@ -111,15 +125,15 @@ export async function POST(
           { status: 409 }
         );
       }
-      await appendTimelineEvent({
-        sessionId: id,
+      broadcastTimelineEvent({
+        id: extendResult.evtRecord.id,
+        sessionId: extendResult.evtRecord.sessionId,
+        seq: extendResult.evtRecord.seq,
         type: "TIME_EXTENDED",
         actorRole: auth.staff.role,
         visibility: "ALL",
-        payload: {
-          addedMinutes: cmd.minutes,
-          newExpiresAt: extendResult.newExpiresAt?.toISOString() ?? null,
-        },
+        payload: extendResult.payload,
+        createdAt: extendResult.evtRecord.createdAt.toISOString(),
       });
       return Response.json({
         ok: true,
@@ -147,12 +161,12 @@ export async function POST(
               },
             ],
           },
-          data: { updatedAt: now },
+          data: { updatedAt: now, lastSeq: { increment: 1 } },
         });
-        if (lock.count === 0) return false;
+        if (lock.count === 0) return { allowed: false as const };
         const current = await tx.interviewSession.findUnique({
           where: { id },
-          select: { followUpPromptsJson: true },
+          select: { followUpPromptsJson: true, lastSeq: true },
         });
         const existing = parseJsonWithSchema(
           current?.followUpPromptsJson || "[]",
@@ -162,20 +176,33 @@ export async function POST(
           where: { id },
           data: { followUpPromptsJson: JSON.stringify([...existing, item]) },
         });
-        return true;
+        const evtRecord = await tx.timelineEvent.create({
+          data: {
+            sessionId: id,
+            seq: current!.lastSeq,
+            type: "FOLLOWUP_SENT",
+            actorRole: auth.staff.role,
+            visibility: "ALL",
+            payloadJson: JSON.stringify(item),
+          },
+        });
+        return { allowed: true as const, evtRecord };
       });
-      if (!followUpResult) {
+      if (!followUpResult.allowed) {
         return Response.json(
           { error: "Follow-up prompts can only be sent while the session is open" },
           { status: 409 }
         );
       }
-      await appendTimelineEvent({
-        sessionId: id,
+      broadcastTimelineEvent({
+        id: followUpResult.evtRecord.id,
+        sessionId: followUpResult.evtRecord.sessionId,
+        seq: followUpResult.evtRecord.seq,
         type: "FOLLOWUP_SENT",
         actorRole: auth.staff.role,
         visibility: "ALL",
         payload: item,
+        createdAt: followUpResult.evtRecord.createdAt.toISOString(),
       });
       return Response.json({ ok: true, followUp: item });
     }

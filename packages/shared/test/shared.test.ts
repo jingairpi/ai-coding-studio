@@ -13,6 +13,7 @@ import {
   computeWorkspaceDiff,
   filterApplicableByPhases,
   getApplicableRubric,
+  getProtectedUnrevealedPhaseFiles,
   isSessionExpired,
   normalizeAndValidateExercise,
   resolveRubricFromTemplate,
@@ -421,5 +422,87 @@ describe("packages/shared — workspace diff", () => {
     expect(() => assertCandidateCanWritePath("tests", starter, [])).toThrow(/protected path/);
     expect(() => assertCandidateCanWritePath("src", starter, [])).toThrow(/protected path/);
     expect(() => assertCandidateCanWritePath("src/app.py/sub.py", starter, [])).toThrow(/protected path/);
+  });
+
+  it("allows editing already-revealed phase files overlapping later phases and rejects readOnly contradictions", () => {
+    const starter = [{ path: "app.py", content: "def run(): pass\n", readOnly: false }];
+    const phases = [
+      {
+        id: "phase-2",
+        title: "Phase 2",
+        files: [{ path: "helper.py", content: "def h(): return 1\n", readOnly: false }],
+      },
+      {
+        id: "phase-3",
+        title: "Phase 3",
+        files: [{ path: "helper.py", content: "def h(): return 2\n", readOnly: false }],
+      },
+    ];
+
+    // Before Phase 2 is revealed, helper.py is protected
+    const beforeReveal = getProtectedUnrevealedPhaseFiles(starter, phases, new Set());
+    expect(() => assertCandidateCanWritePath("helper.py", starter, [], beforeReveal)).toThrow(
+      /protected path/
+    );
+
+    // Once Phase 2 is revealed, helper.py is editable even though Phase 3 also declares helper.py
+    const afterPhase2 = getProtectedUnrevealedPhaseFiles(starter, phases, new Set(["phase-2"]));
+    expect(afterPhase2.map((f) => f.path)).not.toContain("helper.py");
+    expect(assertCandidateCanWritePath("helper.py", starter, [], afterPhase2)).toBe("helper.py");
+
+    // Package validator rejects conflicting readOnly modes across phases or against starter
+    const basePkg = {
+      slug: "multi-phase-mode-check",
+      title: "Multi-Phase Check",
+      descriptionMd: "# Multi-Phase Task\nImplement run() and helper().",
+      language: "python" as const,
+      difficulty: "MEDIUM" as const,
+      starterFiles: starter,
+      visibleTests: [{ path: "tests/test_vis.py", content: "pass", readOnly: true }],
+      hiddenTests: [{ path: "tests/test_hid.py", content: "pass", readOnly: true }],
+      rubric: [
+        {
+          key: "correctness",
+          name: "Correctness",
+          description: "Tests pass",
+          weight: 100,
+          anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+        },
+      ],
+    };
+
+    // Compatible editable overlap across Phase 2 and Phase 3 is accepted
+    expect(() =>
+      normalizeAndValidateExercise({ ...basePkg, hiddenPhases: phases })
+    ).not.toThrow();
+
+    // Conflicting readOnly vs editable across Phase 2 and Phase 3 is rejected
+    expect(() =>
+      normalizeAndValidateExercise({
+        ...basePkg,
+        hiddenPhases: [
+          phases[0],
+          {
+            id: "phase-3",
+            title: "Phase 3",
+            files: [{ path: "helper.py", content: "# locked", readOnly: true }],
+          },
+        ],
+      })
+    ).toThrow(/conflicts with hiddenPhases\[phase-2\] readOnly setting/);
+
+    // Turning an editable starter file read-only in a hidden phase is rejected
+    expect(() =>
+      normalizeAndValidateExercise({
+        ...basePkg,
+        hiddenPhases: [
+          {
+            id: "phase-2",
+            title: "Phase 2",
+            files: [{ path: "app.py", content: "# locked", readOnly: true }],
+          },
+        ],
+      })
+    ).toThrow(/cannot turn editable starter file read-only/);
   });
 });

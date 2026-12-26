@@ -22,6 +22,11 @@ import {
   Undo2,
   XCircle,
 } from "lucide-react";
+import {
+  createCoalescedReconciler,
+  inspectTargetedTurnStatus,
+  type CoalescedReconciler,
+} from "@/lib/chat-recovery";
 import { BrandMark, useBrand } from "./BrandProvider";
 import { CodeEditor } from "./CodeEditor";
 import { CommandPalette, type PaletteAction } from "./CommandPalette";
@@ -215,6 +220,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   const [planMode, setPlanMode] = useState(false);
   const [includeLastError, setIncludeLastError] = useState(true);
   const [chatSending, setChatSending] = useState(false);
+  const [pendingChatRecovery, setPendingChatRecovery] = useState(false);
   const [streamingText, setStreamingText] = useState<string | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
   const [compactedBanner, setCompactedBanner] = useState(false);
@@ -230,8 +236,12 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   const dirtyContentsRef = useRef<Map<string, { content: string; rev: number }>>(new Map());
   const saveChainsRef = useRef<Map<string, Promise<boolean>>>(new Map());
   const lastPeriodicSnapshotAtRef = useRef<number>(Date.now());
-  const pendingReconcileRef = useRef<boolean>(false);
-  const reconcileSessionRef = useRef<(() => Promise<void>) | null>(null);
+  const reconcilerRef = useRef<CoalescedReconciler | null>(null);
+  const pendingChatTurnRef = useRef<{
+    clientRequestId?: string;
+    afterSeq: number;
+    startedAt: number;
+  } | null>(null);
 
   const hydrate = useCallback((dto: CandidateSessionDTO) => {
     setSession(dto);
@@ -334,10 +344,14 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           if (res.status >= 500 || res.status === 408 || res.status === 429) {
             sawInFlightOrError = true;
             setChatSending(true);
-            const { recovered } = await recoverInterruptedChatTurn(afterSeq, {
+            const rec = await recoverInterruptedChatTurn(afterSeq, {
               accept204AsIdle: true,
             });
-            if (active && !recovered) {
+            if (active && rec.outcome === "PENDING_REMOTE") {
+              pendingChatTurnRef.current = { afterSeq: rec.lastSeq, startedAt: Date.now() };
+              setPendingChatRecovery(true);
+              setChatError("Reconnecting to in-progress AI response...");
+            } else if (active && rec.outcome !== "RECOVERED") {
               setChatError("Unable to reconnect to an in-flight AI response. Please retry.");
             }
           }
@@ -345,20 +359,33 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         }
         sawInFlightOrError = true;
         setChatSending(true);
-        const { receivedTerminal } = await consumeSseChatStream(res.body, afterSeq);
+        const { receivedTerminal, sawAdmittedUser } = await consumeSseChatStream(
+          res.body,
+          afterSeq
+        );
         if (active && !receivedTerminal) {
-          const { recovered } = await recoverInterruptedChatTurn(afterSeq);
-          if (active && !recovered) {
+          const rec = await recoverInterruptedChatTurn(afterSeq, {
+            alreadyAdmitted: sawAdmittedUser,
+          });
+          if (active && rec.outcome === "PENDING_REMOTE") {
+            pendingChatTurnRef.current = { afterSeq: rec.lastSeq, startedAt: Date.now() };
+            setPendingChatRecovery(true);
+            setChatError("Reconnecting to in-progress AI response...");
+          } else if (active && rec.outcome !== "RECOVERED") {
             setChatError("Connection interrupted while resuming AI response.");
           }
         }
       } catch {
         if (!active) return;
         setChatSending(true);
-        const { recovered } = await recoverInterruptedChatTurn(afterSeq, {
+        const rec = await recoverInterruptedChatTurn(afterSeq, {
           accept204AsIdle: !sawInFlightOrError,
         });
-        if (active && !recovered) {
+        if (active && rec.outcome === "PENDING_REMOTE") {
+          pendingChatTurnRef.current = { afterSeq: rec.lastSeq, startedAt: Date.now() };
+          setPendingChatRecovery(true);
+          setChatError("Reconnecting to in-progress AI response...");
+        } else if (active && rec.outcome !== "RECOVERED") {
           setChatError("Connection interrupted while resuming AI response.");
         }
       } finally {
@@ -374,6 +401,150 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session?.sessionId, session?.status]);
+
+  // Independent persistent recovery loop for admitted AI turns whose stream was interrupted.
+  // Stays active until the targeted turn reaches a confirmed terminal state (never cleared by
+  // unrelated phase/session reconciliation).
+  useEffect(() => {
+    if (!pendingChatRecovery) return;
+    if (!session || session.status !== "ACTIVE") {
+      pendingChatTurnRef.current = null;
+      setPendingChatRecovery(false);
+      return;
+    }
+    let cancelled = false;
+
+    const runPendingChatRecovery = async () => {
+      const MAX_RECOVERY_WINDOW_MS = 150_000;
+      let consecutive204 = 0;
+
+      while (!cancelled && pendingChatTurnRef.current) {
+        const pending = pendingChatTurnRef.current;
+        if (Date.now() - pending.startedAt > MAX_RECOVERY_WINDOW_MS) {
+          pendingChatTurnRef.current = null;
+          setPendingChatRecovery(false);
+          setStreamingText(null);
+          setChatError("Connection timed out while waiting for the AI response. Please retry.");
+          return;
+        }
+
+        let got204 = false;
+        try {
+          const qs = new URLSearchParams({
+            replay: "1",
+            afterSeq: String(pending.afterSeq),
+          });
+          if (pending.clientRequestId) qs.set("clientRequestId", pending.clientRequestId);
+          const replayRes = await fetch(`/api/candidate/chat?${qs.toString()}`, {
+            headers: { Accept: "text/event-stream" },
+          });
+          if (cancelled) return;
+          if (replayRes.status === 204) {
+            got204 = true;
+            consecutive204 += 1;
+          } else if (replayRes.status === 200 && replayRes.body) {
+            consecutive204 = 0;
+            const streamRes = await consumeSseChatStream(
+              replayRes.body,
+              pending.afterSeq,
+              pending.clientRequestId,
+              {
+                onObservedSeq: (seq) => {
+                  if (pendingChatTurnRef.current && seq > pendingChatTurnRef.current.afterSeq) {
+                    pendingChatTurnRef.current.afterSeq = seq;
+                  }
+                },
+              }
+            );
+            if (cancelled) return;
+            if (streamRes.receivedTerminal || streamRes.definitiveNotFound) {
+              pendingChatTurnRef.current = null;
+              setPendingChatRecovery(false);
+              setStreamingText(null);
+              return;
+            }
+          }
+        } catch {
+          consecutive204 = 0;
+        }
+
+        // Also check authoritative session hydration (may observe a committed reply directly)
+        try {
+          const sessRes = await fetch("/api/candidate/session");
+          if (!cancelled && sessRes.ok) {
+            const data = await sessRes.json();
+            const dto: CandidateSessionDTO = data.session;
+            setSession((prev) => mergeSessionMonotonic(prev, dto));
+            const maxObserved = dto.aiMessages.reduce(
+              (m, x) => Math.max(m, x.seq),
+              pending.afterSeq
+            );
+            if (pendingChatTurnRef.current && maxObserved > pendingChatTurnRef.current.afterSeq) {
+              pendingChatTurnRef.current.afterSeq = maxObserved;
+            }
+            if (pending.clientRequestId) {
+              const turnStatus = inspectTargetedTurnStatus(
+                dto.aiMessages,
+                pending.clientRequestId
+              );
+              if (turnStatus.status === "COMPLETED") {
+                pendingChatTurnRef.current = null;
+                setPendingChatRecovery(false);
+                setStreamingText(null);
+                setChatError(null);
+                return;
+              }
+              if (turnStatus.status === "SUPERSEDED_FAILED") {
+                pendingChatTurnRef.current = null;
+                setPendingChatRecovery(false);
+                setStreamingText(null);
+                setChatError(
+                  "The previous AI assistant turn did not complete. Your turn budget was preserved; you may retry."
+                );
+                return;
+              }
+              if (got204 && consecutive204 >= 2) {
+                pendingChatTurnRef.current = null;
+                setPendingChatRecovery(false);
+                setStreamingText(null);
+                setChatError(
+                  "The previous AI assistant turn did not complete. Your turn budget was preserved; you may retry."
+                );
+                return;
+              }
+            } else {
+              const hasCommittedReply = dto.aiMessages.some(
+                (m) => m.role === "ASSISTANT" && m.seq > pending.afterSeq
+              );
+              if (hasCommittedReply) {
+                pendingChatTurnRef.current = null;
+                setPendingChatRecovery(false);
+                setStreamingText(null);
+                setChatError(null);
+                return;
+              }
+              if (got204 && consecutive204 >= 2) {
+                pendingChatTurnRef.current = null;
+                setPendingChatRecovery(false);
+                setStreamingText(null);
+                return;
+              }
+            }
+          }
+        } catch {
+          // stay alive and retry
+        }
+
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    };
+
+    void runPendingChatRecovery();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingChatRecovery, session?.sessionId, session?.status]);
 
   // Countdown tick while ACTIVE
   useEffect(() => {
@@ -392,67 +563,70 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   useEffect(() => {
     if (!session || session.status === "DECIDED") return;
     let disposed = false;
-    let refreshToken = 0;
+    let hasConnectedOnce = false;
     let es: EventSource | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const reconcileSessionWithRetry = async () => {
-      const myToken = ++refreshToken;
-      const backoffs = [500, 1200, 2500, 5000];
-      for (let attempt = 0; attempt <= backoffs.length; attempt += 1) {
-        if (disposed || myToken !== refreshToken) return;
-        try {
-          const res = await fetch("/api/candidate/session");
-          if (disposed || myToken !== refreshToken) return;
-          if (res.status === 401 || res.status === 403) {
-            pendingReconcileRef.current = false;
-            es?.close();
-            setSession(null);
-            setError(
-              "Your browser session is no longer bound to this interview. Please request a fresh link or reload if the interviewer reset access."
-            );
-            return;
+    const reconciler = createCoalescedReconciler(async () => {
+      if (disposed) return "auth_error";
+      const res = await fetch("/api/candidate/session");
+      if (disposed) return "auth_error";
+      if (res.status === 401 || res.status === 403) {
+        es?.close();
+        setSession(null);
+        setError(
+          "Your browser session is no longer bound to this interview. Please request a fresh link or reload if the interviewer reset access."
+        );
+        return "auth_error";
+      }
+      if (!res.ok) {
+        return "retryable_error";
+      }
+      const data = await res.json();
+      if (disposed) return "auth_error";
+      const dto: CandidateSessionDTO = data.session;
+      setSession((prev) => mergeSessionMonotonic(prev, dto));
+      setRemainingSec(dto.remainingSec);
+      setFilesMap((prev) => {
+        const merged = { ...prev };
+        for (const f of dto.files) {
+          if (!merged[f.path] || f.readOnly) {
+            merged[f.path] = f;
           }
-          if (res.ok) {
-            const data = await res.json();
-            if (disposed || myToken !== refreshToken) return;
-            const dto: CandidateSessionDTO = data.session;
-            pendingReconcileRef.current = false;
-            setSession((prev) => mergeSessionMonotonic(prev, dto));
-            setRemainingSec(dto.remainingSec);
-            setFilesMap((prev) => {
-              const merged = { ...prev };
-              for (const f of dto.files) {
-                if (!merged[f.path] || f.readOnly) {
-                  merged[f.path] = f;
-                }
-              }
-              return merged;
-            });
-            return;
-          }
-        } catch {
-          // retry with backoff below so a transient 503/network blip never drops a revealed phase
         }
-        if (attempt < backoffs.length) {
-          await new Promise((r) => setTimeout(r, backoffs[attempt]));
+        return merged;
+      });
+      // Independently resolve an active pending chat turn ONLY if hydration confirms a
+      // definitive terminal state (COMPLETED or SUPERSEDED_FAILED); never clear while PENDING.
+      const pendingTurn = pendingChatTurnRef.current;
+      if (pendingTurn?.clientRequestId) {
+        const status = inspectTargetedTurnStatus(dto.aiMessages, pendingTurn.clientRequestId);
+        if (status.status === "COMPLETED") {
+          pendingChatTurnRef.current = null;
+          setPendingChatRecovery(false);
+          setStreamingText(null);
+          setChatError(null);
+        } else if (status.status === "SUPERSEDED_FAILED") {
+          pendingChatTurnRef.current = null;
+          setPendingChatRecovery(false);
+          setStreamingText(null);
+          setChatError(
+            "The previous AI assistant turn did not complete. Your turn budget was preserved; you may retry."
+          );
         }
       }
-      // Keep pending reconciliation active so the periodic heartbeat retries until the phase arrives
-      if (!disposed && myToken === refreshToken) {
-        pendingReconcileRef.current = true;
-      }
-    };
-    reconcileSessionRef.current = reconcileSessionWithRetry;
+      return "ok";
+    });
+    reconcilerRef.current = reconciler;
 
-    const onUpdate = async (ev: MessageEvent) => {
+    const onUpdate = (ev: MessageEvent) => {
       try {
         const evtData = JSON.parse(ev.data) as {
           type?: string;
           payload?: { title?: string; skippedFiles?: string[] };
         };
         if (evtData.type === "BINDING_RESET") {
-          pendingReconcileRef.current = false;
+          reconciler.dispose();
           es?.close();
           setSession(null);
           setError(
@@ -472,8 +646,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       } catch {
         // ignore non-JSON frame
       }
-      pendingReconcileRef.current = true;
-      await reconcileSessionWithRetry();
+      void reconciler.trigger();
     };
 
     const connectStream = () => {
@@ -481,18 +654,20 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       es = new EventSource("/api/candidate/stream");
       const currentEs = es;
       const onOpen = () => {
-        if (refreshToken > 0 || pendingReconcileRef.current) {
-          void reconcileSessionWithRetry();
+        if (hasConnectedOnce || reconciler.hasPending()) {
+          void reconciler.trigger();
         }
+        hasConnectedOnce = true;
       };
       const onErr = () => {
-        pendingReconcileRef.current = true;
         if (currentEs.readyState === EventSource.CLOSED && !disposed) {
           if (reconnectTimer) clearTimeout(reconnectTimer);
           reconnectTimer = setTimeout(() => {
             connectStream();
-            void reconcileSessionWithRetry();
+            void reconciler.trigger();
           }, 3000);
+        } else if (!disposed) {
+          void reconciler.trigger();
         }
       };
       currentEs.addEventListener("candidate_update", onUpdate);
@@ -501,16 +676,27 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     };
 
     connectStream();
+    // Periodic reconciliation fallback runs across ALL non-DECIDED states (including SUBMITTED
+    // waiting on INTERVIEW_RESUMED) and never cancels an already in-flight refresh.
+    const reconcileFallbackTimer = setInterval(() => {
+      if (!disposed && reconciler.hasPending() && !reconciler.isRunning()) {
+        void reconciler.trigger();
+      }
+    }, 10_000);
+
     return () => {
       disposed = true;
-      refreshToken += 1;
-      reconcileSessionRef.current = null;
+      reconciler.dispose();
+      if (reconcilerRef.current === reconciler) {
+        reconcilerRef.current = null;
+      }
+      clearInterval(reconcileFallbackTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       es?.close();
     };
   }, [session?.sessionId, session?.status, mergeSessionMonotonic]);
 
-  // Lightweight presence heartbeat + active file sync (plus pending phase reconciliation fallback)
+  // Lightweight presence heartbeat + active file sync while ACTIVE
   useEffect(() => {
     if (!session || session.status !== "ACTIVE") return;
     const sendPresence = () => {
@@ -519,8 +705,9 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ activeFilePath: activePath || null }),
       }).catch(() => undefined);
-      if (pendingReconcileRef.current && reconcileSessionRef.current) {
-        void reconcileSessionRef.current();
+      const rec = reconcilerRef.current;
+      if (rec && rec.hasPending() && !rec.isRunning()) {
+        void rec.trigger();
       }
     };
     sendPresence();
@@ -696,12 +883,17 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       onUserAdmitted?: () => void;
       onObservedSeq?: (seq: number) => void;
     }
-  ): Promise<{ receivedTerminal: boolean; sawAdmittedUser: boolean }> {
+  ): Promise<{
+    receivedTerminal: boolean;
+    sawAdmittedUser: boolean;
+    definitiveNotFound: boolean;
+  }> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
     let receivedTerminal = false;
     let sawAdmittedUser = false;
+    let definitiveNotFound = false;
 
     const processFrame = (frame: string) => {
       const lines = frame.split("\n");
@@ -742,13 +934,14 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         const matchesRequest =
           !expectedClientRequestId ||
           parsed.userMessage?.clientRequestId === expectedClientRequestId;
-        const isFreshDone =
-          matchesRequest &&
-          (minAssistantSeq === undefined || parsed.assistantMessage.seq > minAssistantSeq);
+        const isFreshDone = expectedClientRequestId
+          ? matchesRequest
+          : minAssistantSeq === undefined || parsed.assistantMessage.seq > minAssistantSeq;
         if (isFreshDone) {
           receivedTerminal = true;
           sawAdmittedUser = true;
           callbacks?.onUserAdmitted?.();
+          setChatError(null);
         }
         setStreamingText(null);
         if (parsed.compactedHistory) setCompactedBanner(true);
@@ -792,6 +985,10 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
               : prev.aiBudget,
           };
         });
+      } else if (eventName === "not_found") {
+        if (!expectedClientRequestId || parsed.clientRequestId === expectedClientRequestId) {
+          definitiveNotFound = true;
+        }
       } else if (eventName === "error") {
         // Only treat an error frame as terminal for this send if it matches expectedClientRequestId
         // (when supplied); an older turn's cached error must not discard a newer unsent draft.
@@ -816,7 +1013,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       }
     }
     if (buffer.trim()) processFrame(buffer);
-    return { receivedTerminal, sawAdmittedUser };
+    return { receivedTerminal, sawAdmittedUser, definitiveNotFound };
   }
 
   async function recoverInterruptedChatTurn(
@@ -826,12 +1023,18 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       expectedClientRequestId?: string;
       alreadyAdmitted?: boolean;
     }
-  ): Promise<{ recovered: boolean; userAdmitted: boolean }> {
-    const delays = [300, 800, 1500];
+  ): Promise<{
+    outcome: "RECOVERED" | "NOT_ADMITTED" | "PENDING_REMOTE" | "UNRESOLVED";
+    userAdmitted: boolean;
+    lastSeq: number;
+  }> {
+    const retryDelays = [400, 1000];
     let userAdmitted = Boolean(options?.alreadyAdmitted);
     let currentCursor = afterSeq;
+    let consecutive204 = 0;
     const reqId = options?.expectedClientRequestId;
-    for (const delayMs of delays) {
+
+    for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
       let gotIdle204 = false;
       try {
         const qs = new URLSearchParams({ replay: "1", afterSeq: String(currentCursor) });
@@ -841,27 +1044,31 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         });
         if (replayRes.status === 204) {
           gotIdle204 = true;
+          consecutive204 += 1;
         } else if (replayRes.status === 200 && replayRes.body) {
+          consecutive204 = 0;
           setStreamingText("");
-          const { receivedTerminal, sawAdmittedUser } = await consumeSseChatStream(
-            replayRes.body,
-            currentCursor,
-            reqId,
-            {
+          const { receivedTerminal, sawAdmittedUser, definitiveNotFound } =
+            await consumeSseChatStream(replayRes.body, currentCursor, reqId, {
               onUserAdmitted: () => {
                 userAdmitted = true;
               },
               onObservedSeq: (seq) => {
                 if (seq > currentCursor) currentCursor = seq;
               },
-            }
-          );
+            });
           if (sawAdmittedUser) userAdmitted = true;
-          if (receivedTerminal) return { recovered: true, userAdmitted };
+          if (receivedTerminal) {
+            return { outcome: "RECOVERED", userAdmitted: true, lastSeq: currentCursor };
+          }
+          if (definitiveNotFound && !userAdmitted) {
+            return { outcome: "NOT_ADMITTED", userAdmitted: false, lastSeq: currentCursor };
+          }
         }
       } catch {
-        // retry via session reconciliation below
+        consecutive204 = 0;
       }
+
       try {
         const sessRes = await fetch("/api/candidate/session");
         if (sessRes.ok) {
@@ -871,22 +1078,32 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           const maxObserved = dto.aiMessages.reduce((m, x) => Math.max(m, x.seq), currentCursor);
           if (maxObserved > currentCursor) currentCursor = maxObserved;
           if (reqId) {
-            const matchedUser = dto.aiMessages.find(
-              (m) => m.role === "USER" && m.clientRequestId === reqId
-            );
-            if (matchedUser) {
-              userAdmitted = true;
-              const hasPairedReply = dto.aiMessages.some(
-                (m) => m.role === "ASSISTANT" && m.seq > matchedUser.seq
+            const status = inspectTargetedTurnStatus(dto.aiMessages, reqId);
+            if (status.status === "COMPLETED") {
+              setStreamingText(null);
+              setChatError(null);
+              return { outcome: "RECOVERED", userAdmitted: true, lastSeq: currentCursor };
+            }
+            if (status.status === "SUPERSEDED_FAILED") {
+              setStreamingText(null);
+              setChatError(
+                "The previous AI assistant turn did not complete. Your turn budget was preserved; you may retry."
               );
-              if (hasPairedReply) {
+              return { outcome: "RECOVERED", userAdmitted: true, lastSeq: currentCursor };
+            }
+            if (status.status === "PENDING") {
+              userAdmitted = true;
+              if (gotIdle204 && consecutive204 >= 2) {
                 setStreamingText(null);
-                return { recovered: true, userAdmitted: true };
+                setChatError(
+                  "The previous AI assistant turn did not complete. Your turn budget was preserved; you may retry."
+                );
+                return { outcome: "RECOVERED", userAdmitted: true, lastSeq: currentCursor };
               }
-            } else if (gotIdle204 && !userAdmitted) {
-              // Server has no active lease AND our prompt was never admitted (even if an older
-              // turn just finished); stop immediately so caller restores the unsent draft.
-              return { recovered: false, userAdmitted: false };
+            } else if (gotIdle204 && !userAdmitted && consecutive204 >= 2) {
+              // Confirmed across two checks with no active lease and no persisted USER row:
+              // safe to restore the unsent draft without risking a duplicate turn.
+              return { outcome: "NOT_ADMITTED", userAdmitted: false, lastSeq: currentCursor };
             }
           } else {
             if (dto.aiMessages.some((m) => m.role === "USER" && m.seq > afterSeq)) {
@@ -897,24 +1114,32 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             );
             if (hasCommittedReply) {
               setStreamingText(null);
-              return { recovered: true, userAdmitted: true };
+              setChatError(null);
+              return { outcome: "RECOVERED", userAdmitted: true, lastSeq: currentCursor };
             }
             if (gotIdle204 && options?.accept204AsIdle) {
-              return { recovered: true, userAdmitted };
+              return { outcome: "RECOVERED", userAdmitted, lastSeq: currentCursor };
             }
           }
         }
       } catch {
         // retry after backoff
       }
-      await new Promise((r) => setTimeout(r, delayMs));
+
+      if (attempt < retryDelays.length) {
+        await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+      }
     }
-    return { recovered: false, userAdmitted };
+
+    if (userAdmitted) {
+      return { outcome: "PENDING_REMOTE", userAdmitted: true, lastSeq: currentCursor };
+    }
+    return { outcome: "UNRESOLVED", userAdmitted: false, lastSeq: currentCursor };
   }
 
   async function handleSendChat(e: React.FormEvent) {
     e.preventDefault();
-    if (!chatInput.trim() || chatSending) return;
+    if (!chatInput.trim() || chatSending || pendingChatRecovery) return;
     const saved = await flushAllDirtyFiles();
     if (!saved) {
       setChatError("Failed to save your latest edits before sending to AI. Please retry.");
@@ -931,6 +1156,28 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     const msgText = chatInput.trim();
     setChatInput("");
     let sawAdmittedUser = false;
+
+    const finalizeRecovery = (
+      rec: Awaited<ReturnType<typeof recoverInterruptedChatTurn>>,
+      fallbackErr: string
+    ) => {
+      if (rec.outcome === "RECOVERED") return;
+      if (rec.outcome === "PENDING_REMOTE") {
+        pendingChatTurnRef.current = {
+          clientRequestId,
+          afterSeq: rec.lastSeq,
+          startedAt: Date.now(),
+        };
+        setPendingChatRecovery(true);
+        setStreamingText(null);
+        setChatError("Connection interrupted. Reconnecting to your in-progress AI response...");
+        return;
+      }
+      if (!rec.userAdmitted) setChatInput(msgText);
+      setChatError(fallbackErr);
+      setStreamingText(null);
+    };
+
     try {
       const res = await fetch("/api/candidate/chat?stream=1", {
         method: "POST",
@@ -951,14 +1198,11 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         // Gateway/transient 5xx errors may have admitted the prompt before proxy disconnect:
         // reconcile before deciding whether to restore the draft.
         if (res.status >= 500 || res.status === 408) {
-          const { recovered, userAdmitted } = await recoverInterruptedChatTurn(baselineSeq, {
+          const rec = await recoverInterruptedChatTurn(baselineSeq, {
             expectedClientRequestId: clientRequestId,
             alreadyAdmitted: sawAdmittedUser,
           });
-          if (recovered) return;
-          if (!userAdmitted) setChatInput(msgText);
-          setChatError("AI assistant is temporarily unavailable. Please retry.");
-          setStreamingText(null);
+          finalizeRecovery(rec, "AI assistant is temporarily unavailable. Please retry.");
           return;
         }
         const data = await res.json().catch(() => ({}));
@@ -977,26 +1221,18 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       });
       if (streamRes.sawAdmittedUser) sawAdmittedUser = true;
       if (!streamRes.receivedTerminal) {
-        const { recovered, userAdmitted } = await recoverInterruptedChatTurn(baselineSeq, {
+        const rec = await recoverInterruptedChatTurn(baselineSeq, {
           expectedClientRequestId: clientRequestId,
           alreadyAdmitted: sawAdmittedUser,
         });
-        if (!recovered) {
-          if (!userAdmitted) setChatInput(msgText);
-          setChatError("Connection interrupted while streaming AI response.");
-          setStreamingText(null);
-        }
+        finalizeRecovery(rec, "Connection interrupted while streaming AI response.");
       }
     } catch {
-      const { recovered, userAdmitted } = await recoverInterruptedChatTurn(baselineSeq, {
+      const rec = await recoverInterruptedChatTurn(baselineSeq, {
         expectedClientRequestId: clientRequestId,
         alreadyAdmitted: sawAdmittedUser,
       });
-      if (!recovered) {
-        if (!userAdmitted) setChatInput(msgText);
-        setChatError("Connection interrupted while streaming AI response.");
-        setStreamingText(null);
-      }
+      finalizeRecovery(rec, "Connection interrupted while streaming AI response.");
     } finally {
       setChatSending(false);
     }
@@ -2018,22 +2254,33 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                 data-testid="ai-chat-input"
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
-                disabled={chatSending || session.aiBudget.turnsRemaining <= 0}
+                disabled={chatSending || pendingChatRecovery || session.aiBudget.turnsRemaining <= 0}
                 placeholder={
-                  planMode
-                    ? "Ask AI to outline a plan before editing code..."
-                    : "Ask AI to help debug or design..."
+                  pendingChatRecovery
+                    ? "Reconnecting to in-progress AI response..."
+                    : planMode
+                      ? "Ask AI to outline a plan before editing code..."
+                      : "Ask AI to help debug or design..."
                 }
                 className="flex-1 rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
               />
               <button
                 type="submit"
                 data-testid="ai-chat-send"
-                disabled={chatSending || !chatInput.trim() || session.aiBudget.turnsRemaining <= 0}
+                disabled={
+                  chatSending ||
+                  pendingChatRecovery ||
+                  !chatInput.trim() ||
+                  session.aiBudget.turnsRemaining <= 0
+                }
                 style={{ backgroundColor: brand.primaryColor }}
                 className="rounded-lg hover:opacity-95 disabled:opacity-40 text-white px-3 py-2 transition cursor-pointer"
               >
-                {chatSending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+                {chatSending || pendingChatRecovery ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Send className="h-4 w-4" />
+                )}
               </button>
             </div>
           </form>
