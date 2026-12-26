@@ -1296,17 +1296,25 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             }),
           });
           if (!res.ok) {
-            // Gateway/transient 5xx errors may have admitted the prompt before proxy disconnect:
-            // reconcile before deciding whether to restore the draft.
-            if (res.status >= 500 || res.status === 408) {
+            // Gateway/transient 5xx errors OR HTTP 409 active-turn conflicts (e.g. a delayed
+            // original POST finally acquired the lease right before this unchanged retry) must
+            // reconcile via targeted replay before deciding whether to restore the draft.
+            if (res.status >= 500 || res.status === 408 || res.status === 409) {
+              const data = res.status === 409 ? await res.json().catch(() => ({})) : {};
               const rec = await recoverInterruptedChatTurn(baselineSeq, {
                 expectedClientRequestId: clientRequestId,
                 alreadyAdmitted: sawAdmittedUser,
               });
-              finalizeRecovery(rec, "AI assistant is temporarily unavailable. Please retry.");
+              finalizeRecovery(
+                rec,
+                data.error || "AI assistant is temporarily unavailable. Please retry."
+              );
               return;
             }
             const data = await res.json().catch(() => ({}));
+            // Preserve the original clientRequestId whenever an unchanged draft is restored so
+            // subsequent retries remain idempotent against delayed server admission.
+            restoredRetryRef.current = { text: msgText, clientRequestId };
             setChatError(data.error || "AI assistant is temporarily unavailable.");
             setChatInput(msgText);
             setStreamingText(null);

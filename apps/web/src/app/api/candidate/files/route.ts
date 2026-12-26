@@ -168,7 +168,7 @@ export async function PUT(req: Request) {
         .filter((f) => f.path !== safePath)
         .reduce((acc, f) => acc + Buffer.byteLength(f.content, "utf8"), 0);
       const nextTotalBytes = otherBytes + Buffer.byteLength(body.content, "utf8");
-      // Cap total editable workspace within Kubernetes ConfigMap safety budget (920 KB),
+      // Cap total editable workspace within Kubernetes ConfigMap safety budget (850 KB),
       // while always allowing non-growing saves of existing files so submission never locks out.
       const effectiveTotalByteLimit = Math.min(
         MAX_K8S_SAFE_WORKSPACE_BYTES,

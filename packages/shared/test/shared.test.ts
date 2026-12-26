@@ -598,6 +598,43 @@ describe("packages/shared — workspace diff", () => {
     };
     expect(() => normalizeAndValidateExercise(oversizedHiddenTestPkg)).toThrow(/256 KiB/);
     expect(() => validateNormalizedExercise(oversizedHiddenTestPkg)).toThrow(/256 KiB/);
+
+    // Array rubric anchors are rejected by BOTH validators and never hash equal to plain object anchors
+    const arrayAnchorsPkg = {
+      ...basePkg,
+      hiddenPhases: [],
+      rubric: [
+        {
+          ...basePkg.rubric[0],
+          anchors: [null, "Low", "Fair", "Good", "Great"] as unknown as {
+            "1": string;
+            "2": string;
+            "3": string;
+            "4": string;
+          },
+        },
+      ],
+    };
+    expect(() => normalizeAndValidateExercise(arrayAnchorsPkg)).toThrow();
+    expect(() => validateNormalizedExercise(arrayAnchorsPkg)).toThrow(/anchors must be a plain object/i);
+    expect(loaderCanonicalizeExerciseForHash(arrayAnchorsPkg)).not.toBe(
+      loaderCanonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
+    );
+
+    // 122 multibyte long-path visible tests (PAX multi-block + embedded runner test paths)
+    // exceed the 256 KiB exact tar archive budget and are rejected by BOTH validators
+    const longMultibyteTests = Array.from({ length: 122 }, (_, i) => ({
+      path: `tests/${"é".repeat(40)}/${"α".repeat(40)}/test_${String(i).padStart(3, "0")}.py`,
+      content: "pass\n",
+      readOnly: true,
+    }));
+    const manyMultibyteTestsPkg = {
+      ...basePkg,
+      hiddenPhases: [],
+      visibleTests: longMultibyteTests,
+    };
+    expect(() => normalizeAndValidateExercise(manyMultibyteTestsPkg)).toThrow(/256 KiB/);
+    expect(() => validateNormalizedExercise(manyMultibyteTestsPkg)).toThrow(/256 KiB/);
   });
 
   it("rejects falsy invalid hiddenTestPhases mappings (empty string, null, false) in folder loader", async () => {

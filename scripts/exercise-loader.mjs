@@ -90,7 +90,7 @@ export function validateRubricDimensions(dims, label = "rubric") {
   let sum = 0;
   let hasBase = false;
   for (const d of dims) {
-    if (!d || typeof d !== "object") {
+    if (!d || typeof d !== "object" || Array.isArray(d)) {
       throw new Error(`${label}: invalid dimension entry`);
     }
     if (typeof d.key !== "string" || !/^[a-z0-9_]+$/.test(d.key) || d.key.length < 1 || d.key.length > 64) {
@@ -116,8 +116,11 @@ export function validateRubricDimensions(dims, label = "rubric") {
     }
     sum += d.weight;
     if (d.phaseId === undefined) hasBase = true;
+    if (!d.anchors || typeof d.anchors !== "object" || Array.isArray(d.anchors)) {
+      throw new Error(`${label}: dimension "${d.key}" anchors must be a plain object`);
+    }
     for (const lvl of ["1", "2", "3", "4"]) {
-      if (!d.anchors || typeof d.anchors[lvl] !== "string" || !d.anchors[lvl].trim()) {
+      if (typeof d.anchors[lvl] !== "string" || !d.anchors[lvl].trim()) {
         throw new Error(`${label}: dimension "${d.key}" missing anchor "${lvl}"`);
       }
     }
@@ -146,8 +149,14 @@ export async function loadRubricTemplates(exercisesDir) {
     if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
     const fullPath = path.join(rubricsDir, entry.name);
     const parsed = JSON.parse(await fs.readFile(fullPath, "utf8"));
-    if (!/^[a-z0-9-]+$/.test(String(parsed.id || "")) || parsed.id.length < 2 || parsed.id.length > 80) {
+    if (typeof parsed.id !== "string" || !/^[a-z0-9-]+$/.test(parsed.id) || parsed.id.length < 2 || parsed.id.length > 80) {
       throw new Error(`Invalid rubric template id in ${fullPath}`);
+    }
+    if (typeof parsed.name !== "string" || parsed.name.length < 2 || parsed.name.length > 120) {
+      throw new Error(`Invalid rubric template name in ${fullPath}`);
+    }
+    if (typeof parsed.description !== "string" || parsed.description.length < 4 || parsed.description.length > 500) {
+      throw new Error(`Invalid rubric template description in ${fullPath}`);
     }
     if (templates.has(parsed.id)) {
       throw new Error(`Duplicate rubric template id "${parsed.id}" in ${fullPath}`);
@@ -242,7 +251,10 @@ function assertNoPathHierarchyCollisions(allPaths, slug) {
 }
 
 export function validateNormalizedExercise(ex) {
-  if (!/^[a-z0-9-]+$/.test(String(ex.slug || "")) || ex.slug.length < 2 || ex.slug.length > 80) {
+  if (!ex || typeof ex !== "object" || Array.isArray(ex)) {
+    throw new Error("Exercise must be an object");
+  }
+  if (typeof ex.slug !== "string" || !/^[a-z0-9-]+$/.test(ex.slug) || ex.slug.length < 2 || ex.slug.length > 80) {
     throw new Error(`Invalid exercise slug "${ex.slug}"`);
   }
   if (typeof ex.title !== "string" || ex.title.length < 3 || ex.title.length > 160) {
@@ -306,7 +318,7 @@ export function validateNormalizedExercise(ex) {
 
   const validateFileEntries = (files, groupLabel) => {
     for (const f of files) {
-      if (!f || typeof f !== "object") {
+      if (!f || typeof f !== "object" || Array.isArray(f)) {
         throw new Error(`Invalid file entry in ${groupLabel}`);
       }
       if (typeof f.path !== "string") {
@@ -442,14 +454,25 @@ export function validateNormalizedExercise(ex) {
   }
 
   // Enforce the exact same 256 KiB total sandbox archive budget as packages/shared/src/exercise-package.ts
+  // (exact UTF-8 PAX block rounding + generated runner size with embedded test paths).
   const MAX_EXERCISE_PACKAGE_TAR_BYTES = 262_144;
-  const TAR_FILE_OVERHEAD_BYTES = 2048;
-  const packageTarBytes = [
+  const estimateTarEntryBytes = (pathStr, contentBytes) => {
+    const pathBytes = Buffer.byteLength(pathStr, "utf8");
+    const paxBlocks = pathBytes > 99 ? 512 + Math.ceil((pathBytes + 16) / 512) * 512 : 0;
+    return paxBlocks + 512 + Math.ceil(contentBytes / 512) * 512;
+  };
+  const filesTarBytes = [
     ...ex.starterFiles,
     ...ex.visibleTests,
     ...ex.hiddenTests,
     ...ex.hiddenPhases.flatMap((ph) => ph.files),
-  ].reduce((sum, f) => sum + Buffer.byteLength(f.content, "utf8") + TAR_FILE_OVERHEAD_BYTES, 0);
+  ].reduce((sum, f) => sum + estimateTarEntryBytes(f.path, Buffer.byteLength(f.content, "utf8")), 0);
+  const embeddedTestPathsBytes = [...ex.visibleTests, ...ex.hiddenTests].reduce(
+    (sum, t) => sum + Buffer.byteLength(JSON.stringify(t.path), "utf8") + 2,
+    16
+  );
+  const packageTarBytes =
+    filesTarBytes + estimateTarEntryBytes("_ais_runner.mjs", 12_288 + embeddedTestPathsBytes);
   if (packageTarBytes > MAX_EXERCISE_PACKAGE_TAR_BYTES) {
     throw new Error(
       `Exercise "${ex.slug}" archive size (${Math.ceil(packageTarBytes / 1024)} KiB estimated) exceeds ${MAX_EXERCISE_PACKAGE_TAR_BYTES / 1024} KiB Kubernetes sandbox budget`
@@ -495,12 +518,15 @@ export function canonicalizeExerciseForHash(ex) {
       description: d.description,
       weight: d.weight,
       ...(d.phaseId !== undefined ? { phaseId: d.phaseId } : {}),
-      anchors: {
-        "1": d.anchors["1"],
-        "2": d.anchors["2"],
-        "3": d.anchors["3"],
-        "4": d.anchors["4"],
-      },
+      anchors:
+        d.anchors && typeof d.anchors === "object" && !Array.isArray(d.anchors)
+          ? {
+              "1": d.anchors["1"],
+              "2": d.anchors["2"],
+              "3": d.anchors["3"],
+              "4": d.anchors["4"],
+            }
+          : d.anchors,
     })),
     defaultSystemPrompt: ex.defaultSystemPrompt,
     defaultMaxAiTurns: ex.defaultMaxAiTurns,

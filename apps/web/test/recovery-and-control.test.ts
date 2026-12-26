@@ -564,4 +564,73 @@ describe("apps/web — GET /api/candidate/chat?replay=1 route behavior", () => {
     expect(postEvents[0].event).toBe("done");
     expect((postEvents[0].data.assistantMessage as { content: string }).content).toBe("Answer #1");
   });
+
+  it("handles NOT_ADMITTED -> unchanged retry -> 409 active-turn conflict -> replay with single turn charge", async () => {
+    // Step 1: Original send gets 504 + two 204s; draft restored preserving req-orig-409
+    let restored: { text: string; clientRequestId: string } | null = {
+      text: "Fix the race",
+      clientRequestId: "req-orig-409",
+    };
+
+    // Step 2: Delayed original POST acquires lease and admits USER req-orig-409
+    mockState.session = {
+      id: mockState.sessionId,
+      activeChatTurnToken: "lease-delayed-orig",
+      activeChatTurnExpiresAt: new Date(Date.now() + 60_000),
+      aiPolicySnapshotJson: makeAiPolicyJson(),
+      aiTurnsUsed: 0,
+      aiTokensUsed: 0,
+    };
+    mockState.messages = [makeMsg(10, "USER", "Fix the race", "req-orig-409")];
+
+    // Step 3: Candidate clicks Send on unchanged restored draft -> reuses req-orig-409
+    const retryId = resolveRetryClientRequestId(restored, "Fix the race", () => "req-unexpected");
+    expect(retryId).toBe("req-orig-409");
+
+    // Step 4: POST returns 409 (active lease), so client routes 409 through GET ?replay=1&clientRequestId=req-orig-409
+    let tick = 0;
+    mockState.onSnapshotTick = () => {
+      tick += 1;
+      if (tick === 2) {
+        // Delayed original completes and commits single turn
+        mockState.messages.push(makeMsg(11, "ASSISTANT", "Single charged answer"));
+        mockState.session!.activeChatTurnToken = null;
+        mockState.session!.activeChatTurnExpiresAt = null;
+        mockState.session!.aiTurnsUsed = 1;
+      }
+    };
+
+    const replayRes = await chatReplayGET(
+      new Request(
+        `http://localhost/api/candidate/chat?replay=1&afterSeq=0&clientRequestId=${retryId}`
+      )
+    );
+    expect(replayRes.status).toBe(200);
+    const replayEvents = await readSseEvents(replayRes);
+    const doneEvt = replayEvents.find((e) => e.event === "done");
+    expect(doneEvt).toBeTruthy();
+    expect((doneEvt!.data.assistantMessage as { content: string }).content).toBe(
+      "Single charged answer"
+    );
+    expect((doneEvt!.data.budget as { turnsUsed: number }).turnsUsed).toBe(1);
+
+    // Step 5: Even if another non-5xx restore happened before retry, keeping restoredRetryRef
+    // preserves req-orig-409 and subsequent POST hits server idempotency (still 1 turn charged)
+    restored = { text: "Fix the race", clientRequestId: retryId };
+    const secondRetryId = resolveRetryClientRequestId(restored, "Fix the race", () => "req-new-2");
+    expect(secondRetryId).toBe("req-orig-409");
+
+    const postRes = await chatPOST(
+      new Request("http://localhost/api/candidate/chat?stream=1", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        body: JSON.stringify({ message: "Fix the race", clientRequestId: secondRetryId }),
+      })
+    );
+    expect(postRes.status).toBe(200);
+    const postEvents = await readSseEvents(postRes);
+    expect(postEvents).toHaveLength(1);
+    expect(postEvents[0].event).toBe("done");
+    expect((postEvents[0].data.budget as { turnsUsed: number }).turnsUsed).toBe(1);
+  });
 });

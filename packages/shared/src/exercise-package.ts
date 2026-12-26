@@ -100,6 +100,64 @@ export function assertNoPathHierarchyCollisions(allPaths: string[]): void {
   }
 }
 
+export const MAX_EXERCISE_PACKAGE_TAR_BYTES = 262_144;
+
+const textEncoder = new TextEncoder();
+function utf8ByteLength(s: string): number {
+  return textEncoder.encode(s).length;
+}
+
+/**
+ * Exact upper-bound PAX+USTAR tar entry size for a single file, matching
+ * `buildTarBuffer()` in `@ais/sandbox` (including multi-block PAX records for
+ * long multibyte UTF-8 paths and 512-byte content padding).
+ */
+export function estimateTarEntryBytes(pathStr: string, contentBytes: number): number {
+  const pathBytes = utf8ByteLength(pathStr);
+  // PAX record format: `<len> path=<path>\n` (at most pathBytes + 16 bytes for length prefix/key/newline)
+  const paxBlocks = pathBytes > 99 ? 512 + Math.ceil((pathBytes + 16) / 512) * 512 : 0;
+  const ustarHeader = 512;
+  const contentBlocks = Math.ceil(contentBytes / 512) * 512;
+  return paxBlocks + ustarHeader + contentBlocks;
+}
+
+/**
+ * Computes the worst-case Kubernetes sandbox PAX tar footprint of an exercise package:
+ * ALL starterFiles + visibleTests + hiddenTests + all hiddenPhases[].files + the generated
+ * test runner script (which embeds all official test paths as JSON).
+ * Bounded to `MAX_EXERCISE_PACKAGE_TAR_BYTES` (256 KiB) so adding up to 550 KB of candidate
+ * edits across <= 50 candidate-created files (<= 50 * 2,560 B tar overhead) + 1,024 B EOF
+ * trailer is guaranteed <= 941,168 B < 1,048,576 B (Kubernetes 1 MiB ConfigMap limit).
+ */
+export function estimateExerciseArchiveBytes(pkg: {
+  starterFiles: ReadonlyArray<Pick<CodeFile, "path" | "content">>;
+  visibleTests: ReadonlyArray<Pick<CodeFile, "path" | "content">>;
+  hiddenTests: ReadonlyArray<Pick<CodeFile, "path" | "content">>;
+  hiddenPhases?: ReadonlyArray<{ files: ReadonlyArray<Pick<CodeFile, "path" | "content">> }>;
+}): number {
+  const allFiles = [
+    ...pkg.starterFiles,
+    ...pkg.visibleTests,
+    ...pkg.hiddenTests,
+    ...(pkg.hiddenPhases ?? []).flatMap((ph) => ph.files),
+  ];
+  const filesTarBytes = allFiles.reduce(
+    (sum, f) => sum + estimateTarEntryBytes(f.path, utf8ByteLength(f.content)),
+    0
+  );
+  // Base runner template (<= 12 KiB) + JSON-escaped official test paths embedded in runner
+  const officialTests = [...pkg.visibleTests, ...pkg.hiddenTests];
+  const embeddedTestPathsBytes = officialTests.reduce(
+    (sum, t) => sum + utf8ByteLength(JSON.stringify(t.path)) + 2,
+    16
+  );
+  const runnerTarBytes = estimateTarEntryBytes(
+    "_ais_runner.mjs",
+    12_288 + embeddedTestPathsBytes
+  );
+  return filesTarBytes + runnerTarBytes;
+}
+
 /**
  * Single authoritative normalization & invariant validator shared across:
  * - Admin Problem Create / Patch / Import APIs
@@ -248,18 +306,16 @@ export function normalizeAndValidateExercise(raw: unknown): NormalizedExercise {
     throw new Error('Go exercises must include a "go.mod" file in starterFiles');
   }
 
-  // Enforce total package sandbox archive budget (256 KiB including 2048 B PAX tar overhead/file)
-  // so starter + all visible/hidden tests + all hidden phases + candidate edits (<= 550 KB across
-  // <= 50 files) + runner script are guaranteed to stay safely below Kubernetes' 1 MiB ConfigMap limit.
-  const MAX_EXERCISE_PACKAGE_TAR_BYTES = 262_144;
-  const TAR_FILE_OVERHEAD_BYTES = 2048;
-  const utf8Len = (s: string) => new TextEncoder().encode(s).length;
-  const packageTarBytes = [
-    ...starterFiles,
-    ...visibleTests,
-    ...hiddenTests,
-    ...hiddenPhases.flatMap((ph) => ph.files),
-  ].reduce((sum, f) => sum + utf8Len(f.content) + TAR_FILE_OVERHEAD_BYTES, 0);
+  // Enforce total package sandbox archive budget (256 KiB including exact PAX tar blocks and
+  // generated runner size with embedded test paths) so starter + all visible/hidden tests +
+  // all hidden phases + candidate edits (<= 550 KB across <= 50 files) + EOF trailer stay
+  // strictly below Kubernetes' 1 MiB ConfigMap limit.
+  const packageTarBytes = estimateExerciseArchiveBytes({
+    starterFiles,
+    visibleTests,
+    hiddenTests,
+    hiddenPhases,
+  });
   if (packageTarBytes > MAX_EXERCISE_PACKAGE_TAR_BYTES) {
     throw new Error(
       `Exercise package archive size (${Math.ceil(packageTarBytes / 1024)} KiB estimated) exceeds ${MAX_EXERCISE_PACKAGE_TAR_BYTES / 1024} KiB Kubernetes sandbox budget`

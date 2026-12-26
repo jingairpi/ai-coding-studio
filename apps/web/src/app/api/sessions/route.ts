@@ -3,6 +3,8 @@ import {
   AiPolicySnapshotSchema,
   assertNoPathHierarchyCollisions,
   CreateSessionSchema,
+  estimateExerciseArchiveBytes,
+  MAX_EXERCISE_PACKAGE_TAR_BYTES,
   ProblemSnapshotSchema,
   RubricSchema,
   type CodeFile,
@@ -177,6 +179,20 @@ export async function POST(req: Request) {
       ...problemSnapshot.hiddenTests.map((t) => t.path),
       ...(problemSnapshot.hiddenPhases ?? []).flatMap((ph) => ph.files.map((f) => f.path)),
     ]);
+    const archiveBytes = estimateExerciseArchiveBytes({
+      starterFiles: problemSnapshot.starterFiles,
+      visibleTests: problemSnapshot.visibleTests,
+      hiddenTests: problemSnapshot.hiddenTests,
+      hiddenPhases: problemSnapshot.hiddenPhases ?? [],
+    });
+    if (archiveBytes > MAX_EXERCISE_PACKAGE_TAR_BYTES) {
+      return Response.json(
+        {
+          error: `Problem "${problem.slug}" exceeds the ${MAX_EXERCISE_PACKAGE_TAR_BYTES / 1024} KiB Kubernetes sandbox archive budget (${Math.ceil(archiveBytes / 1024)} KiB). Trim or re-sync the exercise before creating sessions.`,
+        },
+        { status: 400 }
+      );
+    }
     RubricSchema.parse(JSON.parse(problem.rubricJson));
 
     const durationSec = (data.durationMin ?? problem.defaultDurationMin) * 60;
