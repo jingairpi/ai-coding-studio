@@ -729,4 +729,45 @@ describe("apps/web — GET /api/candidate/chat?replay=1 route behavior", () => {
       "Completed B after handoff"
     );
   });
+
+  it("continues polling through a lease handoff during generic page-reload replay (no clientRequestId)", async () => {
+    mockState.session = {
+      id: mockState.sessionId,
+      activeChatTurnToken: "lease-A",
+      activeChatTurnExpiresAt: new Date(Date.now() + 60_000),
+      aiPolicySnapshotJson: makeAiPolicyJson(),
+      aiTurnsUsed: 0,
+      aiTokensUsed: 0,
+    };
+    let tick = 0;
+    mockState.onSnapshotTick = () => {
+      tick += 1;
+      if (tick === 2) {
+        mockState.session!.activeChatTurnToken = null;
+        mockState.session!.activeChatTurnExpiresAt = null;
+      } else if (tick === 3) {
+        // Lease B takes over right before generic finalSnap
+        mockState.session!.activeChatTurnToken = "lease-B";
+        mockState.session!.activeChatTurnExpiresAt = new Date(Date.now() + 60_000);
+        mockState.messages.push(makeMsg(20, "USER", "Reload B", "req-reload-B"));
+      } else if (tick === 4) {
+        mockState.messages.push(makeMsg(21, "ASSISTANT", "Generic reload done after handoff"));
+        mockState.session!.activeChatTurnToken = null;
+        mockState.session!.activeChatTurnExpiresAt = null;
+        mockState.session!.aiTurnsUsed = 1;
+      }
+    };
+
+    const res = await chatReplayGET(
+      new Request("http://localhost/api/candidate/chat?replay=1&afterSeq=0")
+    );
+    expect(res.status).toBe(200);
+    const events = await readSseEvents(res);
+    expect(events.some((e) => e.event === "error")).toBe(false);
+    const doneEvt = events.find((e) => e.event === "done");
+    expect(doneEvt).toBeTruthy();
+    expect((doneEvt!.data.assistantMessage as { content: string }).content).toBe(
+      "Generic reload done after handoff"
+    );
+  });
 });

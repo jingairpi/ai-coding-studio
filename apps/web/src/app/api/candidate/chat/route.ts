@@ -653,10 +653,22 @@ export async function GET(req: Request) {
                     : null;
                   const s = await tx.interviewSession.findUnique({
                     where: { id: auth.session.id },
-                    select: { aiTurnsUsed: true, aiTokensUsed: true },
+                    select: {
+                      activeChatTurnToken: true,
+                      activeChatTurnExpiresAt: true,
+                      aiTurnsUsed: true,
+                      aiTokensUsed: true,
+                    },
                   });
                   return { s, a, u };
                 }, snapshotTxOpts);
+
+                const finalStillLeased = Boolean(
+                  finalSnap.s?.activeChatTurnToken &&
+                    finalSnap.s.activeChatTurnExpiresAt &&
+                    finalSnap.s.activeChatTurnExpiresAt.getTime() > Date.now()
+                );
+
                 if (finalSnap.a && finalSnap.s) {
                   send("done", {
                     ...(finalSnap.u ? { userMessage: toMessageDto(finalSnap.u, true) } : {}),
@@ -668,6 +680,11 @@ export async function GET(req: Request) {
                       tokensRemaining: Math.max(0, aiPolicy.maxTokens - finalSnap.s.aiTokensUsed),
                     },
                   });
+                  break;
+                } else if (finalStillLeased) {
+                  // A new lease handoff became active between snapshots; continue polling!
+                  await new Promise((r) => setTimeout(r, 350));
+                  continue;
                 } else {
                   const errUser = await prisma.aiMessage.findFirst({
                     where: { sessionId: auth.session.id, role: "USER" },
@@ -679,8 +696,8 @@ export async function GET(req: Request) {
                     ...(errReqId ? { clientRequestId: errReqId } : {}),
                     message: TURN_INCOMPLETE_NOTICE,
                   });
+                  break;
                 }
-                break;
               }
             }
 

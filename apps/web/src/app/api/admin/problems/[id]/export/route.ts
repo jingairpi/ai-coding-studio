@@ -14,27 +14,31 @@ export async function GET(
   const p = await prisma.problem.findUnique({ where: { id } });
   if (!p) return Response.json({ error: "Problem not found" }, { status: 404 });
 
-  const rawPackage = {
-    slug: p.slug,
-    title: p.title,
-    descriptionMd: p.descriptionMd,
-    assistantContext: p.assistantContext,
-    language: p.language,
-    difficulty: p.difficulty,
-    defaultDurationMin: p.defaultDurationMin,
-    starterFiles: JSON.parse(p.starterFilesJson),
-    visibleTests: JSON.parse(p.visibleTestsJson),
-    hiddenTests: JSON.parse(p.hiddenTestsJson),
-    hiddenPhases: JSON.parse(p.hiddenPhasesJson || "[]"),
-    rubric: JSON.parse(p.rubricJson),
-    defaultSystemPrompt: p.defaultSystemPrompt,
-    defaultMaxAiTurns: p.defaultMaxAiTurns,
-    defaultMaxAiTokens: p.defaultMaxAiTokens,
-  };
-
   let exercisePackage;
   try {
-    exercisePackage = normalizeAndValidateExercise(rawPackage);
+    const rawPackage = {
+      slug: p.slug,
+      title: p.title,
+      descriptionMd: p.descriptionMd,
+      assistantContext: p.assistantContext,
+      language: p.language,
+      difficulty: p.difficulty,
+      defaultDurationMin: p.defaultDurationMin,
+      starterFiles: JSON.parse(p.starterFilesJson),
+      visibleTests: JSON.parse(p.visibleTestsJson),
+      hiddenTests: JSON.parse(p.hiddenTestsJson),
+      hiddenPhases: JSON.parse(p.hiddenPhasesJson || "[]"),
+      rubric: JSON.parse(p.rubricJson),
+      defaultSystemPrompt: p.defaultSystemPrompt,
+      defaultMaxAiTurns: p.defaultMaxAiTurns,
+      defaultMaxAiTokens: p.defaultMaxAiTokens,
+    };
+    // Omit instance-local defaultCodingModelId from portable exports so re-importing an
+    // unchanged package preserves the target instance's configured default coding model.
+    const { defaultCodingModelId: _instanceLocalModelId, ...portable } =
+      normalizeAndValidateExercise(rawPackage);
+    void _instanceLocalModelId;
+    exercisePackage = portable;
   } catch (err) {
     return Response.json(
       {
