@@ -14,8 +14,9 @@ import {
 } from "@/lib/session-service";
 
 // Candidate-authored workspace limits paired with the 256 KiB ExercisePackage archive cap:
-// 256 KiB (all official starter/phases/tests + tar headers) + 550 KB candidate additions +
-// 50 candidate files * 2 KiB tar overhead + 24 KiB runner <= 938 KiB < 1 MiB K8s ConfigMap limit.
+// 256 KiB (all official starter/phases/tests + runner + editable +512 B block rounding) +
+// 550 KB candidate additions + 50 candidate files * 2,560 B max tar overhead + 1,024 B EOF
+// <= 941,168 B < 1,048,576 B (1 MiB K8s ConfigMap limit).
 const MAX_WORKSPACE_FILES = 50;
 const MAX_WORKSPACE_TOTAL_BYTES = 550_000;
 const MAX_K8S_SAFE_WORKSPACE_BYTES = 850_000;

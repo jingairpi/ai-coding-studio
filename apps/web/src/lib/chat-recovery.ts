@@ -84,20 +84,16 @@ export function evaluatePendingChatHydration(
       return { action: "RESOLVED_FAILED", nextCursorSeq, userAdmitted: true };
     }
     if (turnStatus.status === "PENDING") {
-      // If USER was NOT previously known to be admitted, prior 204 responses occurred BEFORE
-      // delayed admission completed — invalidate them and keep waiting for the live turn!
-      if (!pending.userAdmitted) {
-        return {
-          action: "KEEP_WAITING",
-          nextCursorSeq,
-          userAdmitted: true,
-          resetConsecutive204: true,
-        };
-      }
-      if (got204 && consecutive204 >= 2) {
-        return { action: "RESOLVED_FAILED", nextCursorSeq, userAdmitted: true };
-      }
-      return { action: "KEEP_WAITING", nextCursorSeq, userAdmitted: true };
+      // For a targeted clientRequestId, the server NEVER returns 204 once the USER row exists
+      // (it returns done, error, or an active stream). Any prior 204s are therefore guaranteed
+      // stale pre-admission responses — regardless of whether this loop or independent SSE
+      // reconciliation observed admission first. Always keep waiting for authoritative replay.
+      return {
+        action: "KEEP_WAITING",
+        nextCursorSeq,
+        userAdmitted: true,
+        resetConsecutive204: true,
+      };
     }
     // NOT_FOUND
     if (!pending.userAdmitted && got204 && consecutive204 >= 2) {

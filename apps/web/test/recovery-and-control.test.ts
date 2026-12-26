@@ -321,7 +321,8 @@ describe("apps/web — targeted turn pairing and coalesced reconciliation", () =
     });
 
     // Delayed admission arriving AFTER two prior 204s: newly observed PENDING USER must
-    // invalidate the stale 204s and KEEP_WAITING (NEVER falsely conclude RESOLVED_FAILED!)
+    // invalidate the stale 204s and KEEP_WAITING — EVEN if independent SSE reconciliation
+    // already flipped userAdmitted = true before the recovery loop's hydration ran!
     const delayedAdmissionAfterTwo204s = evaluatePendingChatHydration(
       ambiguous,
       [{ id: "m6", seq: 6, role: "USER", clientRequestId: "req-outage-1" }],
@@ -329,6 +330,21 @@ describe("apps/web — targeted turn pairing and coalesced reconciliation", () =
       2
     );
     expect(delayedAdmissionAfterTwo204s).toEqual({
+      action: "KEEP_WAITING",
+      nextCursorSeq: 6,
+      userAdmitted: true,
+      resetConsecutive204: true,
+    });
+
+    // Interleaving where independent SSE refresh already set userAdmitted = true while
+    // recovery loop still holds two pre-admission 204s: MUST still KEEP_WAITING!
+    const sseInterleavedPending = evaluatePendingChatHydration(
+      { ...ambiguous, userAdmitted: true },
+      [{ id: "m6", seq: 6, role: "USER", clientRequestId: "req-outage-1" }],
+      true,
+      2
+    );
+    expect(sseInterleavedPending).toEqual({
       action: "KEEP_WAITING",
       nextCursorSeq: 6,
       userAdmitted: true,
@@ -659,5 +675,58 @@ describe("apps/web — GET /api/candidate/chat?replay=1 route behavior", () => {
     expect(postEvents).toHaveLength(1);
     expect(postEvents[0].event).toBe("done");
     expect((postEvents[0].data.budget as { turnsUsed: number }).turnsUsed).toBe(1);
+  });
+
+  it("continues polling through a lease handoff during the final cross-replica snapshot instead of falsely erroring", async () => {
+    // Snapshot 1 (initial): Lease A active, target B absent -> enter remote wait loop
+    // Snapshot 2 (loop tick 1): Lease A released, target B still absent -> enter finalSnap
+    // Snapshot 3 (finalSnap): Lease B active, USER B newly persisted -> emit user & CONTINUE polling!
+    // Snapshot 4 (loop tick 2): ASSISTANT B committed, Lease B cleared -> emit done!
+    mockState.session = {
+      id: mockState.sessionId,
+      activeChatTurnToken: "lease-A",
+      activeChatTurnExpiresAt: new Date(Date.now() + 60_000),
+      aiPolicySnapshotJson: makeAiPolicyJson(),
+      aiTurnsUsed: 0,
+      aiTokensUsed: 0,
+    };
+    let tick = 0;
+    mockState.onSnapshotTick = () => {
+      tick += 1;
+      if (tick === 2) {
+        mockState.session!.activeChatTurnToken = null;
+        mockState.session!.activeChatTurnExpiresAt = null;
+      } else if (tick === 3) {
+        mockState.session!.activeChatTurnToken = "lease-B";
+        mockState.session!.activeChatTurnExpiresAt = new Date(Date.now() + 60_000);
+        mockState.messages.push(makeMsg(20, "USER", "Delayed B", "req-handoff-B"));
+      } else if (tick === 4) {
+        mockState.messages.push(makeMsg(21, "ASSISTANT", "Completed B after handoff"));
+        mockState.session!.activeChatTurnToken = null;
+        mockState.session!.activeChatTurnExpiresAt = null;
+        mockState.session!.aiTurnsUsed = 1;
+      }
+    };
+
+    const res = await chatReplayGET(
+      new Request(
+        "http://localhost/api/candidate/chat?replay=1&afterSeq=0&clientRequestId=req-handoff-B"
+      )
+    );
+    expect(res.status).toBe(200);
+    const events = await readSseEvents(res);
+    expect(events.some((e) => e.event === "error")).toBe(false);
+    expect(
+      events.some(
+        (e) =>
+          e.event === "user" &&
+          (e.data.userMessage as { clientRequestId?: string }).clientRequestId === "req-handoff-B"
+      )
+    ).toBe(true);
+    const doneEvt = events.find((e) => e.event === "done");
+    expect(doneEvt).toBeTruthy();
+    expect((doneEvt!.data.assistantMessage as { content: string }).content).toBe(
+      "Completed B after handoff"
+    );
   });
 });

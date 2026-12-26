@@ -477,7 +477,9 @@ export async function GET(req: Request) {
                   snap.curSess.activeChatTurnExpiresAt.getTime() > Date.now()
               );
               if (!stillLeased) {
-                // Final Serializable check after lease release so a commit racing with release is never missed.
+                // Final Serializable check after lease release — includes activeChatTurnToken/ExpiresAt
+                // so a lease handoff (Lease A releases -> delayed target B acquires Lease B and inserts
+                // USER B between snapshots) continues polling instead of falsely emitting an error.
                 const finalSnap = await prisma.$transaction(async (tx) => {
                   let u = trackedUser;
                   if (!u) {
@@ -492,10 +494,26 @@ export async function GET(req: Request) {
                     : { assistant: null, supersededByNextUser: false };
                   const s = await tx.interviewSession.findUnique({
                     where: { id: auth.session.id },
-                    select: { aiTurnsUsed: true, aiTokensUsed: true },
+                    select: {
+                      activeChatTurnToken: true,
+                      activeChatTurnExpiresAt: true,
+                      aiTurnsUsed: true,
+                      aiTokensUsed: true,
+                    },
                   });
-                  return { u, a: paired.assistant, s };
+                  return {
+                    u,
+                    a: paired.assistant,
+                    superseded: paired.supersededByNextUser,
+                    s,
+                  };
                 }, snapshotTxOpts);
+
+                const finalStillLeased = Boolean(
+                  finalSnap.s?.activeChatTurnToken &&
+                    finalSnap.s.activeChatTurnExpiresAt &&
+                    finalSnap.s.activeChatTurnExpiresAt.getTime() > Date.now()
+                );
 
                 if (finalSnap.u && finalSnap.a && finalSnap.s) {
                   send("done", {
@@ -508,9 +526,27 @@ export async function GET(req: Request) {
                       tokensRemaining: Math.max(0, aiPolicy.maxTokens - finalSnap.s.aiTokensUsed),
                     },
                   });
-                } else if (finalSnap.u) {
+                  break;
+                } else if (finalSnap.u && finalSnap.superseded) {
                   if (!emittedUser) {
+                    emittedUser = true;
                     send("user", { userMessage: toMessageDto(finalSnap.u, true) });
+                  }
+                  send("error", {
+                    clientRequestId: requestedClientReqId,
+                    message: TURN_INCOMPLETE_NOTICE,
+                  });
+                  break;
+                } else if (finalSnap.u) {
+                  trackedUser = finalSnap.u;
+                  if (!emittedUser) {
+                    emittedUser = true;
+                    send("user", { userMessage: toMessageDto(finalSnap.u, true) });
+                  }
+                  if (finalStillLeased) {
+                    // Target prompt was newly admitted under a live lease handoff; keep waiting!
+                    await new Promise((r) => setTimeout(r, 350));
+                    continue;
                   }
                   const errLocal = getActiveTurn(auth.session.id);
                   const errMsg =
@@ -523,10 +559,25 @@ export async function GET(req: Request) {
                     clientRequestId: requestedClientReqId,
                     message: errMsg,
                   });
+                  break;
+                } else if (finalStillLeased) {
+                  const liveLocalFinal = getActiveTurn(auth.session.id);
+                  if (
+                    finalSnap.s?.activeChatTurnToken &&
+                    liveLocalFinal &&
+                    liveLocalFinal.turnToken === finalSnap.s.activeChatTurnToken &&
+                    liveLocalFinal.userMessage?.clientRequestId &&
+                    liveLocalFinal.userMessage.clientRequestId !== requestedClientReqId
+                  ) {
+                    send("not_found", { clientRequestId: requestedClientReqId });
+                    break;
+                  }
+                  await new Promise((r) => setTimeout(r, 350));
+                  continue;
                 } else {
                   send("not_found", { clientRequestId: requestedClientReqId });
+                  break;
                 }
-                break;
               }
             } else {
               // Generic reload replay (no clientRequestId): wait for newer ASSISTANT or lease release.

@@ -1176,18 +1176,10 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
               return { outcome: "RECOVERED", userAdmitted: true, lastSeq: currentCursor };
             }
             if (status.status === "PENDING") {
-              const wasAlreadyAdmitted = userAdmitted;
+              // Targeted GET ?replay=1 never returns 204 once USER exists (it returns done,
+              // error, or a live stream), so any prior 204s are stale pre-admission responses.
               userAdmitted = true;
-              if (!wasAlreadyAdmitted) {
-                // Delayed admission just landed AFTER prior 204(s): invalidate stale idle counts.
-                consecutive204 = 0;
-              } else if (gotIdle204 && consecutive204 >= 2) {
-                setStreamingText(null);
-                setChatError(
-                  "The previous AI assistant turn did not complete. Your turn budget was preserved; you may retry."
-                );
-                return { outcome: "RECOVERED", userAdmitted: true, lastSeq: currentCursor };
-              }
+              consecutive204 = 0;
             } else if (gotIdle204 && !userAdmitted && consecutive204 >= 2) {
               // Confirmed across two checks with no active lease and no persisted USER row:
               // safe to restore the unsent draft without risking a duplicate turn.

@@ -1,3 +1,4 @@
+import { normalizeAndValidateExercise } from "@ais/shared";
 import { requireStaff } from "@/lib/auth";
 import { ensureDbReady, prisma } from "@/lib/prisma";
 
@@ -13,7 +14,7 @@ export async function GET(
   const p = await prisma.problem.findUnique({ where: { id } });
   if (!p) return Response.json({ error: "Problem not found" }, { status: 404 });
 
-  const exercisePackage = {
+  const rawPackage = {
     slug: p.slug,
     title: p.title,
     descriptionMd: p.descriptionMd,
@@ -30,6 +31,18 @@ export async function GET(
     defaultMaxAiTurns: p.defaultMaxAiTurns,
     defaultMaxAiTokens: p.defaultMaxAiTokens,
   };
+
+  let exercisePackage;
+  try {
+    exercisePackage = normalizeAndValidateExercise(rawPackage);
+  } catch (err) {
+    return Response.json(
+      {
+        error: `Persisted problem "${p.slug}" failed canonical ExercisePackage validation and cannot be exported until repaired via sync or re-import: ${err instanceof Error ? err.message : String(err)}`,
+      },
+      { status: 422 }
+    );
+  }
 
   return new Response(JSON.stringify(exercisePackage, null, 2), {
     headers: {
