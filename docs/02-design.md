@@ -184,7 +184,7 @@ Dependencies are strictly acyclic: `apps/web -> packages/{ai, sandbox, shared}` 
   - Ownership, lifecycle & leases: `interviewerId`, `codingModelId`, `evaluatorModelId`, `status`, `evaluationEpoch` (integer default 0, incremented atomically on every evaluation claim and interview resume), `evaluationLeaseUntil` (cross-pod evaluation worker lease), `activeChatTurnToken` / `activeChatTurnExpiresAt` (cross-pod AI turn mutual-exclusion lease), `endedByInterviewer`, `durationSec`, `extraTimeSec`, `startedAt`, `expiresAt`, `submittedAt`, `completedAt`.
   - Frozen snapshots: `problemVersion`, `problemSnapshotJson`, `rubricSnapshotJson`, `aiPolicySnapshotJson` (freezes coding/evaluator model IDs, parameters, and pricing; API keys remain referenced via `ModelProfile` and are never copied into snapshots).
   - Collaboration & ordering: `revealedPhaseIdsJson`, `followUpPromptsJson`, `candidateActiveFile`, `candidateLastSeenAt`, `pendingAiReviewNote`, `lastSeq`.
-  - Usage tracking: `aiTurnsUsed`, `aiTokensUsed`, `estimatedCodingCostUsd`.
+  - Usage tracking: `aiTurnsUsed`, `aiTokensUsed`, `estimatedCodingCostUsd`, plus cumulative `totalEvaluatorInputTokens`, `totalEvaluatorOutputTokens`, `totalEvaluatorCostUsd` (preserved across reruns and resumes).
 - **Cascading Session Artifacts** (`onDelete: Cascade`):
   - `WorkspaceFile`: `UNIQUE(sessionId, path)`
   - `WorkspaceSnapshot`: `INDEX(sessionId, seq)`, `trigger` (`INIT` | `PERIODIC` | `RUN` | `AI_APPLY` | `SUBMIT`)
@@ -225,7 +225,8 @@ Dependencies are strictly acyclic: `apps/web -> packages/{ai, sandbox, shared}` 
 | `DECIDED` | Any control/decision mutation | Any | — | Rejected (`409`) | All control and decision endpoints reject changes (Admin `DELETE` remains permitted) |
 
 - **Cross-Pod Periodic Recovery & Lease Renewal (`recoverInterruptedSessionsOnce()`)**: Runs immediately on first session request and via an unref'd 30s background interval (plus SSE poll fallback). Expires overdue `ACTIVE` sessions, triggers stranded `SUBMITTED`/`TIMED_OUT` evaluations, and transitions `EVALUATING` rows whose `evaluationLeaseUntil` is null or expired (skipping local `activeEvaluations`) to `EVALUATION_FAILED` while appending an `EVALUATION_FAILED` timeline event so idle interviewer consoles update immediately.
-- **Save vs. Freeze Boundary**: `PUT /api/candidate/files` locks the `ACTIVE` session row inside a single transaction (`status === ACTIVE && (!expiresAt || now < expiresAt)`), checks `existingFile.readOnly` (`403`) and `body.createOnly && existingFile` (`409`), and upserts `WorkspaceFile`.
+- **Save vs. Freeze Boundary**: `PUT /api/candidate/files` locks the `ACTIVE` session row inside a single transaction (`status === ACTIVE && (!expiresAt || now < expiresAt)`), re-validates ancestor/descendant collisions against live rows, checks `existingFile.readOnly` (`403`) and `body.createOnly && existingFile` (`409`), and upserts `WorkspaceFile`.
+- **Cross-Pod AI Turn Lease & Stream Recovery**: `POST /api/candidate/chat` acquires a local mutex and an atomic DB lease (`activeChatTurnToken`, `activeChatTurnExpiresAt`, renewed every 30s) before verifying `aiTurnsUsed < maxTurns`, and increments `aiTurnsUsed` only upon committing the `ASSISTANT` message so an owning-pod crash mid-stream never permanently loses a turn. On `GET /api/candidate/chat?replay=1`, the owning replica replays buffered deltas from memory; if the request reaches another healthy replica while the DB lease is active, that replica polls DB until the committed `ASSISTANT` response lands (or the lease expires) and emits `done`/`error` cleanly.
 
 ## 2.5 API Contracts & Unified Error Model
 | Domain | Key Endpoints | Authorization | Idempotency & Conflict Control |

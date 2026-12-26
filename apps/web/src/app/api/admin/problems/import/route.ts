@@ -76,6 +76,7 @@ export async function POST(req: Request) {
     });
 
     let action: "CREATE" | "UPDATE" | "UNCHANGED" = "CREATE";
+    let contentChanged = true;
     if (existing) {
       const prevCanonical = canonicalizeExerciseForHash({
         slug: existing.slug,
@@ -95,10 +96,11 @@ export async function POST(req: Request) {
         defaultMaxAiTokens: existing.defaultMaxAiTokens,
       });
       const nextCanonical = canonicalizeExerciseForHash(normalized);
+      contentChanged = prevCanonical !== nextCanonical;
       const modelChanged =
         explicitDefaultModelProvided &&
         normalized.defaultCodingModelId !== existing.defaultCodingModelId;
-      action = prevCanonical === nextCanonical && !modelChanged ? "UNCHANGED" : "UPDATE";
+      action = !contentChanged && !modelChanged ? "UNCHANGED" : "UPDATE";
     }
 
     const summary = {
@@ -115,7 +117,7 @@ export async function POST(req: Request) {
       nextVersion:
         action === "CREATE"
           ? 1
-          : action === "UPDATE"
+          : action === "UPDATE" && contentChanged
             ? (existing?.version ?? 0) + 1
             : (existing?.version ?? 1),
     };
@@ -153,7 +155,7 @@ export async function POST(req: Request) {
           defaultSystemPrompt: normalized.defaultSystemPrompt,
           defaultMaxAiTurns: normalized.defaultMaxAiTurns,
           defaultMaxAiTokens: normalized.defaultMaxAiTokens,
-          version: { increment: 1 },
+          ...(contentChanged ? { version: { increment: 1 } } : {}),
         },
         include: { _count: { select: { sessions: true } } },
       });

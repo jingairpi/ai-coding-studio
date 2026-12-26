@@ -55,7 +55,133 @@ export async function GET(req: Request) {
 
   const turn = getActiveTurn(auth.session.id);
   if (!turn) {
-    return new Response(null, { status: 204 });
+    // Cross-replica recovery: if another replica holds an active DB chat lease for this session,
+    // wait for the committed ASSISTANT message (or lease release) and emit it over SSE.
+    const latestSession = await prisma.interviewSession.findUnique({
+      where: { id: auth.session.id },
+      select: {
+        activeChatTurnToken: true,
+        activeChatTurnExpiresAt: true,
+        aiPolicySnapshotJson: true,
+      },
+    });
+    const hasRemoteActiveLease = Boolean(
+      latestSession?.activeChatTurnToken &&
+        latestSession.activeChatTurnExpiresAt &&
+        latestSession.activeChatTurnExpiresAt.getTime() > Date.now()
+    );
+    if (!hasRemoteActiveLease) {
+      return new Response(null, { status: 204 });
+    }
+
+    const baselineAssistant = await prisma.aiMessage.findFirst({
+      where: { sessionId: auth.session.id, role: "ASSISTANT" },
+      orderBy: { seq: "desc" },
+      select: { seq: true },
+    });
+    const baselineSeq = baselineAssistant?.seq ?? 0;
+    const aiPolicy = parseJsonWithSchema(
+      latestSession!.aiPolicySnapshotJson,
+      AiPolicySnapshotSchema
+    );
+    const encoder = new TextEncoder();
+    let closed = false;
+
+    const remoteStream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const send = (event: string, data: unknown) => {
+          if (closed) return;
+          try {
+            controller.enqueue(
+              encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+            );
+          } catch {
+            closed = true;
+          }
+        };
+
+        try {
+          const deadline = Date.now() + 125_000;
+          while (!closed && !req.signal.aborted && Date.now() < deadline) {
+            const [newerAssistant, curSess] = await Promise.all([
+              prisma.aiMessage.findFirst({
+                where: {
+                  sessionId: auth.session.id,
+                  role: "ASSISTANT",
+                  seq: { gt: baselineSeq },
+                },
+                orderBy: { seq: "asc" },
+              }),
+              prisma.interviewSession.findUnique({
+                where: { id: auth.session.id },
+                select: {
+                  activeChatTurnToken: true,
+                  activeChatTurnExpiresAt: true,
+                  aiTurnsUsed: true,
+                  aiTokensUsed: true,
+                },
+              }),
+            ]);
+
+            if (newerAssistant && curSess) {
+              send("done", {
+                assistantMessage: {
+                  id: newerAssistant.id,
+                  seq: newerAssistant.seq,
+                  role: newerAssistant.role,
+                  content: newerAssistant.content,
+                  planMode: newerAssistant.planMode,
+                  appliedCount: newerAssistant.appliedCount,
+                  hunksKept: newerAssistant.hunksKept,
+                  hunksUndone: newerAssistant.hunksUndone,
+                  createdAt: newerAssistant.createdAt.toISOString(),
+                },
+                budget: {
+                  turnsUsed: curSess.aiTurnsUsed,
+                  turnsRemaining: Math.max(0, aiPolicy.maxTurns - curSess.aiTurnsUsed),
+                  tokensUsed: curSess.aiTokensUsed,
+                  tokensRemaining: Math.max(0, aiPolicy.maxTokens - curSess.aiTokensUsed),
+                },
+              });
+              break;
+            }
+
+            const stillLeased = Boolean(
+              curSess?.activeChatTurnToken &&
+                curSess.activeChatTurnExpiresAt &&
+                curSess.activeChatTurnExpiresAt.getTime() > Date.now()
+            );
+            if (!stillLeased) {
+              send("error", {
+                message:
+                  "The previous AI assistant turn did not complete. Your turn budget was preserved; you may retry.",
+              });
+              break;
+            }
+
+            await new Promise((r) => setTimeout(r, 500));
+          }
+        } finally {
+          closed = true;
+          try {
+            controller.close();
+          } catch {
+            // ignore
+          }
+        }
+      },
+      cancel() {
+        closed = true;
+      },
+    });
+
+    return new Response(remoteStream, {
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+      },
+    });
   }
 
   const encoder = new TextEncoder();
@@ -139,7 +265,6 @@ export async function POST(req: Request) {
 
   let delegatedLockToStream = false;
   let dbLeaseAcquired = false;
-  let turnReserved = false;
   let leaseRenewer: ReturnType<typeof setInterval> | null = null;
   try {
     // Cross-pod atomic DB lease prevents concurrent turns across multiple Kubernetes replicas
@@ -183,18 +308,10 @@ export async function POST(req: Request) {
     );
   }
 
-  // Atomic turn reservation before calling upstream LLM
-  const reserved = await prisma.interviewSession.updateMany({
-    where: {
-      id: latest.id,
-      status: "ACTIVE",
-      aiTurnsUsed: { lt: aiPolicy.maxTurns },
-      aiTokensUsed: { lt: aiPolicy.maxTokens },
-    },
-    data: { aiTurnsUsed: { increment: 1 } },
-  });
-
-  if (reserved.count === 0) {
+  // Because claimChatTurnLease() holds an exclusive cross-replica DB lease for this session,
+  // checking aiTurnsUsed here is race-free AND incrementing aiTurnsUsed ONLY upon committing
+  // the ASSISTANT response ensures a Pod crash mid-stream never permanently leaks a turn.
+  if (latest.aiTurnsUsed >= aiPolicy.maxTurns || latest.aiTokensUsed >= aiPolicy.maxTokens) {
     return Response.json(
       {
         error: `AI assistant budget reached (${aiPolicy.maxTurns} turns / ${aiPolicy.maxTokens} tokens max). You can continue editing and running tests directly.`,
@@ -202,18 +319,6 @@ export async function POST(req: Request) {
       { status: 429 }
     );
   }
-  turnReserved = true;
-
-  const refundReservedTurn = async () => {
-    if (!turnReserved) return;
-    turnReserved = false;
-    await prisma.interviewSession
-      .update({
-        where: { id: latest.id },
-        data: { aiTurnsUsed: { decrement: 1 } },
-      })
-      .catch(() => undefined);
-  };
 
   const shouldAttachTestOutput = body.includeLastTestOutput || mentionsTestOutput(body.message);
 
@@ -311,7 +416,6 @@ export async function POST(req: Request) {
   );
   const remainingAfterInput = remainingTokens - estimatedInputTokens;
   if (remainingAfterInput < 64) {
-    await refundReservedTurn();
     return Response.json(
       {
         error: `Remaining AI token budget (${remainingTokens} tokens) is insufficient for this request (~${estimatedInputTokens} input tokens).`,
@@ -374,6 +478,7 @@ export async function POST(req: Request) {
     await prisma.interviewSession.update({
       where: { id: latest.id },
       data: {
+        aiTurnsUsed: { increment: 1 },
         aiTokensUsed: { increment: totalTokensDelta },
         estimatedCodingCostUsd: { increment: aiReply.estimatedCostUsd },
       },
@@ -385,7 +490,7 @@ export async function POST(req: Request) {
       actorRole: "SYSTEM",
       visibility: "INTERVIEWER_ONLY",
       payload: {
-        modelId: auth.session.codingModel.modelId,
+        modelId: frozenModelConfig.modelId,
         planMode: body.planMode,
         inputTokens: aiReply.inputTokens,
         outputTokens: aiReply.outputTokens,
@@ -401,7 +506,7 @@ export async function POST(req: Request) {
         role: "ASSISTANT",
         content: aiReply.content,
         planMode: body.planMode,
-        modelId: auth.session.codingModel.modelId,
+        modelId: frozenModelConfig.modelId,
         inputTokens: aiReply.inputTokens,
         outputTokens: aiReply.outputTokens,
         latencyMs: aiReply.latencyMs,
@@ -451,7 +556,6 @@ export async function POST(req: Request) {
 
   const handleProviderError = async (err: unknown): Promise<string> => {
     const rawDetail = err instanceof Error ? err.message : String(err);
-    await refundReservedTurn();
     // Role-separated diagnostics: exact error goes to Interviewer Console ONLY
     await appendTimelineEvent({
       sessionId: latest.id,
@@ -510,7 +614,6 @@ export async function POST(req: Request) {
             }
           );
           const donePayload = await persistCompletion(aiReply);
-          turnReserved = false;
           turnFinished = true;
           finishActiveTurn(latest.id, {
             assistantMessage: donePayload.assistantMessage,
@@ -556,22 +659,11 @@ export async function POST(req: Request) {
   try {
     const aiReply = await runCodingAssistant(runtimeModelConfig, promptInput);
     const payload = await persistCompletion(aiReply);
-    turnReserved = false;
     return Response.json(payload);
   } catch (err) {
     const safeMsg = await handleProviderError(err);
     return Response.json({ error: safeMsg }, { status: 502 });
   }
-  } catch (unexpectedErr) {
-    if (turnReserved) {
-      await prisma.interviewSession
-        .update({
-          where: { id: auth.session.id },
-          data: { aiTurnsUsed: { decrement: 1 } },
-        })
-        .catch(() => undefined);
-    }
-    throw unexpectedErr;
   } finally {
     if (!delegatedLockToStream) {
       if (leaseRenewer) clearInterval(leaseRenewer);

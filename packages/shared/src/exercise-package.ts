@@ -83,6 +83,23 @@ function assertUniquePaths(files: Array<{ path: string }>, label: string): void 
   }
 }
 
+export function assertNoPathHierarchyCollisions(allPaths: string[]): void {
+  const unique = Array.from(new Set(allPaths)).sort();
+  for (let i = 0; i < unique.length; i += 1) {
+    const a = unique[i];
+    for (let j = i + 1; j < unique.length; j += 1) {
+      const b = unique[j];
+      if (!b.startsWith(`${a}/`)) {
+        if (!b.startsWith(a)) break;
+        continue;
+      }
+      throw new Error(
+        `File path hierarchy collision: "${a}" cannot coexist with descendant path "${b}"`
+      );
+    }
+  }
+}
+
 /**
  * Single authoritative normalization & invariant validator shared across:
  * - Admin Problem Create / Patch / Import APIs
@@ -199,6 +216,16 @@ export function normalizeAndValidateExercise(raw: unknown): NormalizedExercise {
       }
     }
   }
+
+  // Reject strict ancestor/descendant path collisions across ALL package file groups
+  // (e.g. starter file `kv_store.py` vs unrevealed phase file `kv_store.py/sub.py`)
+  assertNoPathHierarchyCollisions([
+    ...starterFiles.map((f) => f.path),
+    ...visibleTests.map((t) => t.path),
+    ...hiddenTests.map((t) => t.path),
+    ...hiddenPhases.flatMap((ph) => ph.files.map((f) => f.path)),
+    ...(referenceSolution ? referenceSolution.map((f) => f.path) : []),
+  ]);
 
   // Go exercises must include go.mod so `go test ./...` runs hermetically
   if (parsed.language === "go" && !starterFiles.some((f) => f.path === "go.mod")) {

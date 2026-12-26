@@ -231,20 +231,25 @@ export async function requireCandidateSession(): Promise<
 
 export async function createWorkspaceSnapshot(
   sessionId: string,
-  trigger: "INIT" | "PERIODIC" | "RUN" | "AI_APPLY" | "SUBMIT"
+  trigger: "INIT" | "PERIODIC" | "RUN" | "AI_APPLY" | "SUBMIT",
+  explicitFiles?: CodeFile[]
 ): Promise<void> {
   const session = await prisma.interviewSession.findUnique({
     where: { id: sessionId },
-    include: { files: true },
+    include: explicitFiles ? undefined : { files: true },
   });
   if (!session) return;
 
   const problemSnapshot = parseJsonWithSchema(session.problemSnapshotJson, ProblemSnapshotSchema);
-  const currentFiles: CodeFile[] = session.files.map((f) => ({
-    path: f.path,
-    content: f.content,
-    readOnly: f.readOnly,
-  }));
+  const currentFiles: CodeFile[] =
+    explicitFiles ??
+    (session as typeof session & { files: Array<{ path: string; content: string; readOnly: boolean }> }).files.map(
+      (f) => ({
+        path: f.path,
+        content: f.content,
+        readOnly: f.readOnly,
+      })
+    );
   const { summary } = computeWorkspaceDiff(problemSnapshot.starterFiles, currentFiles);
 
   const evt = await appendTimelineEvent({
@@ -274,9 +279,9 @@ export async function freezeSubmissionAndCreateSnapshot(
   sessionId: string,
   targetStatus: "SUBMITTED" | "TIMED_OUT",
   extraData: { endedByInterviewer?: boolean } = {}
-): Promise<boolean> {
+): Promise<{ transitioned: boolean; finalStatus: "SUBMITTED" | "TIMED_OUT" | null }> {
   await ensureDbReady();
-  const claimed = await prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
     const now = new Date();
     const res = await tx.interviewSession.updateMany({
       where: {
@@ -292,21 +297,28 @@ export async function freezeSubmissionAndCreateSnapshot(
           : {}),
       },
     });
-    if (res.count === 0) return false;
+    if (res.count === 0) {
+      return { transitioned: false, finalStatus: null as "SUBMITTED" | "TIMED_OUT" | null };
+    }
 
     const session = await tx.interviewSession.findUnique({
       where: { id: sessionId },
       include: { files: true },
     });
-    if (!session) return false;
+    if (!session) {
+      return { transitioned: false, finalStatus: null as "SUBMITTED" | "TIMED_OUT" | null };
+    }
 
     // Resolve overdue ACTIVE sessions consistently to TIMED_OUT with authoritative deadline
+    let finalStatus: "SUBMITTED" | "TIMED_OUT" = targetStatus;
     if (session.expiresAt && session.expiresAt <= now) {
+      finalStatus = "TIMED_OUT";
       await tx.interviewSession.update({
         where: { id: sessionId },
         data: {
           status: "TIMED_OUT",
           submittedAt: session.expiresAt,
+          endedByInterviewer: false,
         },
       });
     }
@@ -346,10 +358,10 @@ export async function freezeSubmissionAndCreateSnapshot(
       },
     });
 
-    return true;
+    return { transitioned: true, finalStatus };
   });
 
-  return claimed;
+  return result;
 }
 
 export async function checkAndEnforceTimeout(sessionId: string): Promise<InterviewSession | null> {
@@ -360,7 +372,7 @@ export async function checkAndEnforceTimeout(sessionId: string): Promise<Intervi
   }
 
   const froze = await freezeSubmissionAndCreateSnapshot(sessionId, "TIMED_OUT");
-  if (froze) {
+  if (froze.transitioned) {
     await appendTimelineEvent({
       sessionId,
       type: "STATUS_CHANGED",
@@ -845,6 +857,7 @@ export async function runEvaluationPipeline(
     );
 
     let aiApplyCount = 0;
+    const appliedCountByMessageId = new Map<string, number>();
     let firstApplySeq = Infinity;
     let postApplyEditCount = 0;
     let largePasteCount = 0;
@@ -856,6 +869,17 @@ export async function runEvaluationPipeline(
       if (evt.type === "AI_CODE_APPLIED") {
         aiApplyCount += 1;
         if (evt.seq < firstApplySeq) firstApplySeq = evt.seq;
+        try {
+          const p = JSON.parse(evt.payloadJson) as { messageId?: string };
+          if (p.messageId) {
+            appliedCountByMessageId.set(
+              p.messageId,
+              (appliedCountByMessageId.get(p.messageId) ?? 0) + 1
+            );
+          }
+        } catch {
+          // ignore
+        }
       } else if (evt.type === "AI_HUNK_REVIEWED") {
         try {
           const p = JSON.parse(evt.payloadJson) as { action?: string; count?: number };
@@ -956,11 +980,24 @@ export async function runEvaluationPipeline(
           id: m.id,
           role: m.role as "USER" | "ASSISTANT",
           content: m.content,
-          appliedCount: m.appliedCount,
+          appliedCount: appliedCountByMessageId.get(m.id) ?? 0,
         })),
         runs: allRuns,
       }
     );
+
+    // Record cumulative historical evaluator usage immediately regardless of whether this attempt
+    // is later superseded or rerun, so organization spend analytics never lose historical costs.
+    await prisma.interviewSession
+      .update({
+        where: { id: sessionId },
+        data: {
+          totalEvaluatorInputTokens: { increment: evalRes.inputTokens },
+          totalEvaluatorOutputTokens: { increment: evalRes.outputTokens },
+          totalEvaluatorCostUsd: { increment: evalRes.estimatedCostUsd },
+        },
+      })
+      .catch(() => undefined);
 
     // Atomic epoch-guarded transaction: update status AND persist report together.
     const committed = await prisma.$transaction(async (tx) => {

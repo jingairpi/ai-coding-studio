@@ -93,7 +93,7 @@ export function validateRubricDimensions(dims, label = "rubric") {
     if (!d || typeof d !== "object") {
       throw new Error(`${label}: invalid dimension entry`);
     }
-    if (!/^[a-z0-9_]+$/.test(String(d.key || "")) || String(d.key).length > 64) {
+    if (!/^[a-z][a-z0-9_]*$/.test(String(d.key || "")) || String(d.key).length > 64) {
       throw new Error(`${label}: invalid dimension key "${d.key}"`);
     }
     if (keys.has(d.key)) {
@@ -219,6 +219,23 @@ function assertUniquePaths(files, label) {
   }
 }
 
+function assertNoPathHierarchyCollisions(allPaths, slug) {
+  const unique = Array.from(new Set(allPaths)).sort();
+  for (let i = 0; i < unique.length; i += 1) {
+    const a = unique[i];
+    for (let j = i + 1; j < unique.length; j += 1) {
+      const b = unique[j];
+      if (!b.startsWith(`${a}/`)) {
+        if (!b.startsWith(a)) break;
+        continue;
+      }
+      throw new Error(
+        `Exercise "${slug}": file path hierarchy collision between "${a}" and "${b}"`
+      );
+    }
+  }
+}
+
 export function validateNormalizedExercise(ex) {
   if (!/^[a-z0-9-]+$/.test(String(ex.slug || "")) || ex.slug.length < 2 || ex.slug.length > 80) {
     throw new Error(`Invalid exercise slug "${ex.slug}"`);
@@ -334,6 +351,17 @@ export function validateNormalizedExercise(ex) {
       }
     }
   }
+
+  assertNoPathHierarchyCollisions(
+    [
+      ...ex.starterFiles.map((f) => f.path),
+      ...ex.visibleTests.map((t) => t.path),
+      ...ex.hiddenTests.map((t) => t.path),
+      ...ex.hiddenPhases.flatMap((ph) => ph.files.map((f) => f.path)),
+      ...(ex.referenceSolution ? ex.referenceSolution.map((f) => f.path) : []),
+    ],
+    ex.slug
+  );
 
   if (ex.language === "go" && !ex.starterFiles.some((f) => f.path === "go.mod")) {
     throw new Error(`Go exercise "${ex.slug}" must include go.mod in starter/`);

@@ -37,7 +37,10 @@ export async function GET(req: Request) {
       s.status
     )
   );
-  const decidedSessions = sessions.filter((s) => s.evaluation?.decision);
+  const hasCurrentEval = (s: (typeof sessions)[number]) =>
+    Boolean(s.evaluation && s.evaluation.evaluationEpoch === s.evaluationEpoch);
+
+  const decidedSessions = sessions.filter((s) => hasCurrentEval(s) && s.evaluation?.decision);
   const hiredSessions = decidedSessions.filter(
     (s) => s.evaluation?.decision && HIRE_DECISIONS.has(s.evaluation.decision)
   );
@@ -111,9 +114,12 @@ export async function GET(req: Request) {
     totalAiTokens += s.aiTokensUsed;
     totalAiTurns += s.aiTurnsUsed;
     totalCodingCostUsd += s.estimatedCodingCostUsd;
-    if (s.evaluation?.evaluatorCostUsd) {
-      totalEvalCostUsd += s.evaluation.evaluatorCostUsd;
-    }
+    // Use cumulative session-level evaluator spend so reruns/resumes never erase historical spend
+    const sessionEvalCost =
+      s.totalEvaluatorCostUsd > 0
+        ? s.totalEvaluatorCostUsd
+        : (s.evaluation?.evaluatorCostUsd ?? 0);
+    totalEvalCostUsd += sessionEvalCost;
 
     const pEntry = problemMap.get(s.problem.id) ?? {
       problemId: s.problem.id,
@@ -192,11 +198,15 @@ export async function GET(req: Request) {
             DeterministicMetricsSchema
           );
           if (!metrics.sandboxUnavailable) {
-            if (metrics.hiddenTotal > 0) {
+            const hiddenStatusOk =
+              !metrics.hiddenStatus ||
+              metrics.hiddenStatus === "PASSED" ||
+              metrics.hiddenStatus === "FAILED";
+            if (metrics.hiddenTotal > 0 && hiddenStatusOk) {
               pEntry.hiddenPassedSum += metrics.hiddenPassed;
               pEntry.hiddenTotalSum += metrics.hiddenTotal;
             } else if (metrics.hiddenApplicable === true) {
-              // Track incomplete (timed out / errored 0/0) hidden suites separately without distorting case denominator
+              // Track incomplete (timed out / errored / partial load failure) hidden suites separately without distorting pass rate
               pEntry.incompleteHiddenRuns += 1;
             }
           }

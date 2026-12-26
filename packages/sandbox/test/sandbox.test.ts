@@ -512,4 +512,87 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(res.totalCount).toBe(0);
     expect(res.stderr).toContain("SyntaxError");
   });
+
+  it("gives Python loadErrors unconditional ERROR precedence in mixed suites while ignoring unrelated load errors on exact filter hit", async () => {
+    const mixedFiles = [
+      { path: "calc.py", content: "def add(a, b): return a + b\n", readOnly: false },
+    ];
+    const mixedTests = [
+      {
+        path: "tests/test_good.py",
+        content: [
+          "import unittest",
+          "from calc import add",
+          "class TestGood(unittest.TestCase):",
+          "    def test_ok(self): self.assertEqual(add(1, 2), 3)",
+          "    def test_bad(self): self.assertEqual(add(1, 2), 99)",
+        ].join("\n"),
+        readOnly: true,
+      },
+      {
+        path: "tests/test_missing_dep.py",
+        content: "import unittest\nimport nonexistent_phase2_module\n",
+        readOnly: true,
+      },
+    ];
+
+    // Unfiltered mixed suite (1 pass, 1 fail, 1 unloadable file) MUST be ERROR (never FAILED!)
+    const unfiltered = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: mixedFiles,
+      testFiles: mixedTests,
+    });
+    expect(unfiltered.status).toBe("ERROR");
+    expect(unfiltered.passedCount).toBe(1);
+    expect(unfiltered.totalCount).toBe(2);
+    expect(unfiltered.stderr).toContain("ModuleNotFoundError");
+
+    // Filtered run hitting test_ok in test_good.py MUST still pass cleanly despite unrelated broken file
+    const filtered = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      testNameFilter: "test_ok",
+      workspaceFiles: mixedFiles,
+      testFiles: mixedTests,
+    });
+    expect(filtered.status).toBe("PASSED");
+    expect(filtered.passedCount).toBe(1);
+    expect(filtered.totalCount).toBe(1);
+  });
+
+  it("reports TypeScript syntax/import load failures as ERROR (0/0) instead of FAILED (0/1)", async () => {
+    const res = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "app.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/broken.test.ts",
+          content: 'import { missing } from "../does_not_exist.ts";\nconsole.log(missing);\n',
+          readOnly: true,
+        },
+      ],
+    });
+    expect(res.status).toBe("ERROR");
+    expect(res.passedCount).toBe(0);
+    expect(res.totalCount).toBe(0);
+    expect(res.stderr).toContain("import:");
+  });
+
+  it("detects Go multi-package build failures as loadErrors even when another package passes", () => {
+    const sample = [
+      '{"Action":"run","Package":"example/good","Test":"TestOk"}',
+      '{"Action":"pass","Package":"example/good","Test":"TestOk","Elapsed":0.01}',
+      '{"Action":"pass","Package":"example/good","Elapsed":0.01}',
+      '{"Action":"build-output","ImportPath":"example/bad","Output":"# example/bad\\n./bad.go:3:1: undefined: MissingFunc\\n"}',
+      '{"Action":"build-fail","ImportPath":"example/bad"}',
+      '{"Action":"fail","Package":"example/bad","Elapsed":0}',
+    ].join("\n");
+    const parsed = parseGoTestJsonOutput(sample);
+    expect(parsed.passed).toBe(1);
+    expect(parsed.total).toBe(1);
+    expect(parsed.loadErrors.length).toBeGreaterThan(0);
+    expect(parsed.loadErrors[0]).toContain("undefined: MissingFunc");
+  });
 });

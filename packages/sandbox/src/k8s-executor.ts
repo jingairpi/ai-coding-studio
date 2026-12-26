@@ -29,7 +29,7 @@ const INFRA_WAITING_REASONS = new Set([
 
 const NODE_PRESSURE_RE = /\bnode was low on resource\b/i;
 const CONTAINER_STORAGE_LIMIT_RE =
-  /(ephemeral local storage usage exceeds|emptydir volume.*exceeds the limit|container.*ephemeral-storage.*exceeds)/i;
+  /(ephemeral local storage usage exceeds|emptydir volume.*exceeds the limit|exceeded its local ephemeral storage limit|container.*ephemeral-storage.*exceeds)/i;
 
 function isCandidateStorageLimitEviction(podMessage: string): boolean {
   if (NODE_PRESSURE_RE.test(podMessage)) return false;
@@ -673,8 +673,11 @@ export async function executeInK8sPod(params: {
     if (params.language === "go") {
       const parsed = parseGoTestJsonOutput(rawLogs);
       const exactGoHit = !params.safeFilter || parsed.cases.some((c) => c.name === params.safeFilter);
+      const effectiveGoLoadErrors =
+        params.safeFilter && parsed.total > 0 && exactGoHit ? [] : parsed.loadErrors;
+      const hasGoLoadErrors = effectiveGoLoadErrors.length > 0;
       const status =
-        parsed.total === 0 || !exactGoHit
+        parsed.total === 0 || !exactGoHit || hasGoLoadErrors
           ? "ERROR"
           : parsed.passed === parsed.total && terminatedExitCode === 0
             ? "PASSED"
@@ -683,6 +686,7 @@ export async function executeInK8sPod(params: {
         (parsed.total === 0 || !exactGoHit) && params.safeFilter
           ? `No test matched exact filter "${params.safeFilter}".`
           : "";
+      const goLoadErrText = hasGoLoadErrors ? effectiveGoLoadErrors.join("\n") : "";
       return {
         status,
         sandboxMode: "K8S_POD",
@@ -691,7 +695,7 @@ export async function executeInK8sPod(params: {
         exitCode: terminatedExitCode,
         durationMs,
         stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
-        stderr: zeroMatchNote,
+        stderr: [zeroMatchNote, goLoadErrText].filter(Boolean).join("\n"),
         testCases: parsed.cases,
       };
     }
@@ -713,9 +717,9 @@ export async function executeInK8sPod(params: {
 
     const hasLoadErrors = (parsed.loadErrors?.length ?? 0) > 0;
     const status =
-      parsed.total === 0 || (hasLoadErrors && parsed.passed === parsed.total)
+      parsed.total === 0 || hasLoadErrors
         ? "ERROR"
-        : parsed.passed === parsed.total && terminatedExitCode === 0 && !hasLoadErrors
+        : parsed.passed === parsed.total && terminatedExitCode === 0
           ? "PASSED"
           : "FAILED";
     const zeroMatchNote =

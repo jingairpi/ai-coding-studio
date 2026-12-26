@@ -68,7 +68,7 @@ export async function POST(req: Request) {
     readOnly: f.readOnly,
   }));
 
-  await createWorkspaceSnapshot(latest.id, "RUN");
+  await createWorkspaceSnapshot(latest.id, "RUN", workspaceFiles);
   await appendTimelineEvent({
     sessionId: latest.id,
     type: "RUN_STARTED",

@@ -361,9 +361,12 @@ async function main() {
       await attachDemoOverlay(page, "INTERVIEWER", "#0284c7", "6/7 • Grounded Auto-Eval (Hidden 7/7) — Click Evidence to Jump to Code");
       await pause(1600);
 
-      const firstEvBtn = page.getByTestId("evidence-ref-btn").first();
-      if (await firstEvBtn.isVisible()) {
-        await firstEvBtn.click();
+      const fileEvBtn = page.locator('[data-testid="evidence-ref-btn"]:has-text("file:")').first();
+      const targetEvBtn = (await fileEvBtn.isVisible())
+        ? fileEvBtn
+        : page.getByTestId("evidence-ref-btn").first();
+      if (await targetEvBtn.isVisible()) {
+        await targetEvBtn.click();
         await pause(1300);
         await page.getByTestId("console-tab-evaluation").click();
         await pause(600);

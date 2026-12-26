@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import {
   AiPolicySnapshotSchema,
+  assertNoPathHierarchyCollisions,
   CreateSessionSchema,
   ProblemSnapshotSchema,
   RubricSchema,
@@ -149,42 +150,6 @@ export async function POST(req: Request) {
       );
     }
 
-    const [codingModel, evaluatorModel] = await Promise.all([
-      prisma.modelProfile.findUnique({ where: { id: codingModelId } }),
-      prisma.modelProfile.findUnique({ where: { id: evaluatorModelId } }),
-    ]);
-    if (!codingModel || !evaluatorModel) {
-      return Response.json({ error: "Selected model profile not found" }, { status: 400 });
-    }
-    if (!codingModel.enabled || (codingModel.roleScope !== "CODING" && codingModel.roleScope !== "BOTH")) {
-      return Response.json(
-        { error: `Model "${codingModel.name}" is disabled or not permitted for CODING scope.` },
-        { status: 400 }
-      );
-    }
-    if (
-      !evaluatorModel.enabled ||
-      (evaluatorModel.roleScope !== "EVALUATOR" && evaluatorModel.roleScope !== "BOTH")
-    ) {
-      return Response.json(
-        { error: `Model "${evaluatorModel.name}" is disabled or not permitted for EVALUATOR scope.` },
-        { status: 400 }
-      );
-    }
-    if (
-      isStrictProd &&
-      evaluatorModel.provider === "MOCK" &&
-      process.env.AIS_ALLOW_MOCK_EVALUATOR_IN_PROD !== "true"
-    ) {
-      return Response.json(
-        {
-          error:
-            "MOCK evaluator cannot be used for production interviews. Configure an enabled LLM evaluator profile in Admin -> AI Models.",
-        },
-        { status: 400 }
-      );
-    }
-
     const starterFiles = JSON.parse(problem.starterFilesJson) as CodeFile[];
     const visibleTests = JSON.parse(problem.visibleTestsJson) as CodeFile[];
     const hiddenTests = JSON.parse(problem.hiddenTestsJson) as CodeFile[];
@@ -206,60 +171,120 @@ export async function POST(req: Request) {
       hiddenTests,
       hiddenPhases: JSON.parse(problem.hiddenPhasesJson || "[]"),
     });
+    assertNoPathHierarchyCollisions([
+      ...problemSnapshot.starterFiles.map((f) => f.path),
+      ...problemSnapshot.visibleTests.map((t) => t.path),
+      ...problemSnapshot.hiddenTests.map((t) => t.path),
+      ...(problemSnapshot.hiddenPhases ?? []).flatMap((ph) => ph.files.map((f) => f.path)),
+    ]);
     RubricSchema.parse(JSON.parse(problem.rubricJson));
-
-    const freezeModel = (m: typeof codingModel) => ({
-      id: m.id,
-      name: m.name,
-      provider: m.provider,
-      modelId: m.modelId,
-      baseUrl: m.baseUrl,
-      temperature: m.temperature,
-      maxOutputTokens: m.maxOutputTokens,
-      inputCostPer1k: m.inputCostPer1k,
-      outputCostPer1k: m.outputCostPer1k,
-    });
-
-    const aiPolicySnapshot = AiPolicySnapshotSchema.parse({
-      systemPrompt: data.systemPrompt || problem.defaultSystemPrompt,
-      maxTurns: data.maxAiTurns ?? problem.defaultMaxAiTurns,
-      maxTokens: data.maxAiTokens ?? problem.defaultMaxAiTokens,
-      allowFileContext: true,
-      codingModel: freezeModel(codingModel),
-      evaluatorModel: freezeModel(evaluatorModel),
-    });
 
     const durationSec = (data.durationMin ?? problem.defaultDurationMin) * 60;
 
-    const created = await prisma.interviewSession.create({
-      data: {
-        inviteTokenHash,
-        inviteTokenEncrypted,
-        candidateName: data.candidateName.trim(),
-        candidateEmail: data.candidateEmail.trim().toLowerCase(),
-        status: "SCHEDULED",
-        problemId: problem.id,
-        interviewerId: auth.staff.userId,
-        codingModelId,
-        evaluatorModelId,
-        problemVersion: problem.version,
-        problemSnapshotJson: JSON.stringify(problemSnapshot),
-        rubricSnapshotJson: problem.rubricJson,
-        aiPolicySnapshotJson: JSON.stringify(aiPolicySnapshot),
-        durationSec,
-        files: {
-          create: starterFiles.map((f) => ({
-            path: f.path,
-            content: f.content,
-            readOnly: Boolean(f.readOnly),
-          })),
+    // Acquire row locks on the referenced ModelProfile(s) inside the creation transaction
+    // so concurrent admin PATCH (provider/baseUrl changes) and session creation serialize cleanly.
+    const txCreate = await prisma.$transaction(async (tx) => {
+      const uniqueModelIds = Array.from(new Set([codingModelId, evaluatorModelId])).sort();
+      for (const mid of uniqueModelIds) {
+        await tx.modelProfile.updateMany({
+          where: { id: mid },
+          data: { updatedAt: new Date() },
+        });
+      }
+      const [lockedCoding, lockedEvaluator] = await Promise.all([
+        tx.modelProfile.findUnique({ where: { id: codingModelId } }),
+        tx.modelProfile.findUnique({ where: { id: evaluatorModelId } }),
+      ]);
+      if (!lockedCoding || !lockedEvaluator) {
+        return { error: "Selected model profile not found", status: 400 as const };
+      }
+      if (
+        !lockedCoding.enabled ||
+        (lockedCoding.roleScope !== "CODING" && lockedCoding.roleScope !== "BOTH")
+      ) {
+        return {
+          error: `Model "${lockedCoding.name}" is disabled or not permitted for CODING scope.`,
+          status: 400 as const,
+        };
+      }
+      if (
+        !lockedEvaluator.enabled ||
+        (lockedEvaluator.roleScope !== "EVALUATOR" && lockedEvaluator.roleScope !== "BOTH")
+      ) {
+        return {
+          error: `Model "${lockedEvaluator.name}" is disabled or not permitted for EVALUATOR scope.`,
+          status: 400 as const,
+        };
+      }
+      if (
+        isStrictProd &&
+        lockedEvaluator.provider === "MOCK" &&
+        process.env.AIS_ALLOW_MOCK_EVALUATOR_IN_PROD !== "true"
+      ) {
+        return {
+          error:
+            "MOCK evaluator cannot be used for production interviews. Configure an enabled LLM evaluator profile in Admin -> AI Models.",
+          status: 400 as const,
+        };
+      }
+
+      const freezeModel = (m: typeof lockedCoding) => ({
+        id: m.id,
+        name: m.name,
+        provider: m.provider,
+        modelId: m.modelId,
+        baseUrl: m.baseUrl,
+        temperature: m.temperature,
+        maxOutputTokens: m.maxOutputTokens,
+        inputCostPer1k: m.inputCostPer1k,
+        outputCostPer1k: m.outputCostPer1k,
+      });
+
+      const aiPolicySnapshot = AiPolicySnapshotSchema.parse({
+        systemPrompt: data.systemPrompt || problem.defaultSystemPrompt,
+        maxTurns: data.maxAiTurns ?? problem.defaultMaxAiTurns,
+        maxTokens: data.maxAiTokens ?? problem.defaultMaxAiTokens,
+        allowFileContext: true,
+        codingModel: freezeModel(lockedCoding),
+        evaluatorModel: freezeModel(lockedEvaluator),
+      });
+
+      const createdRow = await tx.interviewSession.create({
+        data: {
+          inviteTokenHash,
+          inviteTokenEncrypted,
+          candidateName: data.candidateName.trim(),
+          candidateEmail: data.candidateEmail.trim().toLowerCase(),
+          status: "SCHEDULED",
+          problemId: problem.id,
+          interviewerId: auth.staff.userId,
+          codingModelId,
+          evaluatorModelId,
+          problemVersion: problem.version,
+          problemSnapshotJson: JSON.stringify(problemSnapshot),
+          rubricSnapshotJson: problem.rubricJson,
+          aiPolicySnapshotJson: JSON.stringify(aiPolicySnapshot),
+          durationSec,
+          files: {
+            create: starterFiles.map((f) => ({
+              path: f.path,
+              content: f.content,
+              readOnly: Boolean(f.readOnly),
+            })),
+          },
         },
-      },
-      include: {
-        problem: { select: { id: true, title: true, language: true } },
-        codingModel: { select: { id: true, name: true, modelId: true } },
-      },
+        include: {
+          problem: { select: { id: true, title: true, language: true } },
+          codingModel: { select: { id: true, name: true, modelId: true } },
+        },
+      });
+      return { created: createdRow };
     });
+
+    if ("error" in txCreate) {
+      return Response.json({ error: txCreate.error }, { status: txCreate.status });
+    }
+    const created = txCreate.created;
 
     await appendTimelineEvent({
       sessionId: created.id,

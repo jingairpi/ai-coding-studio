@@ -152,11 +152,7 @@ export async function GET(
         createdAt: e.createdAt.toISOString(),
       })),
       evaluation:
-        session.evaluation &&
-        !(
-          session.status === "EVALUATING" &&
-          session.evaluation.evaluationEpoch !== session.evaluationEpoch
-        )
+        session.evaluation && session.evaluation.evaluationEpoch === session.evaluationEpoch
           ? {
             id: session.evaluation.id,
             evaluationEpoch: session.evaluation.evaluationEpoch,

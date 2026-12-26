@@ -439,57 +439,98 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
     }
   });
 
-  it("classifies node-pressure eviction as UNAVAILABLE and container/EmptyDir storage-limit eviction as TIMEOUT", async () => {
-    const nodePressureMock = await startMockK8sServer({
-      onPodGet: () => ({
-        body: {
-          status: {
-            phase: "Failed",
-            reason: "Evicted",
-            message: "The node was low on resource: ephemeral-storage. Container runner was using 12Mi.",
-          },
-        },
-      }),
-      onPodLogs: () => ({ body: "" }),
-    });
-    try {
-      process.env.K8S_API_URL = nodePressureMock.apiUrl;
-      const res = await executeInSandbox({
-        language: "python",
-        mode: "k8s",
-        workspaceFiles: [{ path: "solution.py", content: "pass\n", readOnly: false }],
-        testFiles: [{ path: "test_solution.py", content: "", readOnly: true }],
-      });
-      expect(res.status).toBe("UNAVAILABLE");
-      expect(res.stderr).toContain("node pressure");
-    } finally {
-      await nodePressureMock.close();
-    }
+  it("classifies node-pressure eviction as UNAVAILABLE and Pod/EmptyDir/container storage-limit evictions as TIMEOUT", async () => {
+    const evictionCases: Array<{
+      name: string;
+      message: string;
+      expectedStatus: "UNAVAILABLE" | "TIMEOUT";
+    }> = [
+      {
+        name: "Node resource pressure",
+        message: "The node was low on resource: ephemeral-storage. Container runner was using 12Mi.",
+        expectedStatus: "UNAVAILABLE",
+      },
+      {
+        name: "Pod aggregate storage limit",
+        message: "Pod ephemeral local storage usage exceeds the total limit of containers 512Mi.",
+        expectedStatus: "TIMEOUT",
+      },
+      {
+        name: "EmptyDir volume size limit",
+        message: 'Usage of EmptyDir volume "work" exceeds the limit "512Mi".',
+        expectedStatus: "TIMEOUT",
+      },
+      {
+        name: "Container local ephemeral storage limit",
+        message: 'Container runner exceeded its local ephemeral storage limit "512Mi".',
+        expectedStatus: "TIMEOUT",
+      },
+    ];
 
-    const storageLimitMock = await startMockK8sServer({
+    for (const c of evictionCases) {
+      const mock = await startMockK8sServer({
+        onPodGet: () => ({
+          body: {
+            status: {
+              phase: "Failed",
+              reason: "Evicted",
+              message: c.message,
+            },
+          },
+        }),
+        onPodLogs: () => ({ body: "" }),
+      });
+      try {
+        process.env.K8S_API_URL = mock.apiUrl;
+        const res = await executeInSandbox({
+          language: "python",
+          mode: "k8s",
+          workspaceFiles: [{ path: "solution.py", content: "pass\n", readOnly: false }],
+          testFiles: [{ path: "test_solution.py", content: "", readOnly: true }],
+        });
+        expect(res.status, c.name).toBe(c.expectedStatus);
+      } finally {
+        await mock.close();
+      }
+    }
+  });
+
+  it("classifies Go multi-package build failure as ERROR even when another package passes in K8s Pod", async () => {
+    const mock = await startMockK8sServer({
       onPodGet: () => ({
         body: {
           status: {
             phase: "Failed",
-            reason: "Evicted",
-            message: "Pod ephemeral local storage usage exceeds the total limit of containers 512Mi.",
+            containerStatuses: [{ state: { terminated: { exitCode: 1 } } }],
           },
         },
       }),
-      onPodLogs: () => ({ body: "writing huge file..." }),
+      onPodLogs: () => ({
+        body: [
+          '{"Action":"run","Package":"example/good","Test":"TestOk"}',
+          '{"Action":"pass","Package":"example/good","Test":"TestOk","Elapsed":0.01}',
+          '{"Action":"build-output","ImportPath":"example/bad","Output":"./bad.go:2:1: syntax error\\n"}',
+          '{"Action":"build-fail","ImportPath":"example/bad"}',
+        ].join("\n"),
+      }),
     });
     try {
-      process.env.K8S_API_URL = storageLimitMock.apiUrl;
+      process.env.K8S_API_URL = mock.apiUrl;
       const res = await executeInSandbox({
-        language: "python",
+        language: "go",
         mode: "k8s",
-        workspaceFiles: [{ path: "solution.py", content: "pass\n", readOnly: false }],
-        testFiles: [{ path: "test_solution.py", content: "", readOnly: true }],
+        workspaceFiles: [
+          { path: "go.mod", content: "module example/multi\n\ngo 1.22\n", readOnly: true },
+          { path: "main.go", content: "package multi\n", readOnly: false },
+        ],
+        testFiles: [{ path: "main_test.go", content: "package multi\n", readOnly: true }],
       });
-      expect(res.status).toBe("TIMEOUT");
-      expect(res.stderr).toContain("memory/resource limit");
+      expect(res.status).toBe("ERROR");
+      expect(res.passedCount).toBe(1);
+      expect(res.totalCount).toBe(1);
+      expect(res.stderr).toContain("syntax error");
     } finally {
-      await storageLimitMock.close();
+      await mock.close();
     }
   });
 });

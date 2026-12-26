@@ -121,10 +121,13 @@ model InterviewSession {
   expiresAt              DateTime?
   submittedAt            DateTime?
   completedAt            DateTime?
-  aiTurnsUsed            Int       @default(0)
-  aiTokensUsed           Int       @default(0)
-  estimatedCodingCostUsd Float     @default(0)
-  lastSeq                Int       @default(0)
+  aiTurnsUsed                Int       @default(0)
+  aiTokensUsed               Int       @default(0)
+  estimatedCodingCostUsd     Float     @default(0)
+  totalEvaluatorInputTokens  Int       @default(0)
+  totalEvaluatorOutputTokens Int       @default(0)
+  totalEvaluatorCostUsd      Float     @default(0)
+  lastSeq                    Int       @default(0)
   createdAt              DateTime  @default(now())
   updatedAt              DateTime  @updatedAt
 

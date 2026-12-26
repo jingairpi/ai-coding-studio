@@ -537,8 +537,11 @@ export async function executeInSandbox(
     if (request.language === "go") {
       const parsed = parseGoTestJsonOutput(runResult.stdout);
       const exactGoHit = !safeFilter || parsed.cases.some((c) => c.name === safeFilter);
+      const effectiveGoLoadErrors =
+        safeFilter && parsed.total > 0 && exactGoHit ? [] : parsed.loadErrors;
+      const hasGoLoadErrors = effectiveGoLoadErrors.length > 0;
       const status =
-        parsed.total === 0 || !exactGoHit
+        parsed.total === 0 || !exactGoHit || hasGoLoadErrors
           ? "ERROR"
           : parsed.passed === parsed.total && runResult.exitCode === 0
             ? "PASSED"
@@ -547,6 +550,7 @@ export async function executeInSandbox(
         (parsed.total === 0 || !exactGoHit) && safeFilter
           ? `No test matched exact filter "${safeFilter}".`
           : "";
+      const goLoadErrText = hasGoLoadErrors ? effectiveGoLoadErrors.join("\n") : "";
       return {
         status,
         sandboxMode,
@@ -555,7 +559,7 @@ export async function executeInSandbox(
         exitCode: runResult.exitCode,
         durationMs,
         stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
-        stderr: [zeroMatchNote, displayStderr].filter(Boolean).join("\n"),
+        stderr: [zeroMatchNote, goLoadErrText, displayStderr].filter(Boolean).join("\n"),
         testCases: parsed.cases,
       };
     }
@@ -577,9 +581,9 @@ export async function executeInSandbox(
 
     const hasLoadErrors = (parsed.loadErrors?.length ?? 0) > 0;
     const status =
-      parsed.total === 0 || (hasLoadErrors && parsed.passed === parsed.total)
+      parsed.total === 0 || hasLoadErrors
         ? "ERROR"
-        : parsed.passed === parsed.total && runResult.exitCode === 0 && !hasLoadErrors
+        : parsed.passed === parsed.total && runResult.exitCode === 0
           ? "PASSED"
           : "FAILED";
     const zeroMatchNote =

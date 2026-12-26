@@ -228,6 +228,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   const fileRevisionRef = useRef<Map<string, number>>(new Map());
   const dirtyContentsRef = useRef<Map<string, { content: string; rev: number }>>(new Map());
   const saveChainsRef = useRef<Map<string, Promise<boolean>>>(new Map());
+  const lastPeriodicSnapshotAtRef = useRef<number>(Date.now());
 
   const hydrate = useCallback((dto: CandidateSessionDTO) => {
     setSession(dto);
@@ -497,7 +498,10 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       targetPath,
       setTimeout(() => {
         saveTimersRef.current.delete(targetPath);
-        void persistFile(targetPath, newContent, false, rev);
+        const now = Date.now();
+        const shouldSnapshot = now - lastPeriodicSnapshotAtRef.current >= 60_000;
+        if (shouldSnapshot) lastPeriodicSnapshotAtRef.current = now;
+        void persistFile(targetPath, newContent, shouldSnapshot, rev);
       }, 500)
     );
   }

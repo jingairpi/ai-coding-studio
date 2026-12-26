@@ -17,13 +17,16 @@ export async function POST() {
   if (latest.status === "ACTIVE") {
     const froze = await freezeSubmissionAndCreateSnapshot(latest.id, "SUBMITTED");
 
-    if (froze) {
+    if (froze.transitioned) {
       await appendTimelineEvent({
         sessionId: latest.id,
         type: "STATUS_CHANGED",
-        actorRole: "CANDIDATE",
+        actorRole: froze.finalStatus === "TIMED_OUT" ? "SYSTEM" : "CANDIDATE",
         visibility: "ALL",
-        payload: { from: "ACTIVE", to: "SUBMITTED" },
+        payload:
+          froze.finalStatus === "TIMED_OUT"
+            ? { from: "ACTIVE", to: "TIMED_OUT", reason: "Timer expired" }
+            : { from: "ACTIVE", to: "SUBMITTED" },
       });
       // Non-blocking evaluation trigger
       triggerEvaluationAsync(latest.id);

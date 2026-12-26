@@ -362,6 +362,20 @@ describe("packages/shared — workspace diff", () => {
       })
     ).toThrow(/collides with an official test file/);
 
+    // Reject ancestor/descendant path collision across starter and unrevealed phase files
+    expect(() =>
+      normalizeAndValidateExercise({
+        ...basePkg,
+        hiddenPhases: [
+          {
+            id: "p2",
+            title: "Phase 2",
+            files: [{ path: "app.py/sub.py", content: "conflict", readOnly: true }],
+          },
+        ],
+      })
+    ).toThrow(/hierarchy collision/);
+
     // Reject unknown rubricRef weightOverrides key
     expect(() =>
       resolveRubricFromTemplate(

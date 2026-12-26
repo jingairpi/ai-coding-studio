@@ -270,16 +270,26 @@ export async function POST(
       const froze = await freezeSubmissionAndCreateSnapshot(id, "SUBMITTED", {
         endedByInterviewer: true,
       });
-      if (froze) {
-        await appendTimelineEvent({
-          sessionId: id,
-          type: "INTERVIEW_ENDED",
-          actorRole: auth.staff.role,
-          visibility: "ALL",
-          payload: { endedBy: auth.staff.name },
-        });
+      if (froze.transitioned) {
+        if (froze.finalStatus === "TIMED_OUT") {
+          await appendTimelineEvent({
+            sessionId: id,
+            type: "STATUS_CHANGED",
+            actorRole: "SYSTEM",
+            visibility: "ALL",
+            payload: { from: "ACTIVE", to: "TIMED_OUT", reason: "Timer expired" },
+          });
+        } else {
+          await appendTimelineEvent({
+            sessionId: id,
+            type: "INTERVIEW_ENDED",
+            actorRole: auth.staff.role,
+            visibility: "ALL",
+            payload: { endedBy: auth.staff.name },
+          });
+        }
         triggerEvaluationAsync(id);
-        return Response.json({ ok: true });
+        return Response.json({ ok: true, status: froze.finalStatus });
       }
       if (["SUBMITTED", "TIMED_OUT", "EVALUATING", "EVALUATION_FAILED", "REVIEWED"].includes(session.status)) {
         return Response.json({ ok: true, alreadySubmitted: true });

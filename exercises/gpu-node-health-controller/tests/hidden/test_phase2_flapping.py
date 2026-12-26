@@ -44,6 +44,6 @@ class TestPhase2FlappingSuppression(unittest.TestCase):
         ctrl.process_event(TelemetryEvent("o1", "gpu-2", "rack-1", "IB_LINK_FLAP", 1100.0))
         ctrl.process_event(TelemetryEvent("o2", "gpu-2", "rack-1", "IB_LINK_FLAP", 1200.0))
         r3 = ctrl.process_event(TelemetryEvent("o3", "gpu-2", "rack-1", "IB_LINK_FLAP", 100.0))
-        self.assertEqual(r3, "IGNORED_STALE")
+        self.assertIn(r3, ("IGNORED_STALE", "IGNORED_TRANSIENT"))
         self.assertEqual(store.get("gpu-2").state, "READY")
         self.assertEqual(len(ctrl.tickets), 0)

@@ -126,7 +126,7 @@ interface SessionDetail {
     evaluationEpoch?: number;
     status: string;
     errorMessage: string | null;
-    deterministicMetrics: Record<string, number | boolean>;
+    deterministicMetrics: Record<string, number | boolean | string>;
     aiDimensionScores: Array<{
       dimensionKey: string;
       score: number;
@@ -1122,12 +1122,29 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                     },
                     {
                       label: "Hidden Tests",
-                      value: `${session.evaluation.deterministicMetrics.hiddenPassed ?? 0}/${session.evaluation.deterministicMetrics.hiddenTotal ?? 0}`,
+                      value: (() => {
+                        const m = session.evaluation.deterministicMetrics;
+                        if (m.hiddenApplicable === false) return "N/A";
+                        const base = `${m.hiddenPassed ?? 0}/${m.hiddenTotal ?? 0}`;
+                        return m.hiddenStatus &&
+                          m.hiddenStatus !== "PASSED" &&
+                          m.hiddenStatus !== "FAILED"
+                          ? `${base} (${m.hiddenStatus})`
+                          : base;
+                      })(),
                       testId: "eval-hidden-tests",
                     },
                     {
                       label: "Visible Tests",
-                      value: `${session.evaluation.deterministicMetrics.visiblePassed ?? 0}/${session.evaluation.deterministicMetrics.visibleTotal ?? 0}`,
+                      value: (() => {
+                        const m = session.evaluation.deterministicMetrics;
+                        const base = `${m.visiblePassed ?? 0}/${m.visibleTotal ?? 0}`;
+                        return m.visibleStatus &&
+                          m.visibleStatus !== "PASSED" &&
+                          m.visibleStatus !== "FAILED"
+                          ? `${base} (${m.visibleStatus})`
+                          : base;
+                      })(),
                       testId: "eval-visible-tests",
                     },
                     {
@@ -1334,17 +1351,34 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                   onSubmit={handleSubmitDecision}
                   className="bg-white rounded-xl border border-slate-200 p-5 space-y-4 sticky top-20"
                 >
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
                     <h3 className="font-semibold text-sm text-slate-900">
                       Interviewer Calibration &amp; Final Decision
                     </h3>
                     {previewFinalScore !== null && (
-                      <span
-                        data-testid="final-weighted-preview"
-                        className="px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 font-mono text-xs font-semibold tabular-nums"
-                      >
-                        Final: {previewFinalScore.toFixed(1)} / 100
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          data-testid="final-weighted-preview"
+                          className="px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 font-mono text-xs font-semibold tabular-nums"
+                        >
+                          Final: {previewFinalScore.toFixed(1)} / 100
+                        </span>
+                        {session.evaluation.aiWeightedScore !== null && (
+                          <span
+                            data-testid="human-ai-delta-preview"
+                            className="px-2 py-1 rounded-lg bg-slate-100 text-slate-700 font-mono text-[11px] font-medium tabular-nums"
+                          >
+                            Delta:{" "}
+                            {(() => {
+                              const d =
+                                Math.round(
+                                  (previewFinalScore - session.evaluation.aiWeightedScore) * 10
+                                ) / 10;
+                              return `${d > 0 ? "+" : ""}${d.toFixed(1)}`;
+                            })()}
+                          </span>
+                        )}
+                      </div>
                     )}
                   </div>
 

@@ -105,13 +105,14 @@ export function InterviewerDashboard() {
         const d = await sessRes.json();
         setSessions(d.sessions || []);
       }
+      let loadedProblems: ProblemOption[] = [];
       if (probRes.ok) {
         const d = await probRes.json();
-        const list = d.problems || [];
-        setProblems(list);
-        if (list.length > 0 && !problemId) {
-          setProblemId(list[0].id);
-          setDurationMin(list[0].defaultDurationMin);
+        loadedProblems = d.problems || [];
+        setProblems(loadedProblems);
+        if (loadedProblems.length > 0 && !problemId) {
+          setProblemId(loadedProblems[0].id);
+          setDurationMin(loadedProblems[0].defaultDurationMin);
         }
       }
       if (modRes.ok) {
@@ -125,7 +126,11 @@ export function InterviewerDashboard() {
           (m: ModelOption) => m.roleScope === "EVALUATOR" || m.roleScope === "BOTH"
         );
         if (codingEligible.length > 0 && !codingModelId) {
-          setCodingModelId(codingEligible[0].id);
+          const initialProblem = loadedProblems.find((p) => p.id === (problemId || loadedProblems[0]?.id));
+          const preferredCoding = initialProblem?.defaultCodingModelId
+            ? codingEligible.find((m: ModelOption) => m.id === initialProblem.defaultCodingModelId)
+            : undefined;
+          setCodingModelId(preferredCoding?.id || codingEligible[0].id);
         }
         if (evalEligible.length > 0 && !evaluatorModelId) {
           setEvaluatorModelId(evalEligible[0].id);
@@ -412,7 +417,18 @@ export function InterviewerDashboard() {
                     const nextId = e.target.value;
                     setProblemId(nextId);
                     const matched = problems.find((p) => p.id === nextId);
-                    if (matched) setDurationMin(matched.defaultDurationMin);
+                    if (matched) {
+                      setDurationMin(matched.defaultDurationMin);
+                      if (matched.defaultCodingModelId) {
+                        const eligible = models.find(
+                          (m) =>
+                            m.id === matched.defaultCodingModelId &&
+                            m.enabled &&
+                            (m.roleScope === "CODING" || m.roleScope === "BOTH")
+                        );
+                        if (eligible) setCodingModelId(eligible.id);
+                      }
+                    }
                   }}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
                 >

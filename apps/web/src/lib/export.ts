@@ -448,8 +448,12 @@ export function formatPacketAsHtml(packet: SessionExportPacket, brand: BrandConf
           ? "—"
           : packet.evaluation.metrics.hiddenApplicable === false
             ? "N/A"
-            : packet.evaluation.metrics.hiddenTotal === 0 && packet.evaluation.metrics.hiddenStatus
-              ? escapeHtml(`${packet.evaluation.metrics.hiddenStatus} (0/0)`)
+            : packet.evaluation.metrics.hiddenStatus &&
+                packet.evaluation.metrics.hiddenStatus !== "PASSED" &&
+                packet.evaluation.metrics.hiddenStatus !== "FAILED"
+              ? escapeHtml(
+                  `${packet.evaluation.metrics.hiddenStatus} (${packet.evaluation.metrics.hiddenPassed}/${packet.evaluation.metrics.hiddenTotal})`
+                )
               : `${packet.evaluation.metrics.hiddenPassed}/${packet.evaluation.metrics.hiddenTotal}`
       }</div></div>
       <div class="kpi"><div class="kpi-label">AI Turns / Tokens</div><div class="kpi-val">${packet.session.aiTurnsUsed} / ${packet.session.aiTokensUsed.toLocaleString()}</div></div>
