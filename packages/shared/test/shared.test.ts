@@ -267,6 +267,7 @@ describe("packages/shared — workspace diff", () => {
     expect(longValidFilter.length).toBeGreaterThan(320);
     expect(sanitizeTestNameFilter(longValidFilter)).toBe(longValidFilter);
     expect(() => sanitizeTestNameFilter("x".repeat(1025))).toThrow();
+    expect(() => sanitizeTestNameFilter(" ".repeat(1025))).toThrow();
     expect(() => sanitizeTestNameFilter("test; rm -rf /")).toThrow();
     expect(() => sanitizeTestNameFilter("test && whoami")).toThrow();
     expect(validateLogoUrl("https://example.com/logo.png")).toBe("https://example.com/logo.png");

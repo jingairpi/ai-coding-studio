@@ -1030,7 +1030,7 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
     });
     try {
       process.env.K8S_API_URL = mismatchMock.apiUrl;
-      const requestedId = "_ais_test_0_test_a_py.T.test_value\ud800";
+      const requestedId = "_ais_test_0_test_a_py.T.test_café_\ud800";
       const mismatchRes = await executeInSandbox({
         language: "python",
         mode: "k8s",
@@ -1043,11 +1043,60 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       const container = (mismatchMock.createdPods[0].spec.containers as Array<Record<string, unknown>>)[0];
       const envList = container.env as Array<{ name: string; value: string }>;
       const filterJsonEnv = envList.find((e) => e.name === "AIS_TEST_FILTER_JSON");
-      expect(filterJsonEnv?.value).toBe(JSON.stringify(requestedId));
+      expect(JSON.parse(filterJsonEnv?.value ?? "")).toBe(requestedId);
       expect(/^[\x20-\x7e]+$/.test(filterJsonEnv?.value ?? "")).toBe(true);
       expect(envList.find((e) => e.name === "AIS_TEST_FILTER")).toBeUndefined();
     } finally {
       await mismatchMock.close();
+    }
+
+    // K8s executor rejects Node bare-filter delimiter-in-name suffix spoof & Python prefixed full-ID spoof
+    for (const spoof of [
+      {
+        language: "typescript" as const,
+        filter: "test_ok",
+        returned: "tests/a.test.ts::other::test_ok",
+        testFile: { path: "tests/a.test.ts", content: 'import test from "node:test";\n', readOnly: true },
+      },
+      {
+        language: "python" as const,
+        filter: "_ais_test_0_tests_test_a_py.T.test_value",
+        returned: "extra._ais_test_0_tests_test_a_py.T.test_value",
+        testFile: { path: "tests/test_a.py", content: "import unittest\n", readOnly: true },
+      },
+    ]) {
+      const spoofIdMock = await startMockK8sServer({
+        onPodGet: () => ({
+          body: {
+            status: {
+              phase: "Succeeded",
+              containerStatuses: [{ state: { terminated: { exitCode: 0 } } }],
+            },
+          },
+        }),
+        onPodLogs: (_podName, marker) => ({
+          body: `${marker}${JSON.stringify({
+            passed: 1,
+            total: 1,
+            cases: [{ name: spoof.returned, passed: true, durationMs: 1 }],
+            loadErrors: [],
+          })}\n`,
+        }),
+      });
+      try {
+        process.env.K8S_API_URL = spoofIdMock.apiUrl;
+        const r = await executeInSandbox({
+          language: spoof.language,
+          mode: "k8s",
+          testNameFilter: spoof.filter,
+          workspaceFiles: [{ path: "app.txt", content: "x\n", readOnly: false }],
+          testFiles: [spoof.testFile],
+        });
+        expect(r.status).toBe("ERROR");
+        expect(r.stderr).toContain("did not match exact filter");
+      } finally {
+        await spoofIdMock.close();
+      }
     }
   });
 });

@@ -14,6 +14,7 @@ import {
   buildNodeRunnerScript,
   buildPythonRunnerScript,
   createBoundedOutputCapture,
+  encodeFilterJson,
   matchesGoTestFilter,
   matchesGoTestParentFilter,
   matchesStructuredTestFilter,
@@ -84,7 +85,7 @@ function buildSanitizedEnv(workDir: string, testNameFilter?: string): Record<str
     GOPATH: path.join(workDir, ".gopath"),
     PYTHONDONTWRITEBYTECODE: "1",
     NODE_NO_WARNINGS: "1",
-    ...(testNameFilter ? { AIS_TEST_FILTER_JSON: JSON.stringify(testNameFilter) } : {}),
+    ...(testNameFilter ? { AIS_TEST_FILTER_JSON: encodeFilterJson(testNameFilter) } : {}),
   };
 }
 
@@ -429,7 +430,7 @@ export async function executeInSandbox(
         "-e",
         "GOPATH=/work/.gopath",
         ...(safeFilter && request.language !== "go"
-          ? ["-e", `AIS_TEST_FILTER_JSON=${JSON.stringify(safeFilter)}`]
+          ? ["-e", `AIS_TEST_FILTER_JSON=${encodeFilterJson(safeFilter)}`]
           : []),
         "-v",
         `${workDir}:/work:rw`,

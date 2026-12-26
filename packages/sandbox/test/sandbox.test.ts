@@ -12,6 +12,7 @@ import {
 import {
   buildNodeRunnerScript,
   createBoundedOutputCapture,
+  matchesStructuredTestFilter,
   parseMarkerOutput,
   RESULT_MARKER,
 } from "../src/runners.ts";
@@ -1902,6 +1903,96 @@ describe("packages/sandbox — execution & security isolation", () => {
       expect(rr.testCases[0].name).toBe(id);
       expect(rr.testCases[0].error).toContain(msg);
     }
+
+    // Python surrogate-pair vs astral code-point JSON collision MUST fail closed (ERROR), never false PASSED 1/1
+    const pyPairCollisionTests = [
+      {
+        path: "tests/test_pair_collision.py",
+        content: [
+          "import unittest",
+          "class T(unittest.TestCase): pass",
+          'setattr(T, "test_value\\ud800\\udc00", lambda self: self.fail("pair fails"))',
+          'setattr(T, "test_value\\U00010000", lambda self: None)',
+        ].join("\n"),
+        readOnly: true,
+      },
+    ];
+    const pyPairFull = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: pyCollisionFiles,
+      testFiles: pyPairCollisionTests,
+    });
+    expect(pyPairFull.status).toBe("FAILED");
+    expect(pyPairFull.passedCount).toBe(1);
+    expect(pyPairFull.totalCount).toBe(2);
+    const pyPairFailedId = pyPairFull.testCases.find((c) => !c.passed)!.name;
+    const pyPairRerun = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: pyCollisionFiles,
+      testFiles: pyPairCollisionTests,
+      testNameFilter: pyPairFailedId,
+    });
+    expect(pyPairRerun.status).toBe("ERROR");
+    expect(pyPairRerun.stderr).toContain("Ambiguous exact filter");
+
+    // Python dynamically disappearing full ID MUST NOT suffix-match another method containing the full ID -> ERROR
+    const pyDynSpoofTests = [
+      {
+        path: "tests/test_dyn.py",
+        content: [
+          "import unittest, os",
+          "class T(unittest.TestCase): pass",
+          'if not os.getenv("AIS_TEST_FILTER_JSON"):',
+          '    setattr(T, "test_value", lambda self: self.fail("failure"))',
+          'setattr(T, "test_other._ais_test_0_tests_test_dyn_py.T.test_value", lambda self: None)',
+        ].join("\n"),
+        readOnly: true,
+      },
+    ];
+    const pyDynFull = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: pyCollisionFiles,
+      testFiles: pyDynSpoofTests,
+    });
+    expect(pyDynFull.status).toBe("FAILED");
+    const pyDynFailedId = pyDynFull.testCases.find((c) => !c.passed)!.name;
+    const pyDynRerun = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: pyCollisionFiles,
+      testFiles: pyDynSpoofTests,
+      testNameFilter: pyDynFailedId,
+    });
+    expect(pyDynRerun.status).toBe("ERROR");
+    expect(pyDynRerun.passedCount).toBe(0);
+
+    // Direct matchesStructuredTestFilter invariants: reject Node delimiter-in-name suffix spoof & Python prefixed full-ID spoof
+    expect(matchesStructuredTestFilter("typescript", "tests/a.test.ts::other::test_ok", "test_ok")).toBe(false);
+    expect(matchesStructuredTestFilter("typescript", "tests/a.test.ts::test_ok", "test_ok")).toBe(true);
+    expect(
+      matchesStructuredTestFilter(
+        "python",
+        "extra._ais_test_0_tests_test_a_py.T.test_value",
+        "_ais_test_0_tests_test_a_py.T.test_value"
+      )
+    ).toBe(false);
+    expect(
+      matchesStructuredTestFilter(
+        "python",
+        "_ais_test_0_tests_test_a_py.T.test_other.test_ok",
+        "test_ok"
+      )
+    ).toBe(false);
+    expect(
+      matchesStructuredTestFilter(
+        "python",
+        "_ais_test_0_tests_test_a_py.T.test_ok",
+        "test_ok"
+      )
+    ).toBe(true);
 
     // Marker sideband survives >2.1 MB post-marker shutdown noise across 8 B / 16 KiB / 64 KiB chunks
     const postNoiseBuf = Buffer.from(

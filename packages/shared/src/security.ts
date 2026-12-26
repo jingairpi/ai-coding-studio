@@ -122,7 +122,11 @@ export function assertCandidateCanWritePath(
 }
 
 export function sanitizeTestNameFilter(rawFilter: string | null | undefined): string | undefined {
-  if (!rawFilter || !rawFilter.trim()) return undefined;
+  if (!rawFilter) return undefined;
+  if (rawFilter.length > 1024) {
+    throw new Error("Test name filter exceeds maximum length");
+  }
+  if (!rawFilter.trim()) return undefined;
   if (!TEST_FILTER_RE.test(rawFilter)) {
     throw new Error("Invalid test name filter characters");
   }

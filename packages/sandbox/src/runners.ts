@@ -171,13 +171,47 @@ def main():
         raw_filter = os.environ.get("AIS_TEST_FILTER", "")
     test_filter = raw_filter if isinstance(raw_filter, str) and raw_filter.strip() else ""
     if test_filter:
+        def _json_id(s):
+            return json.loads(json.dumps(s))
+        target_jid = _json_id(test_filter)
+        is_full_id = test_filter.startswith("_ais_test_") or test_filter.count(".") >= 2
         all_tests = list(_flatten_tests(discovered))
-        exact_full = [t for t in all_tests if t.id() == test_filter]
-        if exact_full:
+        exact_full = [t for t in all_tests if t.id() == test_filter or _json_id(t.id()) == target_jid]
+        if len(exact_full) == 1:
             matched = exact_full
+        elif len(exact_full) > 1:
+            load_errors.append({
+                "name": "filter",
+                "passed": False,
+                "durationMs": 0,
+                "error": f"Ambiguous exact filter matched {len(exact_full)} tests after JSON round-trip normalization.",
+            })
+            matched = []
+        elif is_full_id:
+            matched = []
         else:
-            suffix = [t for t in all_tests if t.id().endswith("." + test_filter)]
-            matched = suffix if len(suffix) == 1 else []
+            if "." not in test_filter:
+                suffix = [
+                    t for t in all_tests
+                    if getattr(t, "_testMethodName", "") == test_filter
+                    or _json_id(getattr(t, "_testMethodName", "")) == target_jid
+                ]
+            else:
+                suffix = [
+                    t for t in all_tests
+                    if f"{t.__class__.__qualname__}.{getattr(t, '_testMethodName', '')}" == test_filter
+                    or _json_id(f"{t.__class__.__qualname__}.{getattr(t, '_testMethodName', '')}") == target_jid
+                ]
+            if len(suffix) > 1:
+                load_errors.append({
+                    "name": "filter",
+                    "passed": False,
+                    "durationMs": 0,
+                    "error": f"Ambiguous shorthand filter matched {len(suffix)} tests.",
+                })
+                matched = []
+            else:
+                matched = suffix
         suite = unittest.TestSuite()
         for t in matched:
             suite.addTest(t)
@@ -559,13 +593,33 @@ process.exitCode = total > 0 && passed === total && effectiveLoadErrors.length =
 
 export const NODE_RUNNER_SCRIPT = buildNodeRunnerScript(RESULT_MARKER);
 
+export function encodeFilterJson(filter: string): string {
+  return JSON.stringify(filter).replace(
+    /[^\x20-\x7e]/g,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`
+  );
+}
+
 export function matchesStructuredTestFilter(
   language: "python" | "typescript",
   caseName: string,
   filter: string
 ): boolean {
   if (language === "python") {
-    return caseName === filter || caseName.endsWith(`.${filter}`);
+    if (caseName === filter) return true;
+    const isFullId = filter.startsWith("_ais_test_") || filter.split(".").length >= 3;
+    if (isFullId) return false;
+    const parts = caseName.split(".");
+    if (caseName.startsWith("_ais_test_")) {
+      if (parts.length < 3) return false;
+      return !filter.includes(".")
+        ? parts.slice(2).join(".") === filter
+        : parts.slice(1).join(".") === filter;
+    }
+    if (parts.length < 2) return false;
+    return !filter.includes(".")
+      ? parts[parts.length - 1] === filter
+      : parts.slice(-2).join(".") === filter;
   }
   const sepIdx = filter.indexOf("::");
   if (sepIdx > 0) {
@@ -573,7 +627,9 @@ export function matchesStructuredTestFilter(
     const testName = filter.slice(sepIdx + 2);
     return caseName === `${fileRel}::${testName}`;
   }
-  return caseName.endsWith(`::${filter}`);
+  const caseSepIdx = caseName.indexOf("::");
+  if (caseSepIdx <= 0) return false;
+  return caseName.slice(caseSepIdx + 2) === filter;
 }
 
 export function parseMarkerOutput(

@@ -5,6 +5,7 @@ import https from "node:https";
 import type { Language } from "@ais/shared";
 import {
   createBoundedOutputCapture,
+  encodeFilterJson,
   matchesGoTestFilter,
   matchesGoTestParentFilter,
   matchesStructuredTestFilter,
@@ -352,7 +353,7 @@ export async function executeInK8sPod(params: {
     { name: "NODE_NO_WARNINGS", value: "1" },
   ];
   if (params.safeFilter && params.language !== "go") {
-    envVars.push({ name: "AIS_TEST_FILTER_JSON", value: JSON.stringify(params.safeFilter) });
+    envVars.push({ name: "AIS_TEST_FILTER_JSON", value: encodeFilterJson(params.safeFilter) });
   }
   if (params.goRegex) {
     envVars.push({ name: "AIS_GO_RUN_REGEX", value: params.goRegex });
