@@ -5,11 +5,34 @@ import os from "node:os";
 import path from "node:path";
 import { sanitizeTestNameFilter, sanitizeWorkspacePath, type Language } from "@ais/shared";
 import {
+  executeInK8sPod,
+  isK8sSandboxConfigured,
+  preserveHeadAndTailOutput,
+  resolveSandboxImage,
+} from "./k8s-executor.ts";
+import {
+  buildGoExactTestRegex,
   buildNodeRunnerScript,
   buildPythonRunnerScript,
+  createBoundedOutputCapture,
+  encodeFilterJson,
+  matchesGoTestFilter,
+  matchesGoTestParentFilter,
+  matchesStructuredTestFilter,
+  parseGoTestFilter,
   parseGoTestJsonOutput,
   parseMarkerOutput,
+  resolveAllowedGoPackages,
 } from "./runners.ts";
+
+export {
+  buildGoExactTestRegex,
+  matchesGoTestFilter,
+  matchesGoTestParentFilter,
+  matchesStructuredTestFilter,
+  parseGoTestFilter,
+  resolveAllowedGoPackages,
+};
 import type {
   ResolvedSandboxMode,
   SandboxExecutionRequest,
@@ -19,12 +42,19 @@ import type {
 
 const MAX_OUTPUT_BYTES = 65_536;
 const DEFAULT_TIMEOUT_MS = 12_000;
+const DEFAULT_GO_TIMEOUT_MS = 30_000;
 
-const DOCKER_IMAGES: Record<Language, string> = {
-  python: "python:3.12-alpine",
-  typescript: "node:22-alpine",
-  go: "golang:1.23-alpine",
-};
+/**
+ * Docker CLI returns 125 (daemon/run error), 126 (cannot invoke container command),
+ * or 127 (command not found in image) on infrastructure failures rather than test failures.
+ */
+export function isDockerInfraFailure(exitCode: number): boolean {
+  return exitCode === 125 || exitCode === 126 || exitCode === 127;
+}
+
+export function resolveDefaultSandboxTimeoutMs(language: Language): number {
+  return Number(process.env.SANDBOX_TIMEOUT_MS) || (language === "go" ? DEFAULT_GO_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
+}
 
 function commandExists(cmd: string): boolean {
   const res = spawnSync("which", [cmd], { stdio: "ignore" });
@@ -50,25 +80,41 @@ function buildSanitizedEnv(workDir: string, testNameFilter?: string): Record<str
   return {
     PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin",
     HOME: workDir,
-    TMPDIR: workDir,
+    TMPDIR: path.join(workDir, ".tmp"),
     GOCACHE: path.join(workDir, ".gocache"),
     GOPATH: path.join(workDir, ".gopath"),
     PYTHONDONTWRITEBYTECODE: "1",
     NODE_NO_WARNINGS: "1",
-    ...(testNameFilter ? { AIS_TEST_FILTER: testNameFilter } : {}),
+    ...(testNameFilter ? { AIS_TEST_FILTER_JSON: encodeFilterJson(testNameFilter) } : {}),
   };
 }
 
 function runSubprocess(
   command: string,
   args: string[],
-  options: { cwd: string; env: Record<string, string | undefined>; timeoutMs: number }
-): Promise<{ exitCode: number; stdout: string; stderr: string; timedOut: boolean }> {
+  options: {
+    cwd: string;
+    env: Record<string, string | undefined>;
+    timeoutMs: number;
+    markerPrefix?: string;
+    onTimeout?: () => void;
+  }
+): Promise<{
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  stdoutTruncated: boolean;
+}> {
   return new Promise((resolve) => {
-    let stdout = "";
-    let stderr = "";
-    let stdoutTruncated = false;
-    let stderrTruncated = false;
+    const CAP_BYTES = 2 * 1024 * 1024;
+    const stdoutCapture = createBoundedOutputCapture(
+      CAP_BYTES,
+      64 * 1024,
+      1024 * 1024,
+      options.markerPrefix
+    );
+    const stderrCapture = createBoundedOutputCapture(CAP_BYTES, 64 * 1024, 256 * 1024);
     let timedOut = false;
 
     const child = spawn(command, args, {
@@ -94,40 +140,27 @@ function runSubprocess(
 
     const timer = setTimeout(() => {
       timedOut = true;
+      options.onTimeout?.();
       killTree();
     }, options.timeoutMs);
 
     child.stdout.on("data", (chunk: Buffer) => {
-      if (stdout.length < MAX_OUTPUT_BYTES) {
-        stdout += chunk.toString("utf8");
-        if (stdout.length >= MAX_OUTPUT_BYTES) {
-          stdout = stdout.slice(0, MAX_OUTPUT_BYTES) + "\n...[stdout truncated]";
-          stdoutTruncated = true;
-        }
-      } else if (!stdoutTruncated) {
-        stdoutTruncated = true;
-      }
+      stdoutCapture.push(chunk);
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
-      if (stderr.length < MAX_OUTPUT_BYTES) {
-        stderr += chunk.toString("utf8");
-        if (stderr.length >= MAX_OUTPUT_BYTES) {
-          stderr = stderr.slice(0, MAX_OUTPUT_BYTES) + "\n...[stderr truncated]";
-          stderrTruncated = true;
-        }
-      } else if (!stderrTruncated) {
-        stderrTruncated = true;
-      }
+      stderrCapture.push(chunk);
     });
 
     child.on("error", (err) => {
       clearTimeout(timer);
+      const stderr = stderrCapture.toString();
       resolve({
         exitCode: 127,
-        stdout,
+        stdout: stdoutCapture.toString(),
         stderr: stderr ? `${stderr}\n${err.message}` : err.message,
         timedOut: false,
+        stdoutTruncated: stdoutCapture.isTruncated(),
       });
     });
 
@@ -135,9 +168,10 @@ function runSubprocess(
       clearTimeout(timer);
       resolve({
         exitCode: code ?? (timedOut ? 124 : 1),
-        stdout,
-        stderr,
+        stdout: stdoutCapture.toString(),
+        stderr: stderrCapture.toString(),
         timedOut,
+        stdoutTruncated: stdoutCapture.isTruncated(),
       });
     });
   });
@@ -153,13 +187,20 @@ async function writeSafeFile(rootDir: string, relativePath: string, content: str
   await fs.writeFile(fullPath, content, "utf8");
 }
 
-function isStrictDockerRequired(requested?: SandboxModeOption): boolean {
-  if (requested === "local-fallback") return false;
-  if (requested === "docker") return true;
-  if (process.env.SANDBOX_REQUIRE_DOCKER === "true") return true;
+function isStrictIsolationRequired(requested?: SandboxModeOption): boolean {
+  if (
+    process.env.SANDBOX_REQUIRE_DOCKER === "true" ||
+    process.env.SANDBOX_REQUIRE_ISOLATION === "true"
+  ) {
+    return true;
+  }
+  if (requested === "docker" || requested === "k8s") return true;
   if (
     process.env.NODE_ENV === "production" &&
-    process.env.SANDBOX_ALLOW_LOCAL_FALLBACK !== "true"
+    !(
+      requested === "local-fallback" &&
+      process.env.AIS_ALLOW_TRUSTED_LOCAL_FALLBACK === "true"
+    )
   ) {
     return true;
   }
@@ -172,20 +213,32 @@ function resolveMode(
 ): { mode: ResolvedSandboxMode; unavailableReason?: string } {
   const option: SandboxModeOption =
     requested ?? ((process.env.SANDBOX_MODE as SandboxModeOption | undefined) || "auto");
+  const strictRequired = isStrictIsolationRequired(option);
   if (option === "local-fallback") {
-    if (process.env.SANDBOX_REQUIRE_DOCKER === "true") {
+    if (strictRequired) {
       return {
-        mode: "DOCKER",
+        mode: isK8sSandboxConfigured() ? "K8S_POD" : "DOCKER",
         unavailableReason:
-          "Isolated Docker sandbox is strictly required (SANDBOX_REQUIRE_DOCKER=true); local fallback is disabled.",
+          "Isolated sandbox (Kubernetes Pod or Docker) is strictly required in production or when SANDBOX_REQUIRE_DOCKER/SANDBOX_REQUIRE_ISOLATION=true; local fallback is disabled.",
       };
     }
     return { mode: "LOCAL_FALLBACK" };
   }
-  const image = DOCKER_IMAGES[language];
+  if (option === "k8s") {
+    if (isK8sSandboxConfigured()) return { mode: "K8S_POD" };
+    return {
+      mode: "K8S_POD",
+      unavailableReason:
+        "Kubernetes sandbox mode requested but cluster credentials (KUBERNETES_SERVICE_HOST / K8S_API_URL) are unavailable.",
+    };
+  }
+  if (option === "auto" && isK8sSandboxConfigured()) {
+    return { mode: "K8S_POD" };
+  }
+  const image = resolveSandboxImage(language);
   const dockerReady = isDockerAvailableForImage(image);
   if (dockerReady) return { mode: "DOCKER" };
-  if (isStrictDockerRequired(option)) {
+  if (strictRequired) {
     return {
       mode: "DOCKER",
       unavailableReason: `Isolated Docker sandbox image (${image}) is unavailable and fail-closed isolation is enforced.`,
@@ -217,7 +270,7 @@ export async function executeInSandbox(
   request: SandboxExecutionRequest
 ): Promise<SandboxExecutionResult> {
   const startedAt = Date.now();
-  const timeoutMs = request.timeoutMs ?? (Number(process.env.SANDBOX_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS);
+  const timeoutMs = request.timeoutMs ?? resolveDefaultSandboxTimeoutMs(request.language);
   const safeFilter = sanitizeTestNameFilter(request.testNameFilter);
   const resolved = resolveMode(request.language, request.mode);
   const sandboxMode = resolved.mode;
@@ -238,12 +291,78 @@ export async function executeInSandbox(
 
   const runNonce = crypto.randomBytes(8).toString("hex");
   const resultMarker = `__AIS_RESULT_${runNonce}__:`;
+  const authoritativeTestPaths = request.testFiles.map((tf) => sanitizeWorkspacePath(tf.path));
+
+  // For package-qualified Go single-test filters, validate that the package belongs to the
+  // workspace's go.mod module and contains official test files, resolving to a workspace-relative
+  // directory (`"."` or `"./<subdir>"`). Blocks Go stdlib / external package execution (e.g. `errors::TestIs`).
+  let resolvedGoFilter: { pkgTarget: string; regex: string } | undefined;
+  if (request.language === "go" && safeFilter) {
+    const parsedGoFilter = parseGoTestFilter(safeFilter);
+    if (parsedGoFilter.packageName) {
+      const allowedPkgs = resolveAllowedGoPackages(request.workspaceFiles, request.testFiles);
+      const relTarget = allowedPkgs.get(parsedGoFilter.packageName);
+      if (!relTarget) {
+        return {
+          status: "ERROR",
+          sandboxMode,
+          passedCount: 0,
+          totalCount: 0,
+          exitCode: 1,
+          durationMs: Date.now() - startedAt,
+          stdout: "",
+          stderr: `No test matched exact filter "${safeFilter}".`,
+          testCases: [],
+        };
+      }
+      resolvedGoFilter = { pkgTarget: relTarget, regex: parsedGoFilter.regex };
+    } else {
+      resolvedGoFilter = { pkgTarget: "./...", regex: parsedGoFilter.regex };
+    }
+  }
+
+  const isCandidateTestShadow = (safePath: string): boolean => {
+    if (request.language === "go" && safePath.endsWith("_test.go") && authoritativeTestPaths.length > 0) {
+      return true;
+    }
+    return false;
+  };
+
+  if (sandboxMode === "K8S_POD") {
+    // Validate & layer files in strict order: workspace (excluding Go test shadows) -> immutable tests -> immutable runner
+    const layered = new Map<string, string>();
+    for (const file of request.workspaceFiles) {
+      const sp = sanitizeWorkspacePath(file.path);
+      if (isCandidateTestShadow(sp)) continue;
+      layered.set(sp, file.content);
+    }
+    for (const testFile of request.testFiles) {
+      layered.set(sanitizeWorkspacePath(testFile.path), testFile.content);
+    }
+    if (request.language === "python") {
+      layered.set("_ais_runner.py", buildPythonRunnerScript(resultMarker, authoritativeTestPaths));
+    } else if (request.language === "typescript") {
+      layered.set("_ais_runner.mjs", buildNodeRunnerScript(resultMarker, authoritativeTestPaths));
+    }
+    return executeInK8sPod({
+      language: request.language,
+      files: Array.from(layered.entries()).map(([p, content]) => ({ path: p, content })),
+      resultMarker,
+      safeFilter,
+      goRegex: resolvedGoFilter?.regex,
+      goPkgTarget: resolvedGoFilter?.pkgTarget,
+      timeoutMs,
+    });
+  }
+
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "ais-sandbox-"));
 
   try {
-    // Write candidate workspace files FIRST, validating every path.
+    await fs.mkdir(path.join(workDir, ".tmp"), { recursive: true });
+    // Write candidate workspace files FIRST, validating every path and skipping Go *_test.go shadows.
     for (const file of request.workspaceFiles) {
       const safePath = sanitizeWorkspacePath(file.path);
+      if (isCandidateTestShadow(safePath)) continue;
       await writeSafeFile(workDir, safePath, file.content);
     }
 
@@ -253,40 +372,78 @@ export async function executeInSandbox(
       await writeSafeFile(workDir, safePath, testFile.content);
     }
 
-    // Write immutable runner script last with per-run nonce marker (reserved filename blocked from candidate writes).
+    // Write immutable runner script last with per-run nonce marker and authoritative test list.
     if (request.language === "python") {
-      await writeSafeFile(workDir, "_ais_runner.py", buildPythonRunnerScript(resultMarker));
+      await writeSafeFile(
+        workDir,
+        "_ais_runner.py",
+        buildPythonRunnerScript(resultMarker, authoritativeTestPaths)
+      );
     } else if (request.language === "typescript") {
-      await writeSafeFile(workDir, "_ais_runner.mjs", buildNodeRunnerScript(resultMarker));
+      await writeSafeFile(
+        workDir,
+        "_ais_runner.mjs",
+        buildNodeRunnerScript(resultMarker, authoritativeTestPaths)
+      );
     }
 
     let command: string;
     let args: string[];
+    const dockerContainerName = sandboxMode === "DOCKER" ? `ais-run-${runNonce}` : null;
 
     if (sandboxMode === "DOCKER") {
-      const image = DOCKER_IMAGES[request.language];
-      const goRegex = safeFilter ? safeFilter.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "";
+      const image = resolveSandboxImage(request.language);
+      const goTestArgs = resolvedGoFilter
+        ? ["-run", resolvedGoFilter.regex, resolvedGoFilter.pkgTarget]
+        : ["./..."];
       const innerCmd =
         request.language === "python"
-          ? ["python3", "_ais_runner.py"]
+          ? ["python3", "-I", "_ais_runner.py"]
           : request.language === "typescript"
             ? ["node", "--experimental-strip-types", "_ais_runner.mjs"]
-            : safeFilter
-              ? ["go", "test", "-json", "-run", `^${goRegex}$`, "./..."]
-              : ["go", "test", "-json", "./..."];
+            : [
+                "sh",
+                "-c",
+                'mkdir -p /work/.gocache && ([ ! -d /opt/gocache ] || cp -r /opt/gocache/. /work/.gocache/) && exec go test -vet=off -json "$@"',
+                "sh",
+                ...goTestArgs,
+              ];
+
+      const uidGidFlags =
+        typeof process.getuid === "function" && typeof process.getgid === "function"
+          ? ["--user", `${process.getuid()}:${process.getgid()}`]
+          : [];
+      const isGo = request.language === "go";
+      const dockerMem = isGo ? "512m" : "256m";
+      const dockerCpus = isGo ? "2" : "0.5";
+      const dockerPids = isGo ? "128" : "64";
 
       command = "docker";
       args = [
         "run",
         "--rm",
+        "--name",
+        dockerContainerName!,
+        ...uidGidFlags,
         "--network=none",
-        "--memory=256m",
-        "--memory-swap=256m",
-        "--cpus=0.5",
-        "--pids-limit=64",
+        `--memory=${dockerMem}`,
+        `--memory-swap=${dockerMem}`,
+        `--cpus=${dockerCpus}`,
+        `--pids-limit=${dockerPids}`,
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
-        ...(safeFilter ? ["-e", `AIS_TEST_FILTER=${safeFilter}`] : []),
+        "-e",
+        "HOME=/work",
+        "-e",
+        "TMPDIR=/work/.tmp",
+        "-e",
+        "GOCACHE=/work/.gocache",
+        "-e",
+        "GOPATH=/work/.gopath",
+        ...(isGo ? ["-e", "GOMAXPROCS=2"] : []),
+        ...(safeFilter && request.language !== "go"
+          ? ["-e", `AIS_TEST_FILTER_JSON=${encodeFilterJson(safeFilter)}`]
+          : []),
         "-v",
         `${workDir}:/work:rw`,
         "-w",
@@ -311,7 +468,7 @@ export async function executeInSandbox(
           };
         }
         command = "python3";
-        args = ["_ais_runner.py"];
+        args = ["-I", "_ais_runner.py"];
       } else if (request.language === "typescript") {
         if (!commandExists("node")) {
           return {
@@ -346,10 +503,9 @@ export async function executeInSandbox(
           };
         }
         command = "go";
-        const goRegex = safeFilter ? safeFilter.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "";
-        args = safeFilter
-          ? ["test", "-json", "-run", `^${goRegex}$`, "./..."]
-          : ["test", "-json", "./..."];
+        args = resolvedGoFilter
+          ? ["test", "-vet=off", "-json", "-run", resolvedGoFilter.regex, resolvedGoFilter.pkgTarget]
+          : ["test", "-vet=off", "-json", "./..."];
       }
     }
 
@@ -358,9 +514,26 @@ export async function executeInSandbox(
       cwd: workDir,
       env,
       timeoutMs,
+      markerPrefix: request.language === "go" ? undefined : resultMarker,
+      onTimeout: dockerContainerName
+        ? () => {
+            try {
+              const killer = spawn("docker", ["rm", "-f", dockerContainerName], {
+                stdio: "ignore",
+                detached: true,
+              });
+              killer.unref();
+            } catch {
+              // ignore cleanup errors
+            }
+          }
+        : undefined,
     });
 
     const durationMs = Date.now() - startedAt;
+
+    const displayStdout = preserveHeadAndTailOutput(runResult.stdout, MAX_OUTPUT_BYTES).trim();
+    const displayStderr = preserveHeadAndTailOutput(runResult.stderr, MAX_OUTPUT_BYTES).trim();
 
     if (runResult.timedOut) {
       return {
@@ -370,20 +543,114 @@ export async function executeInSandbox(
         totalCount: 0,
         exitCode: 124,
         durationMs,
-        stdout: runResult.stdout.trim(),
-        stderr: `Execution timed out after ${timeoutMs}ms.\n${runResult.stderr}`.trim(),
+        stdout: displayStdout,
+        stderr: `Execution timed out after ${timeoutMs}ms.\n${displayStderr}`.trim(),
+        testCases: [],
+      };
+    }
+
+    if (sandboxMode === "DOCKER" && runResult.exitCode === 137) {
+      return {
+        status: "TIMEOUT",
+        sandboxMode,
+        passedCount: 0,
+        totalCount: 0,
+        exitCode: 137,
+        durationMs,
+        stdout: displayStdout,
+        stderr: [
+          "Execution terminated due to container memory/resource limit (exit code 137).",
+          displayStderr,
+        ]
+          .filter(Boolean)
+          .join("\n"),
+        testCases: [],
+      };
+    }
+
+    if (sandboxMode === "DOCKER" && isDockerInfraFailure(runResult.exitCode)) {
+      return {
+        status: "UNAVAILABLE",
+        sandboxMode,
+        passedCount: 0,
+        totalCount: 0,
+        exitCode: runResult.exitCode,
+        durationMs,
+        stdout: displayStdout,
+        stderr:
+          displayStderr ||
+          `Docker container infrastructure failure (exit code ${runResult.exitCode}).`,
         testCases: [],
       };
     }
 
     if (request.language === "go") {
       const parsed = parseGoTestJsonOutput(runResult.stdout);
+      const parsedGoFilter = safeFilter ? parseGoTestFilter(safeFilter) : null;
+      const rootGoTestName =
+        parsedGoFilter && !parsedGoFilter.packageName && parsedGoFilter.testName.includes("/")
+          ? parsedGoFilter.testName.split("/")[0]
+          : null;
+      const ownCasePkgs = (key: string): string[] =>
+        Object.prototype.hasOwnProperty.call(parsed.casePackages, key)
+          ? parsed.casePackages[key]
+          : [];
+      const exactGoHit =
+        !safeFilter ||
+        parsed.cases.some((c) => matchesGoTestFilter(c.name, safeFilter)) ||
+        (parsed.total > 0 &&
+          ownCasePkgs(safeFilter).length > 0 &&
+          parsed.cases.some((c) => matchesGoTestParentFilter(c.name, safeFilter)));
+      const matchedGoPkgs = new Set(
+        safeFilter
+          ? [...ownCasePkgs(safeFilter), ...(rootGoTestName ? ownCasePkgs(rootGoTestName) : [])]
+          : []
+      );
+      const ambiguousGoBareFilter = Boolean(
+        safeFilter && parsedGoFilter && !parsedGoFilter.packageName && matchedGoPkgs.size > 1
+      );
+      const effectiveGoLoadErrors =
+        safeFilter && parsed.total > 0 && exactGoHit
+          ? parsed.loadErrorItems
+              .filter(
+                (e) =>
+                  !e.isBuildFail ||
+                  !e.pkg ||
+                  matchedGoPkgs.size === 0 ||
+                  matchedGoPkgs.has(e.pkg)
+              )
+              .map((e) => e.message)
+          : parsed.loadErrors;
+      const hasGoLoadErrors = effectiveGoLoadErrors.length > 0;
+      const unrelatedPkgBuildFailure =
+        Boolean(safeFilter) &&
+        exactGoHit &&
+        !hasGoLoadErrors &&
+        !ambiguousGoBareFilter &&
+        !runResult.stdoutTruncated &&
+        parsed.loadErrorItems.some((e) => e.isBuildFail);
       const status =
-        parsed.total === 0
+        runResult.stdoutTruncated ||
+        parsed.total === 0 ||
+        !exactGoHit ||
+        hasGoLoadErrors ||
+        ambiguousGoBareFilter
           ? "ERROR"
-          : parsed.passed === parsed.total && runResult.exitCode === 0
+          : parsed.passed === parsed.total &&
+              (runResult.exitCode === 0 || unrelatedPkgBuildFailure)
             ? "PASSED"
             : "FAILED";
+      const truncatedGoNote = runResult.stdoutTruncated
+        ? "Go structured test output exceeded the 2 MiB capture limit and was truncated; complete test outcomes cannot be verified."
+        : "";
+      const zeroMatchNote =
+        !runResult.stdoutTruncated && (parsed.total === 0 || !exactGoHit) && safeFilter
+          ? `No test matched exact filter "${safeFilter}".`
+          : "";
+      const ambiguityGoNote = ambiguousGoBareFilter
+        ? `Ambiguous exact filter "${safeFilter}" matched ${matchedGoPkgs.size} packages (${[...matchedGoPkgs].sort().join(", ")}); use a package-qualified filter (<pkg>::<TestName>).`
+        : "";
+      const goLoadErrText = hasGoLoadErrors ? effectiveGoLoadErrors.join("\n") : "";
       return {
         status,
         sandboxMode,
@@ -391,8 +658,10 @@ export async function executeInSandbox(
         totalCount: parsed.total,
         exitCode: runResult.exitCode,
         durationMs,
-        stdout: parsed.cleanedStdout,
-        stderr: runResult.stderr.trim(),
+        stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
+        stderr: [truncatedGoNote, zeroMatchNote, ambiguityGoNote, goLoadErrText, displayStderr]
+          .filter(Boolean)
+          .join("\n"),
         testCases: parsed.cases,
       };
     }
@@ -406,18 +675,44 @@ export async function executeInSandbox(
         totalCount: 0,
         exitCode: runResult.exitCode,
         durationMs,
-        stdout: runResult.stdout.trim(),
-        stderr: runResult.stderr.trim() || "Runner did not produce structured test output.",
+        stdout: displayStdout,
+        stderr: displayStderr || "Runner did not produce structured test output.",
         testCases: [],
       };
     }
 
+    const hasLoadErrors = (parsed.loadErrors?.length ?? 0) > 0;
+    const filterMismatch = Boolean(
+      safeFilter &&
+        parsed.total > 0 &&
+        (parsed.cases.length === 0 ||
+          parsed.cases.some(
+            (c) =>
+              !matchesStructuredTestFilter(
+                request.language as "python" | "typescript",
+                c.name,
+                safeFilter
+              )
+          ))
+    );
     const status =
-      parsed.total === 0
+      parsed.total === 0 || hasLoadErrors || filterMismatch
         ? "ERROR"
         : parsed.passed === parsed.total && runResult.exitCode === 0
           ? "PASSED"
           : "FAILED";
+    const zeroMatchNote =
+      parsed.total === 0 && safeFilter
+        ? `No test matched exact filter "${safeFilter}".`
+        : "";
+    const mismatchNote = filterMismatch
+      ? `Filtered test run returned case identifier(s) that did not match exact filter "${safeFilter}".`
+      : "";
+    const loadErrText = hasLoadErrors ? parsed.loadErrors!.join("\n") : "";
+    const truncatedCasesNote =
+      (parsed.truncatedCases ?? 0) > 0
+        ? `Case list truncated: ${parsed.truncatedCases} additional test case(s) omitted to stay within the 768 KiB structured result budget (failing cases prioritized).`
+        : "";
 
     return {
       status,
@@ -426,8 +721,10 @@ export async function executeInSandbox(
       totalCount: parsed.total,
       exitCode: runResult.exitCode,
       durationMs,
-      stdout: parsed.cleanedStdout,
-      stderr: runResult.stderr.trim(),
+      stdout: preserveHeadAndTailOutput(parsed.cleanedStdout, MAX_OUTPUT_BYTES),
+      stderr: [zeroMatchNote, mismatchNote, loadErrText, truncatedCasesNote, displayStderr]
+        .filter(Boolean)
+        .join("\n"),
       testCases: parsed.cases,
     };
   } finally {

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   assertCandidateCanWritePath,
+  getProtectedUnrevealedPhaseFiles,
   parseJsonWithSchema,
   ProblemSnapshotSchema,
 } from "@ais/shared";
@@ -12,10 +13,19 @@ import {
   requireCandidateSession,
 } from "@/lib/session-service";
 
+// Candidate-authored workspace limits paired with the 256 KiB ExercisePackage archive cap:
+// 256 KiB (all official starter/phases/tests + runner + editable +512 B block rounding) +
+// 550 KB candidate additions + 50 candidate files * 2,560 B max tar overhead + 1,024 B EOF
+// <= 941,168 B < 1,048,576 B (1 MiB K8s ConfigMap limit).
+const MAX_WORKSPACE_FILES = 50;
+const MAX_WORKSPACE_TOTAL_BYTES = 550_000;
+const MAX_K8S_SAFE_WORKSPACE_BYTES = 850_000;
+
 const SaveFileSchema = z.object({
   path: z.string().min(1).max(200),
   content: z.string().max(500_000),
   createSnapshot: z.boolean().optional(),
+  createOnly: z.boolean().optional(),
 });
 
 export async function PUT(req: Request) {
@@ -38,27 +48,173 @@ export async function PUT(req: Request) {
     );
 
     const revealedIds = new Set(JSON.parse(latest.revealedPhaseIdsJson || "[]") as string[]);
-    const unrevealedPhaseFiles = (problemSnapshot.hiddenPhases ?? [])
-      .filter((ph) => !revealedIds.has(ph.id))
-      .flatMap((ph) => ph.files);
-
-    const safePath = assertCandidateCanWritePath(
-      body.path,
+    const unrevealedPhaseFiles = getProtectedUnrevealedPhaseFiles(
       problemSnapshot.starterFiles,
-      problemSnapshot.hiddenTests,
-      unrevealedPhaseFiles
+      problemSnapshot.hiddenPhases ?? [],
+      revealedIds
     );
 
-    const saved = await prisma.workspaceFile.upsert({
-      where: { sessionId_path: { sessionId: latest.id, path: safePath } },
-      update: { content: body.content },
-      create: {
-        sessionId: latest.id,
-        path: safePath,
-        content: body.content,
-        readOnly: false,
-      },
+    const existingWorkspaceRows = await prisma.workspaceFile.findMany({
+      where: { sessionId: latest.id },
+      select: { path: true },
     });
+    const allPhaseFiles = (problemSnapshot.hiddenPhases ?? []).flatMap((ph) => ph.files);
+    const safePath = assertCandidateCanWritePath(
+      body.path,
+      [
+        ...problemSnapshot.starterFiles,
+        ...problemSnapshot.visibleTests.map((t) => ({ ...t, readOnly: true })),
+      ],
+      problemSnapshot.hiddenTests,
+      unrevealedPhaseFiles,
+      [
+        ...existingWorkspaceRows.map((r) => r.path),
+        ...allPhaseFiles.map((f) => f.path),
+      ]
+    );
+
+    const saved = await prisma.$transaction(async (tx) => {
+      // Acquire row-level write lock on InterviewSession so PostgreSQL serializes
+      // concurrent file saves against submission freeze on the exact same session row.
+      const activeLock = await tx.interviewSession.updateMany({
+        where: {
+          id: latest.id,
+          status: "ACTIVE",
+          OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+        },
+        data: { updatedAt: new Date() },
+      });
+      if (activeLock.count === 0) {
+        return { kind: "NOT_ACTIVE" as const };
+      }
+      const freshSession = await tx.interviewSession.findUnique({
+        where: { id: latest.id },
+        select: { revealedPhaseIdsJson: true },
+      });
+      const freshRevealedIds = new Set(
+        JSON.parse(freshSession?.revealedPhaseIdsJson || "[]") as string[]
+      );
+      const freshUnrevealedPhaseFiles = getProtectedUnrevealedPhaseFiles(
+        problemSnapshot.starterFiles,
+        problemSnapshot.hiddenPhases ?? [],
+        freshRevealedIds
+      );
+      const allCurrentFiles = await tx.workspaceFile.findMany({
+        where: { sessionId: latest.id },
+        select: { path: true, content: true, readOnly: true },
+      });
+      // Re-validate path collision INSIDE the locked transaction against live workspace rows
+      // so concurrent creates of `util` and `util/a.ts` cannot both succeed.
+      assertCandidateCanWritePath(
+        safePath,
+        [
+          ...problemSnapshot.starterFiles,
+          ...problemSnapshot.visibleTests.map((t) => ({ ...t, readOnly: true })),
+        ],
+        problemSnapshot.hiddenTests,
+        freshUnrevealedPhaseFiles,
+        [
+          ...allCurrentFiles.map((r) => r.path),
+          ...allPhaseFiles.map((f) => f.path),
+        ]
+      );
+      const existingFile = allCurrentFiles.find((f) => f.path === safePath) ?? null;
+      if (existingFile?.readOnly) {
+        return { kind: "READ_ONLY" as const };
+      }
+      if (body.createOnly && existingFile) {
+        return { kind: "ALREADY_EXISTS" as const };
+      }
+      // Quota enforcement applies only to candidate-authored additions and accounts ONLY for
+      // official editable files already introduced into the workspace (starter + revealed phases).
+      // Excluding unrevealed phases prevents candidates from consuming unrevealed phase allowance
+      // before reveal (and avoids leaking unrevealed phase sizes in 413 messages).
+      const revealedOfficialEditableFiles = [
+        ...problemSnapshot.starterFiles.filter((f) => !f.readOnly),
+        ...(problemSnapshot.hiddenPhases ?? [])
+          .filter((ph) => freshRevealedIds.has(ph.id))
+          .flatMap((ph) => ph.files)
+          .filter((f) => !f.readOnly),
+      ];
+      const revealedOfficialEditablePaths = new Set<string>(
+        revealedOfficialEditableFiles.map((f) => f.path)
+      );
+      const revealedBaselineBytesByPath = new Map<string, number>();
+      for (const f of revealedOfficialEditableFiles) {
+        const bytes = Buffer.byteLength(f.content, "utf8");
+        const prev = revealedBaselineBytesByPath.get(f.path) ?? 0;
+        if (bytes > prev) revealedBaselineBytesByPath.set(f.path, bytes);
+      }
+      const revealedOfficialBaselineBytes = Array.from(
+        revealedBaselineBytesByPath.values()
+      ).reduce((sum, b) => sum + b, 0);
+
+      const editableFiles = allCurrentFiles.filter((f) => !f.readOnly);
+      if (!existingFile && !revealedOfficialEditablePaths.has(safePath)) {
+        const candidateCreatedCount = editableFiles.filter(
+          (f) => !revealedOfficialEditablePaths.has(f.path)
+        ).length;
+        if (candidateCreatedCount + 1 > MAX_WORKSPACE_FILES) {
+          return {
+            kind: "LIMIT_EXCEEDED" as const,
+            reason: `Workspace cannot exceed ${MAX_WORKSPACE_FILES} candidate-created files.`,
+          };
+        }
+      }
+      const currentTotalBytes = editableFiles.reduce(
+        (acc, f) => acc + Buffer.byteLength(f.content, "utf8"),
+        0
+      );
+      const otherBytes = editableFiles
+        .filter((f) => f.path !== safePath)
+        .reduce((acc, f) => acc + Buffer.byteLength(f.content, "utf8"), 0);
+      const nextTotalBytes = otherBytes + Buffer.byteLength(body.content, "utf8");
+      // Cap total editable workspace within Kubernetes ConfigMap safety budget (850 KB),
+      // while always allowing non-growing saves of existing files so submission never locks out.
+      const effectiveTotalByteLimit = Math.min(
+        MAX_K8S_SAFE_WORKSPACE_BYTES,
+        revealedOfficialBaselineBytes + MAX_WORKSPACE_TOTAL_BYTES
+      );
+      if (nextTotalBytes > effectiveTotalByteLimit && nextTotalBytes > currentTotalBytes) {
+        return {
+          kind: "LIMIT_EXCEEDED" as const,
+          reason: `Workspace editable content cannot exceed ${Math.round(effectiveTotalByteLimit / 1000)} KB.`,
+        };
+      }
+      const row = await tx.workspaceFile.upsert({
+        where: { sessionId_path: { sessionId: latest.id, path: safePath } },
+        update: { content: body.content },
+        create: {
+          sessionId: latest.id,
+          path: safePath,
+          content: body.content,
+          readOnly: false,
+        },
+      });
+      return { kind: "SAVED" as const, row };
+    });
+
+    if (saved.kind === "NOT_ACTIVE") {
+      return Response.json(
+        { error: "Interview session is no longer active and cannot be edited." },
+        { status: 409 }
+      );
+    }
+    if (saved.kind === "READ_ONLY") {
+      return Response.json(
+        { error: `Cannot modify protected path: ${safePath}` },
+        { status: 403 }
+      );
+    }
+    if (saved.kind === "ALREADY_EXISTS") {
+      return Response.json(
+        { error: `File already exists: ${safePath}` },
+        { status: 409 }
+      );
+    }
+    if (saved.kind === "LIMIT_EXCEEDED") {
+      return Response.json({ error: saved.reason }, { status: 413 });
+    }
 
     await appendTimelineEvent({
       sessionId: latest.id,
@@ -74,8 +230,8 @@ export async function PUT(req: Request) {
 
     return Response.json({
       file: {
-        path: saved.path,
-        updatedAt: saved.updatedAt.toISOString(),
+        path: saved.row.path,
+        updatedAt: saved.row.updatedAt.toISOString(),
       },
     });
   } catch (err) {

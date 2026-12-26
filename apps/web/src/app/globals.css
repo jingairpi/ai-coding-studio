@@ -22,3 +22,8 @@ body {
   background: rgba(16, 185, 129, 0.16) !important;
   border-left: 3px solid #10b981;
 }
+
+.ais-evidence-highlight-line {
+  background: rgba(245, 158, 11, 0.24) !important;
+  border-left: 3px solid #f59e0b;
+}

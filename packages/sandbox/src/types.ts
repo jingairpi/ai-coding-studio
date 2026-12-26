@@ -1,7 +1,7 @@
 import type { CodeFile, Language, TestCaseResult } from "@ais/shared";
 
-export type SandboxModeOption = "auto" | "docker" | "local-fallback";
-export type ResolvedSandboxMode = "DOCKER" | "LOCAL_FALLBACK";
+export type SandboxModeOption = "auto" | "k8s" | "docker" | "local-fallback";
+export type ResolvedSandboxMode = "K8S_POD" | "DOCKER" | "LOCAL_FALLBACK";
 export type ExecutionStatus = "PASSED" | "FAILED" | "ERROR" | "TIMEOUT" | "UNAVAILABLE";
 
 export interface SandboxExecutionRequest {

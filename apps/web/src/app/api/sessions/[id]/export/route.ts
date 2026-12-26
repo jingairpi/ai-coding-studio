@@ -5,7 +5,7 @@ import {
   formatPacketAsHtml,
   formatPacketAsMarkdown,
 } from "@/lib/export";
-import { ensureDbReady } from "@/lib/prisma";
+import { ensureDbReady, prisma } from "@/lib/prisma";
 
 export async function GET(
   req: Request,
@@ -16,7 +16,22 @@ export async function GET(
   if ("error" in auth) return auth.error;
   const { id } = await context.params;
 
-  const packet = await buildSessionExportPacket(id);
+  const ownerCheck = await prisma.interviewSession.findUnique({
+    where: { id },
+    select: { interviewerId: true },
+  });
+  if (!ownerCheck) return Response.json({ error: "Session not found" }, { status: 404 });
+  if (auth.staff.role !== "ADMIN" && ownerCheck.interviewerId !== auth.staff.userId) {
+    return Response.json(
+      { error: "Only the assigned interviewer or an admin can export this session" },
+      { status: 403 }
+    );
+  }
+
+  const packet = await buildSessionExportPacket(id, {
+    role: auth.staff.role,
+    userId: auth.staff.userId,
+  });
   if (!packet) return Response.json({ error: "Session not found" }, { status: 404 });
 
   const url = new URL(req.url);

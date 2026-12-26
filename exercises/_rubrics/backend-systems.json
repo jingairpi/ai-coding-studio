@@ -1,0 +1,55 @@
+{
+  "id": "backend-systems",
+  "name": "Backend Systems & Stateful Services",
+  "description": "Balanced rubric for multi-file backend, storage, scheduling, and state-machine coding interviews.",
+  "dimensions": [
+    {
+      "key": "correctness",
+      "name": "Functional Correctness & Invariants",
+      "description": "Satisfies visible and hidden tests, preserves core invariants, and handles edge cases cleanly.",
+      "weight": 35,
+      "anchors": {
+        "1": "Fails core test cases or breaks fundamental invariants under basic inputs.",
+        "2": "Passes basic visible cases but fails hidden edge cases, ordering rules, or boundary conditions.",
+        "3": "Passes nearly all visible and hidden tests with sound invariant handling and minor edge-case gaps.",
+        "4": "Passes all visible and hidden tests cleanly, preserving invariants across edge cases and stress paths."
+      }
+    },
+    {
+      "key": "design",
+      "name": "System Design & Code Structure",
+      "description": "Clean decomposition across modules, clear data models, maintainability, and appropriate complexity.",
+      "weight": 25,
+      "anchors": {
+        "1": "Monolithic or brittle edits with duplicated logic or poor data structures.",
+        "2": "Workable structure but tightly coupled responsibilities or unclear state transitions.",
+        "3": "Well-structured, readable modular code with sensible complexity and clear abstractions.",
+        "4": "Production-grade modular design with crisp separation of concerns, minimal complexity, and clear invariants."
+      }
+    },
+    {
+      "key": "verification",
+      "name": "Verification & Edge-Case Discipline",
+      "description": "Iteratively tests assumptions, inspects failures methodically, and validates boundary conditions.",
+      "weight": 20,
+      "anchors": {
+        "1": "Submits without meaningful testing or ignores failing test output.",
+        "2": "Runs visible tests sporadically with trial-and-error debugging.",
+        "3": "Uses tests methodically to isolate bugs and verify fixes before submission.",
+        "4": "Proactively anticipates corner cases, inspects failure modes systematically, and verifies every change."
+      }
+    },
+    {
+      "key": "ai_collaboration",
+      "name": "AI Collaboration & Critical Review",
+      "description": "Prompts with clear constraints, reviews generated diffs critically, and refines or rejects flawed suggestions.",
+      "weight": 20,
+      "anchors": {
+        "1": "Blindly copy-pastes AI output without verifying correctness or reading failure diagnostics.",
+        "2": "Uses AI with vague prompts and performs minimal review of generated changes.",
+        "3": "Provides structured context to AI, inspects diffs, and edits applied code to fit invariants.",
+        "4": "Directs AI strategically (planning, targeted edge-case checks, selective hunk review) while retaining full ownership."
+      }
+    }
+  ]
+}

@@ -98,6 +98,9 @@ model InterviewSession {
   consentAcceptedAt      DateTime?
   status                 String    @default("SCHEDULED")
   evaluationEpoch        Int       @default(0)
+  evaluationLeaseUntil   DateTime?
+  activeChatTurnToken    String?
+  activeChatTurnExpiresAt DateTime?
   problemId              String
   interviewerId          String
   codingModelId          String
@@ -111,7 +114,6 @@ model InterviewSession {
   candidateActiveFile    String?
   candidateLastSeenAt    DateTime?
   endedByInterviewer     Boolean   @default(false)
-  preEndStatus           String?
   pendingAiReviewNote    String?
   durationSec            Int
   extraTimeSec           Int       @default(0)
@@ -119,10 +121,13 @@ model InterviewSession {
   expiresAt              DateTime?
   submittedAt            DateTime?
   completedAt            DateTime?
-  aiTurnsUsed            Int       @default(0)
-  aiTokensUsed           Int       @default(0)
-  estimatedCodingCostUsd Float     @default(0)
-  lastSeq                Int       @default(0)
+  aiTurnsUsed                Int       @default(0)
+  aiTokensUsed               Int       @default(0)
+  estimatedCodingCostUsd     Float     @default(0)
+  totalEvaluatorInputTokens  Int       @default(0)
+  totalEvaluatorOutputTokens Int       @default(0)
+  totalEvaluatorCostUsd      Float     @default(0)
+  lastSeq                    Int       @default(0)
   createdAt              DateTime  @default(now())
   updatedAt              DateTime  @updatedAt
 
@@ -194,12 +199,13 @@ model AiMessage {
 }
 
 model ExecutionRun {
-  id            String   @id @default(cuid())
-  sessionId     String
-  seq           Int
-  kind          String   // VISIBLE | HIDDEN_EVAL
+  id              String   @id @default(cuid())
+  sessionId       String
+  seq             Int
+  evaluationEpoch Int      @default(0)
+  kind            String   // VISIBLE | VISIBLE_EVAL | HIDDEN_EVAL
   language      String
-  sandboxMode   String   // DOCKER | LOCAL_FALLBACK
+  sandboxMode   String   // K8S_POD | DOCKER | LOCAL_FALLBACK
   status        String   // PASSED | FAILED | ERROR | TIMEOUT | UNAVAILABLE
   passedCount   Int      @default(0)
   totalCount    Int      @default(0)
@@ -255,7 +261,7 @@ model EvaluationReport {
   errorMessage             String?
   deterministicMetricsJson String
   aiDimensionScoresJson    String
-  aiWeightedScore          Float     @default(0)
+  aiWeightedScore          Float?
   aiSummary                String    @default("")
   aiStrengthsJson          String    @default("[]")
   aiRisksJson              String    @default("[]")

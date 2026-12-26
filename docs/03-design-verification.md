@@ -1,36 +1,50 @@
-# 设计验证与红队审计（Design Verification）
+# Design Verification & Red-Team Audit
 
-- **审计对象**：[01-prd.md](./01-prd.md)、[02-design.md](./02-design.md)
-- **审计目标**：逐项验证边界清晰度、安全隔离、并发一致性、评估可信度与失败降级，确保设计在不过度工程化的前提下满足所有产品验收标准。
-
----
-
-## 1. PRD 与 Design 边界核验
-| 核验项 | 验证结果 |
-| :--- | :--- |
-| `01-prd.md` 仅聚焦产品需求（无技术栈、框架、数据库、路由、代码符号泄漏） | **PASS** — 已清除所有技术选型、内部字段、路由与实现机制表述 |
-| `02-design.md` 清晰分层为「顶层架构设计」与「详细设计」 | **PASS** — 第一部分覆盖系统上下文、信任边界、组件所有权、核心时序与决策取舍；第二部分覆盖模型、状态机、协议、沙箱与评估流水线 |
-| 所有文档零迭代号/版本标签 | **PASS** — 仅保留业务领域概念（如题目内容冻结、多阶段题目） |
+- **Audited Specifications**: [01-prd.md](./01-prd.md), [02-design.md](./02-design.md)
+- **Live Verification Report**: [05-verification-report.md](./05-verification-report.md)
+- **Verification Standard**: Criteria are marked **`Verified`** only when automated tests cover all target runtimes, environments, and adversarial counter-examples. Where core invariants are implemented and verified across local automated suites plus live Docker, PostgreSQL 16, and single-node `kind`/Cilium Kubernetes runs but still lack multi-node cloud cluster staging, load testing, or targeted concurrency/offline-browser integration tests, they are candidly marked **`Partial`** and tracked in [04-implementation-plan.md](./04-implementation-plan.md).
 
 ---
 
-## 2. 安全、并发与可靠性红队核验矩阵
-
-| 风险域 | 威胁或故障模式 | 强制设计防线 | 自动化验证方式 |
-| :--- | :--- | :--- | :--- |
-| **执行隔离（Fail-Closed）** | 生产环境 Docker 不可用时静默降级为宿主机无隔离进程 | `SANDBOX_REQUIRE_DOCKER=true` 或生产默认强制 Docker；不可用时直接返回 `UNAVAILABLE` 拒绝静默降级 | `@ais/sandbox` Fail-Closed 单测 |
-| **测试结果伪造** | 候选人代码打印固定标记 `__AIS_RESULT__:` 伪造 100% 通过 | 每次运行生成 16 位随机 Hex `runNonce` 构造专属结果标记，且强制校验 `total > 0 && passed === total && exitCode === 0` | `@ais/sandbox` 伪造标记单测 |
-| **单用例误匹配与注入** | `test_add` 子串误命中 `test_add_many`，或 filter 注入 Shell 命令 | 白名单字符校验 + `spawn` 参数数组/环境变量传参；Python/Node/Go 优先精确匹配目标测试名 | `@ais/sandbox` 精准过滤单测 |
-| **隐藏阶段泄露与覆盖** | 未揭示阶段泄露给候选人或编码 AI；揭示时覆盖候选人已编辑文件 | `toCandidateSessionDTO()` 与 `buildCodingPrompt()` 白名单隔离；`REVEAL_PHASE` 对非只读已有文件保留候选人编辑不覆盖 | `@ais/web` DTO 隔离单测 + E2E |
-| **恢复面试与旧评估竞争** | 面试官在评估中恢复面试，在途旧评估完成后覆盖新提交 | `InterviewSession.evaluationEpoch` 恢复时原子递增；评估写回前条件校验 `status=EVALUATING && evaluationEpoch=epoch`，失配即丢弃 | `@ais/shared` 状态机单测 + 评估代际逻辑校验 |
-| **事件序号倒序漏发** | `lastSeq` 与 `TimelineEvent` 分离写入导致后提交小序号被 `seq > lastSentSeq` 永久跳过 | `appendTimelineEvent()` 在单个 `prisma.$transaction()` 内完成序号递增与事件落库 | `@ais/web` 事务事件总线审计 + E2E |
-| **在线心跳污染审计日志** | 高频心跳写入 `TimelineEvent` 导致审计表膨胀 | 心跳仅更新 `candidateLastSeenAt/candidateActiveFile`，通过易失内存总线实时推送 `presence` 事件，不写入 `TimelineEvent` | 接口审计 + E2E |
-| **并发 AI 回合与预算越界** | 同一会话并发发送多条提问覆盖内存流或突破额度；上游诊断泄漏密钥 | `ActiveTurnStore` 单会话并发互斥（返回 `409`）；原子 `updateMany` 预留与失败退还；分离上下文窗口与会话累计预算；诊断统一脱敏 | `@ais/ai` 单测 + API 校验 |
-| **评估器提示词注入与幻觉引用** | 候选人代码/对话嵌入恶意指令干扰打分，或模型编造 `run:`/`chat:`/`file:` 引用 | 评估器无工具权限；不可信数据封装在 `<untrusted_*>` 边界内；落库前逐条核验引用真实归属当前会话，剔除伪造引用 | `@ais/ai` 证据核验与防注入单测 |
-| **绑定重置滞留连接** | 面试官重置绑定后，旧浏览器仍保持 SSE 监听 | `RESET_CANDIDATE_BINDING` 清空绑定哈希并推送 `BINDING_RESET` 立即关闭旧候选人 SSE 流 | 流控逻辑审计 + E2E |
-| **离线报告与品牌 XSS** | 品牌颜色/Logo 注入脚本，或离线 HTML 内嵌候选人代码导致员工端 XSS | 严格 Hex 与 Logo MIME/大小白名单；全量 `escapeHtml()` + 严格内联 CSP 头 | `@ais/shared` 校验单测 + 导出验证 |
+## 1. Documentation Norm & Boundary Checks
+| Check | Status | Notes |
+| :--- | :---: | :--- |
+| `01-prd.md` contains pure product requirements only (zero tech stack, protocol, route, or code identifier leaks) | **Verified** | Enforced by executable `npm run check:docs` (`PRD_ZERO_TECH_LEAKS`) and multi-round independent review |
+| `02-design.md` cleanly separates Top-Level Architecture Design and Detailed Design | **Verified** | Clear two-part structure synchronized with codebase, schema, and deployment manifests |
+| Zero iteration or release version tags, zero CJK characters, zero vendor branding across all docs and code | **Verified** | Enforced by executable `npm run check:docs` (`ZERO_CJK`, `ZERO_VENDOR_BRANDING`, `ZERO_VERSION_TAGS`) |
 
 ---
 
-## 3. 验证结论
-- **结论**：**PASS** — 所有 P0/P1 安全边界、并发竞争、评估可信度与文档分离要求均已闭环落实，无过度设计。
+## 2. Acceptance Criteria Traceability & Counter-Example Matrix (AC-01 – AC-11)
+
+| Criterion | Core Design Invariant | Adversarial Counter-Examples Checked | Automated Evidence / Test Location | Status |
+| :--- | :--- | :--- | :--- | :---: |
+| **AC-01** Hidden Phase Isolation & Non-Overwriting Reveal | `toCandidateSessionDTO()` and `buildCodingPrompt()` allowlists mask unrevealed phases; `REVEAL_PHASE` locks `ACTIVE` row in a transaction and updates only missing or originally `readOnly` files | Unrevealed file leak; post-submit reveal altering grading scope; overwriting candidate edits | `apps/web/test/security-dto.test.ts` (DTO isolation) + `apps/web/e2e/full-interview-loop.spec.ts` (live reveal); same-path conflict & non-`ACTIVE` `409` integration tests pending | **Partial** |
+| **AC-02** Duplicate Submit, Multi-File Drain & End Race | Submit confirmation freezes editor, drains all revision-tracked dirty contents (`fileRevisionRef`) and in-flight write chains (`saveChainsRef`), `createOnly: true` prevents overwrite, `freezeSubmissionAndCreateSnapshot()` atomically transitions and snapshots, `PUT /api/candidate/files` locks `ACTIVE` row | ABA dirty-clear race; switching files losing saves; double-click submit; save crossing freeze boundary | `packages/shared/test/shared.test.ts` (state machine) + `apps/web/e2e/full-interview-loop.spec.ts` (submit confirm modal & freeze); concurrent stress integration test pending | **Partial** |
+| **AC-03** Resume Isolation Against Stale Evaluation | Every evaluation claim and resume atomically increments `evaluationEpoch`; resume clears pre-decision reports and leases; evaluation reads frozen `SUBMIT` snapshot and commits conditionally on epoch; stale worker re-triggers resubmitted sessions | Stale evaluation overwriting resumed attempt; old scores leaking into manual fallback; fast resubmit stalling | `packages/shared/test/shared.test.ts` (`EVALUATING -> ACTIVE`); concurrent resume/evaluation interleaving integration test pending | **Partial** |
+| **AC-04** Immediate Binding Revocation & Object-Level Auth | `RESET_CANDIDATE_BINDING` clears binding hash, pushes ephemeral `BINDING_RESET`, and cross-pod SSE verifies hash every 2s; all session routes enforce assigned-interviewer/admin ownership and private note author filtering | Old browser reusing binding; new browser self-disconnecting on replay; cross-interviewer read/control/export | `apps/web/e2e/full-interview-loop.spec.ts` (unauthorized browser binding block + cross-interviewer `403` isolation); reset-and-rebind stream integration test pending | **Partial** |
+| **AC-05** AI Concurrency Mutex, Joint Budget, Stream Errors & Error Redaction | `tryAcquireInFlightSlot()` + cross-pod DB `claimChatTurnLease()` (renewed every 30s); pre-validated `1.5x` conservative input estimate + output clamping before persisting user message/consuming review notes; `fullStream` error propagation + `AbortSignal.timeout(90_000)`; `?replay=1` reconnect; `redactDiagnosticSecrets()` | Concurrent double-send bypassing lock; upstream 401/429 hanging stream; `NaN` token usage; single-turn budget overrun; API key leaking into diagnostics | `apps/web/test/security-dto.test.ts` (sync mutex) + `packages/ai/test/ai.test.ts` (HTTP 401 `fullStream` rejection, `safeTokenCount`, redaction); live multi-provider streaming reconnect & billing boundary tests pending | **Partial** |
+| **AC-06** Exact Single-Test Execution & Official Test Integrity | Full test IDs passed from UI; Python `python3 -I` isolated stdlib + explicit manifest-listed test loading + `subTest` failure tracking + injective `ais-u:` wire IDs; Node per-entry-file execution (authoritative entry-file attribution for helper-registered tests) + native case-sensitive anchored regex + exact top-level (`nesting === 0`) validation + explicit ambiguity `ERROR` on duplicate top-level or nested same-name collisions + missing-file `ERROR`; Go candidate `*_test.go` stripping + allowlisted package-qualified selection + segment-anchored regex + leaf subtest counting; zero-match returns `ERROR` | `test_add` running `test_add_many`; candidate `test_pad.py` padding or `json.py` shadowing; failing Python `subTest` marked pass; Python surrogate/astral collisions and shorthand-shaped custom IDs; TS zero-match, empty qualified filter, helper-registered tests, CJS, `.only`/`.todo`, callback `(t, done)`, async suite, nested & duplicate top-level ambiguity, test named after its file, punctuation names, and missing manifest file; Go stdlib package bypass & fixed parent subtest rerun; filter injection | `packages/sandbox/test/sandbox.test.ts` + live `npm run exercises:validate` on both local-fallback and Docker (`python:3.12-alpine`, `node:22-alpine`, `golang:1.23-alpine`) + live 3-language single-test reruns on `kind`/Cilium K8s Pods ([05-verification-report.md](./05-verification-report.md) §3) | **Verified** |
+| **AC-07** Mandatory Isolation, Cleanup & Fail-Closed | Production defaults to isolated K8s Pod or Docker (Fail-Closed); `SANDBOX_REQUIRE_ISOLATION=true` / `SANDBOX_REQUIRE_DOCKER=true` blocks local fallback unconditionally; timeout cleans up containers/Pods; exit `137 -> TIMEOUT`, infra errors (`125-127`, K8s `Pending`/Unschedulable/`ImagePullBackOff`/`503`/`404`/log error) -> `UNAVAILABLE` | Silent downgrade to host execution; runaway container leak; infrastructure failure graded as candidate failure; egress escape from `ais-sandbox`; privileged Pod admission | `packages/sandbox/test/sandbox.test.ts` + `k8s-executor.test.ts` + live Docker (`--network=none`, OOM `137`) + live `kind`/Cilium eBPF (`sandbox-deny-all` blocking internet/PG/App/apiserver/DNS, `restricted` PSS rejection, OOM `137`, zero leaked Pods/ConfigMaps, `ais-sandbox-gc` CronJob); cloud metadata `169.254.169.254` & Docker Compose sibling-mount smoke pending in cloud staging | **Partial** |
+| **AC-08** Evidence Gate, Manual Fallback & Decision Lock | `verifyEvidenceRefs()` checks frozen snapshot line bounds and requires >= 1 concrete `run:`/`chat:`/`file:` citation; `insufficientEvidence` sets `aiWeightedScore = null`; `decision/route.ts` requires `expectedEvaluationEpoch` (`400`/`409`), atomically locks `DECIDED`, and supports `EVALUATION_FAILED` manual completion | Hallucinated `file:L999` or bare `metric:` passing scoring; mutating locked decision | `packages/ai/test/ai.test.ts` + `packages/shared/test/shared.test.ts` + E2E clickable evidence jump & decision lock; concurrent post-lock rejection test pending | **Partial** |
+| **AC-09** Offline Branded Review Packet | Full `escapeHtml()` + strict CSP; renders full rubric (`Revealed Phases`, `N/A (Phase Unrevealed)`, `Insufficient evidence`, manual overrides); uploaded logos embed as Data URIs and remote URLs fall back to monogram on `onerror` | `<script>` XSS in candidate code or chat; misleading scores for manual/unrevealed dimensions | `apps/web/test/security-dto.test.ts` (XSS escape, CSP, unrevealed & insufficient-evidence rendering) + E2E export checks; offline browser visual smoke test pending | **Partial** |
+| **AC-10** Phase-Scoped Fairness Renormalization | `RubricSchema` enforces >= 1 base dimension; `filterApplicableByPhases()` and `getApplicableRubric()` exclude unrevealed hidden tests and dimensions (never falling back to unrevealed tests); analytics aggregates `hiddenPassedSum / hiddenTotalSum` | Unrevealed 30% phase lowering score or polluting hidden test denominator | `packages/shared/test/shared.test.ts` (base-dimension check, 70% renormalization, phase filter); end-to-end skipped-phase evaluation test pending | **Partial** |
+| **AC-11** Multi-User Concurrent Multi-Session & K8s Multi-Replica Isolation | `/api/admin/users` team management with row-locked last-admin serialization, audit-record protection, and password-reset cookie revocation; atomic DB leases with renewal + 30s periodic recovery; strictly DB-ordered SSE cursors; `k8s-executor.ts` independent Pod name + PAX tar + head/tail log preservation + `ais-sandbox` Deny-All `NetworkPolicy` & GC `CronJob` | Cross-interviewer access; cross-pod SSE event skip; crashed evaluation stuck in `EVALUATING`; K8s infra error graded as candidate fail; long tar filename truncation; empty Markdown heading hang | `packages/sandbox/test/k8s-executor.test.ts` (12 tests) + `apps/web/test/security-dto.test.ts` + E2E Test 4 + live 2-replica `kind`/Cilium + PostgreSQL 16 rollout & browser smoke ([05-verification-report.md](./05-verification-report.md) §3); multi-node cloud cluster & 20-concurrent load baseline pending | **Partial** |
+
+---
+
+## 3. Candid Residual Risks & Compensating Controls
+
+| Residual Risk | Impact Scope | Compensating Controls & Evolution Path |
+| :--- | :--- | :--- |
+| **CI unit/E2E tests run locally on SQLite, while live infrastructure verification ran on single-node `kind` + Cilium** | Multi-node cloud Kubernetes scheduling/autoscaling, cloud metadata `169.254.169.254` blocking, Docker Compose sibling-container smoke, and 20-concurrent-session load latency are not covered by a single-node local `kind` cluster | Complete the remaining staging/cloud gates in [04-implementation-plan.md](./04-implementation-plan.md) §4.2 on the target cloud cluster before production cutover |
+| **In-sandbox active runner tampering** | Per-run random `runNonce` (decoupled from Pod hostname) stops hardcoded output spoofing, but candidate code sharing the sandbox filesystem with `_ais_runner.*` could theoretically inspect or monkey-patch the runner | Interviewer inspection of submitted code and unified diffs serves as a compensating control; for high-adversarial unproctored screening, move assertion evaluation outside the candidate container |
+| **In-flight AI stream delta buffering on Pod termination & rough pre-call token estimates** | Reloads hitting another healthy replica wait on DB for the committed `ASSISTANT` reply (and commit-time `aiTurnsUsed` guarantees a crashed owning Pod never loses a turn), though live token-by-token mid-stream deltas are buffered in the owning replica's memory; character-based pre-call input estimation (`1.5x` safety margin) may differ slightly from exact provider tokenizers | Committed files and prior messages remain intact in DB; expired chat leases automatically release after 120s without deducting a turn; turn cap + cumulative token cap jointly bound cost |
+| **Prompt injection cannot be mathematically eliminated** | `<untrusted_*>` delimiters, stripping neutral telemetry, and zero evaluator tools substantially reduce risk but cannot offer a formal proof | Deterministic test outcomes, snapshot-bound evidence gates, and mandatory human final decision signing protect hiring integrity |
+| **Offline HTML inline script CSP** | Single-file offline tab switching requires `script-src 'unsafe-inline'`; XSS protection depends on complete `escapeHtml()` coverage | Enforced by automated XSS tests in `security-dto.test.ts`; raw unescaped string interpolation is strictly prohibited |
+
+---
+
+## 4. Audit Verdict
+- **Overall Status**: **PASS WITH DOCUMENTED PARTIAL CHECKS & RESIDUAL RISKS**
+- Local automated suites plus live Docker, PostgreSQL 16, and single-node `kind` + Cilium eBPF cluster runs verify core domain invariants, adversarial sandbox & AI regressions, real 3-language container/Pod execution, Cilium `NetworkPolicy` egress blocking, `restricted` PSS, RBAC, GC `CronJob`, and multi-user E2E flows. Remaining cloud-staging multi-node, Docker Compose sibling-mount, offline-browser, concurrency-stress, and 20-concurrent load gates are explicitly tracked as `Partial` above and in [04-implementation-plan.md](./04-implementation-plan.md) §4.2.

@@ -27,7 +27,7 @@ interface AnalyticsPayload {
     difficulty: string;
     sessionCount: number;
     avgScore: number;
-    avgHiddenPassRatePct: number;
+    avgHiddenPassRatePct: number | null;
     avgDurationSec: number;
   }>;
   byModel: Array<{
@@ -44,8 +44,10 @@ interface AnalyticsPayload {
     name: string;
     sessionCount: number;
     decidedCount: number;
+    decisionCounts: Record<string, number>;
     hireRatePct: number;
     avgFinalScore: number | null;
+    avgHumanAiDelta: number | null;
   }>;
   runtimeCapabilities: Record<string, { available: boolean; detail: string }>;
 }
@@ -233,7 +235,9 @@ export function AdminAnalyticsView() {
                   <td className="py-3 px-4 font-mono uppercase text-[11px]">{p.language}</td>
                   <td className="py-3 px-4 tabular-nums">{p.sessionCount}</td>
                   <td className="py-3 px-4 tabular-nums font-semibold">{p.avgScore} / 100</td>
-                  <td className="py-3 px-4 tabular-nums">{p.avgHiddenPassRatePct}%</td>
+                  <td className="py-3 px-4 tabular-nums">
+                    {p.avgHiddenPassRatePct !== null ? `${p.avgHiddenPassRatePct}%` : "N/A"}
+                  </td>
                   <td className="py-3 px-4 tabular-nums">{p.avgDurationSec}s</td>
                 </tr>
               ))
@@ -285,22 +289,48 @@ export function AdminAnalyticsView() {
                 <th className="py-2.5 px-4">Interviewer</th>
                 <th className="py-2.5 px-4">Sessions</th>
                 <th className="py-2.5 px-4">Decided</th>
+                <th className="py-2.5 px-4">Decision Breakdown</th>
                 <th className="py-2.5 px-4">Hire Rate</th>
                 <th className="py-2.5 px-4">Avg Score</th>
+                <th className="py-2.5 px-4">Avg Delta</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {data.byInterviewer.map((i) => (
-                <tr key={i.interviewerId}>
-                  <td className="py-3 px-4 font-medium text-slate-900">{i.name}</td>
-                  <td className="py-3 px-4 tabular-nums">{i.sessionCount}</td>
-                  <td className="py-3 px-4 tabular-nums">{i.decidedCount}</td>
-                  <td className="py-3 px-4 tabular-nums">{i.hireRatePct}%</td>
-                  <td className="py-3 px-4 tabular-nums">
-                    {i.avgFinalScore !== null ? `${i.avgFinalScore} / 100` : "—"}
-                  </td>
-                </tr>
-              ))}
+              {data.byInterviewer.map((i) => {
+                const entries = Object.entries(i.decisionCounts || {}).filter(([, count]) => count > 0);
+                return (
+                  <tr key={i.interviewerId}>
+                    <td className="py-3 px-4 font-medium text-slate-900">{i.name}</td>
+                    <td className="py-3 px-4 tabular-nums">{i.sessionCount}</td>
+                    <td className="py-3 px-4 tabular-nums">{i.decidedCount}</td>
+                    <td className="py-3 px-4">
+                      {entries.length === 0 ? (
+                        <span className="text-slate-400">—</span>
+                      ) : (
+                        <div className="flex flex-wrap gap-1">
+                          {entries.map(([dec, cnt]) => (
+                            <span
+                              key={dec}
+                              className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-medium tabular-nums"
+                            >
+                              {dec.replace(/_/g, " ")}: {cnt}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 tabular-nums">{i.hireRatePct}%</td>
+                    <td className="py-3 px-4 tabular-nums">
+                      {i.avgFinalScore !== null ? `${i.avgFinalScore} / 100` : "—"}
+                    </td>
+                    <td className="py-3 px-4 tabular-nums">
+                      {i.avgHumanAiDelta !== null
+                        ? `${i.avgHumanAiDelta > 0 ? "+" : ""}${i.avgHumanAiDelta}`
+                        : "—"}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

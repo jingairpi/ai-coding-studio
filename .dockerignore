@@ -1,0 +1,12 @@
+node_modules
+.git
+.next
+docs/demo
+apps/web/.next
+apps/web/prisma/*.db
+apps/web/prisma/*.db-wal
+apps/web/prisma/*.db-shm
+apps/web/playwright-report
+apps/web/test-results
+.env
+apps/web/.env

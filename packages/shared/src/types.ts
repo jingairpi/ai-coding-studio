@@ -76,6 +76,7 @@ export const CodeFileSchema = z.object({
   path: z.string().min(1).max(200),
   content: z.string(),
   readOnly: z.boolean().default(false),
+  phaseId: z.string().min(1).max(64).optional(),
 });
 export type CodeFile = z.infer<typeof CodeFileSchema>;
 
@@ -84,6 +85,7 @@ export const RubricDimensionSchema = z.object({
   name: z.string().min(1).max(120),
   description: z.string().min(1).max(500),
   weight: z.number().positive().max(100),
+  phaseId: z.string().min(1).max(64).optional(),
   anchors: z.object({
     "1": z.string().min(1),
     "2": z.string().min(1),
@@ -106,14 +108,33 @@ export const RubricSchema = z
   .refine(
     (dims) => new Set(dims.map((d) => d.key)).size === dims.length,
     { message: "Rubric dimension keys must be unique" }
+  )
+  .refine(
+    (dims) => dims.some((d) => !d.phaseId),
+    { message: "Rubric must include at least one base dimension without phaseId" }
   );
 export type Rubric = z.infer<typeof RubricSchema>;
+
+export const FrozenModelConfigSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  provider: ModelProviderSchema,
+  modelId: z.string(),
+  baseUrl: z.string().nullable().optional(),
+  temperature: z.number(),
+  maxOutputTokens: z.number().int(),
+  inputCostPer1k: z.number(),
+  outputCostPer1k: z.number(),
+});
+export type FrozenModelConfig = z.infer<typeof FrozenModelConfigSchema>;
 
 export const AiPolicySnapshotSchema = z.object({
   systemPrompt: z.string().min(1),
   maxTurns: z.number().int().min(1).max(200),
   maxTokens: z.number().int().min(500).max(500000),
   allowFileContext: z.boolean().default(true),
+  codingModel: FrozenModelConfigSchema.optional(),
+  evaluatorModel: FrozenModelConfigSchema.optional(),
 });
 export type AiPolicySnapshot = z.infer<typeof AiPolicySnapshotSchema>;
 
@@ -162,6 +183,9 @@ export const DeterministicMetricsSchema = z.object({
   visiblePassed: z.number().int().min(0),
   visibleTotal: z.number().int().min(0),
   visiblePassRate: z.number().min(0).max(1),
+  visibleStatus: z.string().optional(),
+  hiddenApplicable: z.boolean().optional(),
+  hiddenStatus: z.string().optional(),
   hiddenPassed: z.number().int().min(0),
   hiddenTotal: z.number().int().min(0),
   hiddenPassRate: z.number().min(0).max(1),
@@ -184,12 +208,17 @@ export const DeterministicMetricsSchema = z.object({
 });
 export type DeterministicMetrics = z.infer<typeof DeterministicMetricsSchema>;
 
-export const AiDimensionScoreSchema = z.object({
-  dimensionKey: z.string().min(1),
-  score: z.number().min(1).max(4),
-  rationale: z.string().min(1),
-  evidenceRefs: z.array(z.string().min(1)).min(1),
-});
+export const AiDimensionScoreSchema = z
+  .object({
+    dimensionKey: z.string().min(1),
+    score: z.number().int().min(1).max(4),
+    rationale: z.string().min(1),
+    evidenceRefs: z.array(z.string().min(1)),
+    insufficientEvidence: z.boolean().optional(),
+  })
+  .refine((d) => d.evidenceRefs.length >= 1 || d.insufficientEvidence === true, {
+    message: "Dimension must include at least one verified evidenceRef or set insufficientEvidence=true",
+  });
 export type AiDimensionScore = z.infer<typeof AiDimensionScoreSchema>;
 
 export const AiEvaluationOutputSchema = z.object({
@@ -203,7 +232,7 @@ export type AiEvaluationOutput = z.infer<typeof AiEvaluationOutputSchema>;
 
 export const InterviewerOverrideSchema = z.object({
   dimensionKey: z.string().min(1),
-  score: z.number().min(1).max(4),
+  score: z.number().int().min(1).max(4),
   note: z.string().optional(),
 });
 export type InterviewerOverride = z.infer<typeof InterviewerOverrideSchema>;
@@ -231,27 +260,6 @@ export const CreateModelProfileSchema = z.object({
   enabled: z.boolean().default(true),
 });
 
-export const CreateProblemSchema = z.object({
-  slug: z.string().min(2).max(80).regex(/^[a-z0-9-]+$/),
-  title: z.string().min(3).max(160),
-  descriptionMd: z.string().min(10),
-  assistantContext: z.string().max(4000).default(""),
-  language: LanguageSchema,
-  difficulty: DifficultySchema.default("MEDIUM"),
-  defaultDurationMin: z.number().int().min(5).max(180).default(45),
-  starterFiles: z.array(CodeFileSchema).min(1),
-  visibleTests: z.array(CodeFileSchema).min(1),
-  hiddenTests: z.array(CodeFileSchema).min(1),
-  hiddenPhases: z.array(HiddenPhaseSchema).default([]),
-  rubric: RubricSchema,
-  defaultCodingModelId: z.string().optional().nullable(),
-  defaultSystemPrompt: z.string().min(10).default(
-    "You are an AI pair-programming assistant in a technical coding interview. Help the candidate thoughtfully, explain trade-offs clearly, and format suggested code inside fenced code blocks."
-  ),
-  defaultMaxAiTurns: z.number().int().min(1).max(200).default(20),
-  defaultMaxAiTokens: z.number().int().min(1000).max(500000).default(40000),
-});
-
 export const CreateSessionSchema = z.object({
   candidateName: z.string().min(1).max(120),
   candidateEmail: z.string().email(),
@@ -265,10 +273,17 @@ export const CreateSessionSchema = z.object({
 });
 
 export const SubmitDecisionSchema = z.object({
-  overrides: z.array(InterviewerOverrideSchema).default([]),
-  interviewerSummary: z.string().min(1).max(4000),
+  overrides: z
+    .array(InterviewerOverrideSchema)
+    .default([])
+    .refine(
+      (list) => new Set(list.map((o) => o.dimensionKey)).size === list.length,
+      { message: "Duplicate dimensionKey in overrides is not allowed" }
+    ),
+  interviewerSummary: z.string().trim().min(1).max(4000),
   decision: HiringDecisionSchema,
-  decisionRationale: z.string().min(1).max(4000),
+  decisionRationale: z.string().trim().min(1).max(4000),
+  expectedEvaluationEpoch: z.number().int().min(0).optional(),
 });
 
 export function parseJsonWithSchema<S extends z.ZodTypeAny>(raw: string, schema: S): z.output<S> {

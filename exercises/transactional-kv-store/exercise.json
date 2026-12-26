@@ -1,0 +1,20 @@
+{
+  "slug": "transactional-kv-store",
+  "title": "Transactional In-Memory KV Store (Python)",
+  "language": "python",
+  "difficulty": "MEDIUM",
+  "defaultDurationMin": 40,
+  "tags": ["python", "transactions", "data-structures"],
+  "assistantContext": "A compact Python transactional KV store (kv_store.py) supporting nested begin/commit/rollback transactions. Tests run with stdlib unittest.",
+  "readOnlyFiles": ["README.md"],
+  "defaultMaxAiTurns": 20,
+  "defaultMaxAiTokens": 40000,
+  "rubricRef": "backend-systems",
+  "hiddenPhases": [
+    {
+      "id": "phase-2-ttl",
+      "title": "Phase 2: Transaction-Safe Key Expiration",
+      "files": ["phases/phase-2-ttl.md"]
+    }
+  ]
+}

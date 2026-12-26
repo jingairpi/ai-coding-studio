@@ -1,5 +1,10 @@
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { MarkdownContent } from "../src/components/MarkdownContent.tsx";
+import { formatPacketAsHtml } from "../src/lib/export.ts";
 import { serializeModelProfile, toCandidateSessionDTO } from "../src/lib/session-service.ts";
+import { releaseInFlightSlot, tryAcquireInFlightSlot } from "../src/lib/turn-store.ts";
 import { encryptSecret } from "@ais/ai";
 
 describe("apps/web — zero-leakage security DTO projections", () => {
@@ -43,7 +48,12 @@ describe("apps/web — zero-leakage security DTO projections", () => {
         candidateName: "Grace Hopper",
         candidateEmail: "grace@example.com",
         candidateBindingHash: "bind",
+        consentAcceptedAt: now,
         status: "ACTIVE",
+        evaluationEpoch: 0,
+        evaluationLeaseUntil: null,
+        activeChatTurnToken: null,
+        activeChatTurnExpiresAt: null,
         problemId: "p1",
         interviewerId: "u1",
         codingModelId: "m1",
@@ -90,7 +100,6 @@ describe("apps/web — zero-leakage security DTO projections", () => {
         candidateActiveFile: "app.py",
         candidateLastSeenAt: now,
         endedByInterviewer: false,
-        preEndStatus: null,
         pendingAiReviewNote: null,
         durationSec: 2700,
         extraTimeSec: 0,
@@ -122,6 +131,7 @@ describe("apps/web — zero-leakage security DTO projections", () => {
           id: "r1",
           sessionId: "s1",
           seq: 2,
+          evaluationEpoch: 0,
           kind: "HIDDEN_EVAL",
           language: "python",
           sandboxMode: "LOCAL_FALLBACK",
@@ -147,5 +157,138 @@ describe("apps/web — zero-leakage security DTO projections", () => {
     expect(serialized).not.toContain("SECRET_PHASE_2_BODY");
     expect(serialized).not.toContain("INTERNAL_ASSISTANT_CONTEXT");
     expect(dto.visibleRuns).toHaveLength(0);
+  });
+
+  it("enforces synchronous single-in-flight AI turn mutex per session", () => {
+    const lock1 = tryAcquireInFlightSlot("sess-mutex-test");
+    expect(lock1).toBeTruthy();
+    const lock2 = tryAcquireInFlightSlot("sess-mutex-test");
+    expect(lock2).toBeNull();
+    releaseInFlightSlot("sess-mutex-test", lock1!);
+    const lock3 = tryAcquireInFlightSlot("sess-mutex-test");
+    expect(lock3).toBeTruthy();
+    releaseInFlightSlot("sess-mutex-test", lock3!);
+  });
+
+  it("escapes untrusted HTML payloads and includes CSP in offline viewer export", () => {
+    const html = formatPacketAsHtml(
+      {
+        exportedAt: new Date().toISOString(),
+        session: {
+          id: "s1",
+          status: "DECIDED",
+          candidateName: '<script>alert("xss")</script>',
+          candidateEmail: "a@b.com",
+          interviewer: { id: "u1", name: "Staff", email: "s@b.com" },
+          codingModel: { id: "m1", name: "Mock", provider: "MOCK", modelId: "mock" },
+          evaluatorModel: { id: "m1", name: "Mock", provider: "MOCK", modelId: "mock" },
+          startedAt: null,
+          submittedAt: null,
+          aiTurnsUsed: 1,
+          aiTokensUsed: 100,
+          estimatedCodingCostUsd: 0,
+        },
+        problem: { title: "Demo", language: "python", difficulty: "MEDIUM", version: 1 },
+        revealedPhaseIds: [],
+        rubric: [
+          {
+            key: "base",
+            name: "Base",
+            description: "Base",
+            weight: 70,
+            anchors: { "1": "a", "2": "b", "3": "c", "4": "d" },
+          },
+          {
+            key: "p2",
+            name: "Phase 2",
+            description: "Hidden",
+            weight: 30,
+            phaseId: "phase-2",
+            anchors: { "1": "a", "2": "b", "3": "c", "4": "d" },
+          },
+        ],
+        evaluation: {
+          status: "COMPLETED",
+          aiWeightedScore: null,
+          finalWeightedScore: 66.7,
+          humanAiDelta: null,
+          decision: "HIRE",
+          decisionRationale: "Solid manual review",
+          decidedBy: "Staff",
+          decidedAt: new Date().toISOString(),
+          aiSummary: "Partial AI evidence",
+          aiStrengths: [],
+          aiRisks: [],
+          openQuestionsForDebrief: [],
+          interviewerSummary: "Manual override applied",
+          metrics: null,
+          aiDimensions: [
+            {
+              dimensionKey: "base",
+              score: 4,
+              rationale: "No concrete citation",
+              evidenceRefs: [],
+              insufficientEvidence: true,
+            },
+          ],
+          interviewerOverrides: [{ dimensionKey: "base", score: 3, note: "Verified manually" }],
+        },
+        interviewerNotes: [],
+        runs: [],
+        aiTranscript: [
+          {
+            id: "c1",
+            role: "USER",
+            planMode: false,
+            content: '<img src=x onerror="alert(1)">',
+            appliedCount: 0,
+            hunksKept: 0,
+            hunksUndone: 0,
+            tokens: 10,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+        finalFiles: [{ path: "app.py", content: 'print("</script><script>alert(2)</script>")' }],
+        snapshotCount: 1,
+        timelineCount: 1,
+      },
+      {
+        appName: "Acme Hire",
+        tagline: "Tech",
+        logoUrl: "https://example.com/logo.png",
+        primaryColor: "#4f46e5",
+        accentColor: "#059669",
+        surfaceColor: "#f8fafc",
+        ideSurfaceColor: "#0f172a",
+      }
+    );
+
+    expect(html).toContain("Content-Security-Policy");
+    expect(html).toContain("Revealed Phases: Base problem only");
+    expect(html).toContain("Insufficient evidence");
+    expect(html).toContain("N/A (Phase Unrevealed)");
+    expect(html).toContain("Final: <b>3/4</b>");
+    expect(html).not.toContain('<script>alert("xss")</script>');
+    expect(html).not.toContain('<img src=x onerror="alert(1)">');
+    expect(html).toContain("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;");
+  });
+
+  it("renders MarkdownContent safely without hanging on empty headings (# ) or injecting raw HTML", () => {
+    const md = [
+      "# ",
+      "## ",
+      "### Valid Heading",
+      "Paragraph with **bold**, `code`, and <script>alert(1)</script>.",
+      "| Col A | Col B |",
+      "| --- | --- |",
+      "| 1 | 2 |",
+    ].join("\n");
+    const rendered = renderToStaticMarkup(
+      React.createElement(MarkdownContent, { content: md, variant: "dark" })
+    );
+    expect(rendered).toContain("Valid Heading");
+    expect(rendered).toContain(">bold</strong>");
+    expect(rendered).not.toContain("<script>alert(1)</script>");
+    expect(rendered).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
   });
 });

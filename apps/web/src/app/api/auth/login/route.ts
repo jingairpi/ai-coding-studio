@@ -18,7 +18,11 @@ export async function POST(req: Request) {
     if (!user || !verifyPassword(body.password, user.passwordHash)) {
       return Response.json({ error: "Invalid email or password" }, { status: 401 });
     }
-    await setStaffCookie({ id: user.id, role: user.role as UserRole });
+    await setStaffCookie({
+      id: user.id,
+      role: user.role as UserRole,
+      passwordHash: user.passwordHash,
+    });
     return Response.json({
       user: {
         id: user.id,

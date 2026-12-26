@@ -3,7 +3,12 @@
 import dynamic from "next/dynamic";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, RotateCcw } from "lucide-react";
-import { computeLineDiffHunks, revertDiffHunk, type DiffHunk } from "@ais/shared";
+import {
+  applyDiffHunk,
+  computeLineDiffHunks,
+  revertDiffHunk,
+  type DiffHunk,
+} from "@ais/shared";
 
 const MonacoEditor = dynamic(() => import("@monaco-editor/react"), {
   ssr: false,
@@ -12,12 +17,14 @@ const MonacoEditor = dynamic(() => import("@monaco-editor/react"), {
 interface CodeEditorProps {
   value: string;
   language: string;
+  filePath?: string;
   readOnly?: boolean;
   diffBaseline?: string | null;
+  highlightLine?: number | null;
   onChange?: (val: string) => void;
   onSelectionChange?: (selectedText: string) => void;
   onLargePaste?: (charCount: number) => void;
-  onKeepHunk?: (hunkId: string) => void;
+  onKeepHunk?: (hunkId: string, nextBaseline: string) => void;
   onUndoHunk?: (nextContent: string, hunkId: string) => void;
   onKeepAllHunks?: (count: number) => void;
   onUndoAllHunks?: (restoredBaseline: string, count: number) => void;
@@ -28,15 +35,17 @@ function mapLanguage(lang: string): string {
   if (lang === "python") return "python";
   if (lang === "typescript") return "typescript";
   if (lang === "go") return "go";
-  if (lang.endsWith(".md")) return "markdown";
+  if (lang === "markdown" || lang.endsWith(".md")) return "markdown";
   return "plaintext";
 }
 
 export function CodeEditor({
   value,
   language,
+  filePath,
   readOnly = false,
   diffBaseline = null,
+  highlightLine = null,
   onChange,
   onSelectionChange,
   onLargePaste,
@@ -55,6 +64,7 @@ export function CodeEditor({
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const monacoRef = useRef<any>(null);
   const decorationsRef = useRef<string[]>([]);
+  const highlightDecorationsRef = useRef<string[]>([]);
   const viewZonesRef = useRef<string[]>([]);
   const suppressChangeRef = useRef(false);
 
@@ -149,9 +159,39 @@ export function CodeEditor({
     });
   }, [activeHunks, plainMode]);
 
+  // Scroll & spotlight an evidence citation line when requested by Interviewer Console
+  useEffect(() => {
+    const editor = editorRef.current;
+    const monaco = monacoRef.current;
+    if (!editor || !monaco || plainMode) return;
+    if (!highlightLine || highlightLine < 1) {
+      highlightDecorationsRef.current = editor.deltaDecorations(
+        highlightDecorationsRef.current,
+        []
+      );
+      return;
+    }
+    const model = editor.getModel();
+    const maxLine = model ? model.getLineCount() : highlightLine;
+    const targetLine = Math.min(highlightLine, Math.max(1, maxLine));
+    editor.revealLineInCenter(targetLine);
+    highlightDecorationsRef.current = editor.deltaDecorations(highlightDecorationsRef.current, [
+      {
+        range: new monaco.Range(targetLine, 1, targetLine, 1),
+        options: {
+          isWholeLine: true,
+          className: "ais-evidence-highlight-line",
+        },
+      },
+    ]);
+  }, [highlightLine, value, plainMode, monacoReady]);
+
   function handleKeepSingle(hunk: DiffHunk) {
-    setKeptHunkIds((prev) => new Set(prev).add(hunk.id));
-    onKeepHunk?.(hunk.id);
+    if (diffBaseline === null) return;
+    const rawIndex = allHunks.findIndex((h) => h.id === hunk.id);
+    if (rawIndex < 0) return;
+    const nextBaseline = applyDiffHunk(diffBaseline, value, rawIndex);
+    onKeepHunk?.(hunk.id, nextBaseline);
   }
 
   function handleUndoSingle(hunk: DiffHunk) {
@@ -165,12 +205,13 @@ export function CodeEditor({
   function handleKeepAll() {
     const count = activeHunks.length;
     if (count === 0) return;
-    setKeptHunkIds(new Set(allHunks.map((h) => h.id)));
     onKeepAllHunks?.(count);
   }
 
   function handleUndoAll() {
     if (diffBaseline === null || activeHunks.length === 0) return;
+    // Because Keep advances diffBaseline immediately, restoring diffBaseline
+    // reverts ONLY unresolved hunks while preserving every previously-Kept hunk.
     onUndoAllHunks?.(diffBaseline, activeHunks.length);
   }
 
@@ -275,6 +316,7 @@ export function CodeEditor({
       <div className="flex-1 min-h-0">
         <MonacoEditor
           height="100%"
+          path={filePath}
           language={mapLanguage(language)}
           theme="vs-dark"
           defaultValue={value}

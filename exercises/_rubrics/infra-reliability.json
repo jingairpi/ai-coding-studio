@@ -1,0 +1,55 @@
+{
+  "id": "infra-reliability",
+  "name": "Infrastructure, Reliability & Control Planes",
+  "description": "Rubric tailored for distributed systems, health controllers, schedulers, and reliability engineering problems.",
+  "dimensions": [
+    {
+      "key": "correctness",
+      "name": "State Transitions & Correctness",
+      "description": "Accurately implements control-loop rules, quorum/capacity invariants, and idempotent state updates.",
+      "weight": 35,
+      "anchors": {
+        "1": "Breaks core control-loop invariants or produces invalid state transitions.",
+        "2": "Handles nominal transitions but misses tie-breaking, quorum limits, or recovery paths.",
+        "3": "Correctly implements core and hidden transitions with minor edge-case omissions.",
+        "4": "Passes all visible and hidden scenarios with deterministic, idempotent, and audit-safe transitions."
+      }
+    },
+    {
+      "key": "resilience",
+      "name": "Failure Modes & Blast-Radius Safety",
+      "description": "Prevents cascading failures, enforces safety budgets, and handles flapping, preemption, or partial faults cleanly.",
+      "weight": 25,
+      "anchors": {
+        "1": "Ignores failure budgets, drains unsafely, or allows unbounded cascading actions.",
+        "2": "Enforces basic limits but misses interaction between concurrent faults or recovery flaps.",
+        "3": "Safely enforces blast-radius limits and handles common fault modes cleanly.",
+        "4": "Anticipates subtle fault interactions, enforces strict safety invariants, and keeps recovery paths clean."
+      }
+    },
+    {
+      "key": "verification",
+      "name": "Testing & Fault-Scenario Verification",
+      "description": "Validates normal and adversarial fault timelines systematically before submission.",
+      "weight": 20,
+      "anchors": {
+        "1": "Little or no verification against test feedback.",
+        "2": "Relies purely on surface visible tests without reasoning about failure sequences.",
+        "3": "Runs tests iteratively and diagnoses root causes cleanly.",
+        "4": "Systematically validates fault timelines, edge conditions, and regressions across all modules."
+      }
+    },
+    {
+      "key": "ai_collaboration",
+      "name": "AI Collaboration & Verification Discipline",
+      "description": "Uses AI effectively to explore invariants and draft code while critically auditing every generated change.",
+      "weight": 20,
+      "anchors": {
+        "1": "Uncritically accepts AI code that violates safety invariants.",
+        "2": "Prompts broadly and applies generated edits with minimal verification.",
+        "3": "Guides AI with clear constraints and verifies or adapts generated code against tests.",
+        "4": "Pairs purposefully with AI—validating edge cases, rejecting unsafe hunks, and preserving clean architecture."
+      }
+    }
+  ]
+}

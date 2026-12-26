@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ai-coding-studio
+  labels:
+    app.kubernetes.io/part-of: ai-coding-studio
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ais-sandbox
+  labels:
+    app.kubernetes.io/part-of: ai-coding-studio
+    # Enforce Kubernetes Restricted Pod Security Standards on untrusted candidate code Pods
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

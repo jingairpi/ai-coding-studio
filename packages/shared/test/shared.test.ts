@@ -1,18 +1,32 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
+// @ts-expect-error Pure-Node ESM loader validated for strict parity with ExercisePackageSchema
+import { canonicalizeExerciseForHash as loaderCanonicalizeExerciseForHash, loadExerciseFromFolder, loadRubricTemplates, sanitizeWorkspacePath as loaderSanitizeWorkspacePath, validateNormalizedExercise } from "../../../scripts/exercise-loader.mjs";
 import {
+  applyDiffHunk,
   assertCandidateCanWritePath,
   assertValidSessionTransition,
   BrandConfigSchema,
   canTransitionSessionStatus,
+  canonicalizeExerciseForHash,
+  computeAiWeightedScore,
   computeFinalScoreWithOverrides,
   computeLineDiffHunks,
   computeWeightedScore,
   computeWorkspaceDiff,
+  filterApplicableByPhases,
+  getApplicableRubric,
+  getProtectedUnrevealedPhaseFiles,
   isSessionExpired,
+  normalizeAndValidateExercise,
+  resolveRubricFromTemplate,
   revertDiffHunk,
   RubricSchema,
   sanitizeTestNameFilter,
   sanitizeWorkspacePath,
+  SubmitDecisionSchema,
   validateLogoUrl,
 } from "../src/index.ts";
 
@@ -77,6 +91,20 @@ describe("packages/shared — rubric weighted scoring", () => {
         },
       ])
     ).toThrow();
+
+    // Reject rubrics with zero base dimensions (all tied to hidden phases)
+    expect(() =>
+      RubricSchema.parse([
+        {
+          key: "p2_only",
+          name: "Phase 2 Only",
+          description: "Desc",
+          weight: 100,
+          phaseId: "phase-2",
+          anchors: { "1": "a", "2": "b", "3": "c", "4": "d" },
+        },
+      ])
+    ).toThrow(/base dimension/);
   });
 
   it("computes 0..100 weighted scores and human-AI deltas deterministically", () => {
@@ -118,6 +146,64 @@ describe("packages/shared — rubric weighted scoring", () => {
     expect(res.finalWeightedScore).toBe(76.7);
     expect(res.humanAiDelta).toBe(20);
   });
+
+  it("excludes unrevealed phase tests/dimensions and renormalizes weights fairly", () => {
+    const phasedRubric = RubricSchema.parse([
+      {
+        key: "base_correctness",
+        name: "Base Correctness",
+        description: "Base tasks",
+        weight: 70,
+        anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+      },
+      {
+        key: "phase2_ext",
+        name: "Phase 2 Extension",
+        description: "Follow-up phase",
+        weight: 30,
+        phaseId: "phase-2",
+        anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+      },
+    ]);
+
+    const phasedTests = [
+      { path: "tests/test_base.py", content: "", readOnly: true },
+      { path: "tests/test_phase2.py", content: "", readOnly: true, phaseId: "phase-2" },
+    ];
+
+    expect(filterApplicableByPhases(phasedTests, [])).toHaveLength(1);
+    expect(filterApplicableByPhases(phasedTests, ["phase-2"])).toHaveLength(2);
+
+    const applicableUnrevealed = getApplicableRubric(phasedRubric, []);
+    expect(applicableUnrevealed.map((d) => d.key)).toEqual(["base_correctness"]);
+    // Scoring 4/4 on the 70% base dimension renormalizes to 100.0 when phase-2 is unrevealed
+    expect(
+      computeWeightedScore(applicableUnrevealed, new Map([["base_correctness", 4]]))
+    ).toBe(100);
+
+    // Manual completion fallback when AI evaluation failed (empty aiScores)
+    const manualRes = computeFinalScoreWithOverrides(
+      applicableUnrevealed,
+      [],
+      [{ dimensionKey: "base_correctness", score: 3, note: "Manual fallback" }]
+    );
+    expect(manualRes.aiWeightedScore).toBeNull();
+    expect(manualRes.humanAiDelta).toBeNull();
+    expect(manualRes.finalWeightedScore).toBe(66.7);
+
+    // Dimensions flagged insufficientEvidence must return null AI score (never auto-scored)
+    expect(
+      computeAiWeightedScore(applicableUnrevealed, [
+        {
+          dimensionKey: "base_correctness",
+          score: 4,
+          rationale: "ungrounded",
+          evidenceRefs: [],
+          insufficientEvidence: true,
+        },
+      ])
+    ).toBeNull();
+  });
 });
 
 describe("packages/shared — security path sanitization", () => {
@@ -128,6 +214,8 @@ describe("packages/shared — security path sanitization", () => {
     expect(() => sanitizeWorkspacePath("a/../../b")).toThrow();
     expect(() => sanitizeWorkspacePath("_ais_runner.py")).toThrow();
     expect(() => sanitizeWorkspacePath("tests/_ais_runner.mjs")).toThrow();
+    expect(() => sanitizeWorkspacePath("tests/a.test.ts::b.test.ts")).toThrow(/::/);
+    expect(() => loaderSanitizeWorkspacePath("tests/a.test.ts::b.test.ts")).toThrow(/::/);
   });
 
   it("blocks writing to read-only files and hidden test paths", () => {
@@ -168,10 +256,447 @@ describe("packages/shared — workspace diff", () => {
 
   it("validates test filters and branding config safely", () => {
     expect(sanitizeTestNameFilter("test_inc401_xid31")).toBe("test_inc401_xid31");
+    expect(sanitizeTestNameFilter("handles edge case (a, b) [v2]")).toBe(
+      "handles edge case (a, b) [v2]"
+    );
+    expect(sanitizeTestNameFilter("tests/a.test.ts::doesn't crash? 50% <anonymous>")).toBe(
+      "tests/a.test.ts::doesn't crash? 50% <anonymous>"
+    );
+    expect(sanitizeTestNameFilter("tests/a.test.ts:: works")).toBe("tests/a.test.ts:: works");
+    const longValidFilter = `tests/${"a".repeat(64)}/test_many_names.py::${"b".repeat(250)}`;
+    expect(longValidFilter.length).toBeGreaterThan(320);
+    expect(sanitizeTestNameFilter(longValidFilter)).toBe(longValidFilter);
+    expect(() => sanitizeTestNameFilter("x".repeat(1025))).toThrow();
+    expect(() => sanitizeTestNameFilter(" ".repeat(1025))).toThrow();
     expect(() => sanitizeTestNameFilter("test; rm -rf /")).toThrow();
+    expect(() => sanitizeTestNameFilter("test && whoami")).toThrow();
     expect(validateLogoUrl("https://example.com/logo.png")).toBe("https://example.com/logo.png");
     expect(() => validateLogoUrl("javascript:alert(1)")).toThrow();
     expect(() => validateLogoUrl("data:image/svg+xml;base64,PHNjcmlwdD4=")).toThrow();
     expect(BrandConfigSchema.parse({ appName: "Acme Hire", primaryColor: "#1d4ed8" }).primaryColor).toBe("#1d4ed8");
+  });
+
+  it("computes true LCS diff when prepending one line to a 200-line file (+1/-0, not +201/-200)", () => {
+    const baseLines = Array.from({ length: 200 }, (_, i) => `line_${i + 1} = ${i + 1}`);
+    const before = baseLines.join("\n");
+    const after = ["import logging", ...baseLines].join("\n");
+    const { summary } = computeWorkspaceDiff(
+      [{ path: "app.py", content: before, readOnly: false }],
+      [{ path: "app.py", content: after, readOnly: false }]
+    );
+    expect(summary).toEqual({ filesChanged: 1, linesAdded: 1, linesRemoved: 0 });
+  });
+
+  it("rejects fractional override scores and duplicate override dimensionKeys", () => {
+    expect(() =>
+      SubmitDecisionSchema.parse({
+        overrides: [{ dimensionKey: "correctness", score: 3.5 }],
+        interviewerSummary: "Summary",
+        decision: "HIRE",
+        decisionRationale: "Solid performance across tests.",
+      })
+    ).toThrow();
+
+    expect(() =>
+      SubmitDecisionSchema.parse({
+        overrides: [
+          { dimensionKey: "correctness", score: 3 },
+          { dimensionKey: "correctness", score: 4 },
+        ],
+        interviewerSummary: "Summary",
+        decision: "HIRE",
+        decisionRationale: "Solid performance across tests.",
+      })
+    ).toThrow(/Duplicate dimensionKey/);
+  });
+
+  it("enforces ExercisePackageSchema invariants and deterministic canonicalization", () => {
+    const basePkg = {
+      slug: "sample-task",
+      title: "Sample Backend Task",
+      descriptionMd: "# Sample Task\nImplement solve().",
+      language: "python" as const,
+      difficulty: "MEDIUM" as const,
+      starterFiles: [{ path: "app.py", content: "def solve(): return 1\n", readOnly: false }],
+      visibleTests: [{ path: "tests/test_vis.py", content: "pass", readOnly: true }],
+      hiddenTests: [{ path: "tests/test_hid.py", content: "pass", readOnly: true }],
+      hiddenPhases: [],
+      rubric: [
+        {
+          key: "correctness",
+          name: "Correctness",
+          description: "Tests pass",
+          weight: 100,
+          anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+        },
+      ],
+    };
+
+    const normalized = normalizeAndValidateExercise(basePkg);
+    expect(normalized.slug).toBe("sample-task");
+    expect(canonicalizeExerciseForHash(normalized)).toBe(
+      canonicalizeExerciseForHash(normalizeAndValidateExercise(basePkg))
+    );
+
+    // Reject unknown phaseId on hidden test
+    expect(() =>
+      normalizeAndValidateExercise({
+        ...basePkg,
+        hiddenTests: [{ path: "tests/test_hid.py", content: "pass", readOnly: true, phaseId: "ghost-phase" }],
+      })
+    ).toThrow(/unknown phaseId/);
+
+    // Reject duplicate starter paths
+    expect(() =>
+      normalizeAndValidateExercise({
+        ...basePkg,
+        starterFiles: [
+          { path: "app.py", content: "1", readOnly: false },
+          { path: "app.py", content: "2", readOnly: false },
+        ],
+      })
+    ).toThrow(/Duplicate file path/);
+
+    // Reject Go exercise without go.mod
+    expect(() =>
+      normalizeAndValidateExercise({
+        ...basePkg,
+        language: "go",
+        starterFiles: [{ path: "main.go", content: "package main", readOnly: false }],
+      })
+    ).toThrow(/go\.mod/);
+
+    // Reject phase file colliding with official test path
+    expect(() =>
+      normalizeAndValidateExercise({
+        ...basePkg,
+        hiddenPhases: [
+          {
+            id: "p2",
+            title: "Phase 2",
+            files: [{ path: "tests/test_vis.py", content: "override", readOnly: true }],
+          },
+        ],
+      })
+    ).toThrow(/collides with an official test file/);
+
+    // Reject ancestor/descendant path collision across starter and unrevealed phase files
+    expect(() =>
+      normalizeAndValidateExercise({
+        ...basePkg,
+        hiddenPhases: [
+          {
+            id: "p2",
+            title: "Phase 2",
+            files: [{ path: "app.py/sub.py", content: "conflict", readOnly: true }],
+          },
+        ],
+      })
+    ).toThrow(/hierarchy collision/);
+
+    // Reject unknown rubricRef weightOverrides key
+    expect(() =>
+      resolveRubricFromTemplate(
+        {
+          id: "tpl",
+          name: "Tpl",
+          description: "Desc",
+          dimensions: basePkg.rubric,
+        },
+        { weightOverrides: { nonexistent_key: 50 } }
+      )
+    ).toThrow(/Unknown rubricRef weightOverrides/);
+  });
+
+  it("handles 1,500-line prepend diff accurately (+1/-0) and keeps resolved hunks across undo", () => {
+    const bigLines = Array.from({ length: 1500 }, (_, i) => `val_${i} = ${i}`);
+    const before = bigLines.join("\n");
+    const after = ["# header", ...bigLines].join("\n");
+    const { summary } = computeWorkspaceDiff(
+      [{ path: "big.py", content: before, readOnly: false }],
+      [{ path: "big.py", content: after, readOnly: false }]
+    );
+    expect(summary).toEqual({ filesChanged: 1, linesAdded: 1, linesRemoved: 0 });
+
+    // Keeping hunk 1 advances baseline so undoing hunk 0 preserves hunk 1 cleanly
+    const orig = "a\nb\nc\nd\ne";
+    const edited = "a\nB1\nB2\nc\nD1\ne";
+    const keptBaseline = applyDiffHunk(orig, edited, 1);
+    const remaining = computeLineDiffHunks(keptBaseline, edited);
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0].addedLines).toEqual(["B1", "B2"]);
+    // Restoring keptBaseline undoes hunk 0 while preserving kept hunk 1 ("D1")
+    expect(keptBaseline).toBe("a\nb\nc\nD1\ne");
+  });
+
+  it("blocks ancestor/descendant directory shadowing and reserved sandbox top-level directories", () => {
+    const starter = [
+      { path: "src/app.py", content: "x = 1", readOnly: false },
+      { path: "tests/test_vis.py", content: "pass", readOnly: true },
+    ];
+    expect(() => sanitizeWorkspacePath(".tmp/x.py")).toThrow(/Reserved sandbox path/);
+    expect(() => sanitizeWorkspacePath(".gocache/x")).toThrow(/Reserved sandbox path/);
+    expect(() => assertCandidateCanWritePath("tests", starter, [])).toThrow(/protected path/);
+    expect(() => assertCandidateCanWritePath("src", starter, [])).toThrow(/protected path/);
+    expect(() => assertCandidateCanWritePath("src/app.py/sub.py", starter, [])).toThrow(/protected path/);
+  });
+
+  it("allows editing already-revealed phase files overlapping later phases and rejects readOnly contradictions", () => {
+    const starter = [{ path: "app.py", content: "def run(): pass\n", readOnly: false }];
+    const phases = [
+      {
+        id: "phase-2",
+        title: "Phase 2",
+        files: [{ path: "helper.py", content: "def h(): return 1\n", readOnly: false }],
+      },
+      {
+        id: "phase-3",
+        title: "Phase 3",
+        files: [{ path: "helper.py", content: "def h(): return 2\n", readOnly: false }],
+      },
+    ];
+
+    // Before Phase 2 is revealed, helper.py is protected
+    const beforeReveal = getProtectedUnrevealedPhaseFiles(starter, phases, new Set());
+    expect(() => assertCandidateCanWritePath("helper.py", starter, [], beforeReveal)).toThrow(
+      /protected path/
+    );
+
+    // Once Phase 2 is revealed, helper.py is editable even though Phase 3 also declares helper.py
+    const afterPhase2 = getProtectedUnrevealedPhaseFiles(starter, phases, new Set(["phase-2"]));
+    expect(afterPhase2.map((f) => f.path)).not.toContain("helper.py");
+    expect(assertCandidateCanWritePath("helper.py", starter, [], afterPhase2)).toBe("helper.py");
+
+    // Package validator rejects conflicting readOnly modes across phases or against starter
+    const basePkg = {
+      slug: "multi-phase-mode-check",
+      title: "Multi-Phase Check",
+      descriptionMd: "# Multi-Phase Task\nImplement run() and helper().",
+      assistantContext: "",
+      language: "python" as const,
+      difficulty: "MEDIUM" as const,
+      defaultDurationMin: 45,
+      defaultSystemPrompt: "You are a helpful coding assistant.",
+      defaultMaxAiTurns: 10,
+      defaultMaxAiTokens: 20000,
+      tags: [] as string[],
+      starterFiles: starter,
+      visibleTests: [{ path: "tests/test_vis.py", content: "pass", readOnly: true }],
+      hiddenTests: [{ path: "tests/test_hid.py", content: "pass", readOnly: true }],
+      rubric: [
+        {
+          key: "correctness",
+          name: "Correctness",
+          description: "Tests pass",
+          weight: 100,
+          anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+        },
+      ],
+    };
+
+    // Compatible editable overlap across Phase 2 and Phase 3 is accepted by BOTH shared and sync loader
+    const validOverlap = { ...basePkg, hiddenPhases: phases };
+    expect(() => normalizeAndValidateExercise(validOverlap)).not.toThrow();
+    expect(() => validateNormalizedExercise(validOverlap)).not.toThrow();
+
+    // Conflicting readOnly vs editable across Phase 2 and Phase 3 is rejected by BOTH validators
+    const editableToReadOnlyPhases = {
+      ...basePkg,
+      hiddenPhases: [
+        phases[0],
+        {
+          id: "phase-3",
+          title: "Phase 3",
+          files: [{ path: "helper.py", content: "# locked", readOnly: true }],
+        },
+      ],
+    };
+    expect(() => normalizeAndValidateExercise(editableToReadOnlyPhases)).toThrow(
+      /conflicts with hiddenPhases\[phase-2\] readOnly setting/
+    );
+    expect(() => validateNormalizedExercise(editableToReadOnlyPhases)).toThrow(
+      /conflicts with hiddenPhases\[phase-2\] readOnly setting/
+    );
+
+    const readOnlyToEditablePhases = {
+      ...basePkg,
+      hiddenPhases: [
+        {
+          id: "phase-2",
+          title: "Phase 2",
+          files: [{ path: "helper.py", content: "# locked", readOnly: true }],
+        },
+        {
+          id: "phase-3",
+          title: "Phase 3",
+          files: [{ path: "helper.py", content: "def h(): return 2\n", readOnly: false }],
+        },
+      ],
+    };
+    expect(() => normalizeAndValidateExercise(readOnlyToEditablePhases)).toThrow(
+      /conflicts with hiddenPhases\[phase-2\] readOnly setting/
+    );
+    expect(() => validateNormalizedExercise(readOnlyToEditablePhases)).toThrow(
+      /conflicts with hiddenPhases\[phase-2\] readOnly setting/
+    );
+
+    // Turning an editable starter file read-only in a hidden phase is rejected by BOTH validators
+    const editableStarterToReadOnly = {
+      ...basePkg,
+      hiddenPhases: [
+        {
+          id: "phase-2",
+          title: "Phase 2",
+          files: [{ path: "app.py", content: "# locked", readOnly: true }],
+        },
+      ],
+    };
+    expect(() => normalizeAndValidateExercise(editableStarterToReadOnly)).toThrow(
+      /cannot turn editable starter file read-only/
+    );
+    expect(() => validateNormalizedExercise(editableStarterToReadOnly)).toThrow(
+      /cannot turn editable starter file read-only/
+    );
+
+    // Empty phaseId on rubric dimension or hidden test is rejected by BOTH validators
+    const emptyRubricPhaseId = {
+      ...basePkg,
+      hiddenPhases: [],
+      rubric: [{ ...basePkg.rubric[0], phaseId: "" }],
+    };
+    expect(() => normalizeAndValidateExercise(emptyRubricPhaseId)).toThrow();
+    expect(() => validateNormalizedExercise(emptyRubricPhaseId)).toThrow(/invalid phaseId/i);
+
+    const emptyHiddenTestPhaseId = {
+      ...basePkg,
+      hiddenPhases: [],
+      hiddenTests: [{ path: "tests/test_hid.py", content: "pass", readOnly: true, phaseId: "" }],
+    };
+    expect(() => normalizeAndValidateExercise(emptyHiddenTestPhaseId)).toThrow();
+    expect(() => validateNormalizedExercise(emptyHiddenTestPhaseId)).toThrow(/invalid phaseId/i);
+
+    // Canonical hash in sync loader distinguishes explicit empty phaseId from omitted phaseId
+    expect(loaderCanonicalizeExerciseForHash(emptyRubricPhaseId)).not.toBe(
+      loaderCanonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
+    );
+
+    // Numeric rubric keys and non-boolean readOnly flags are rejected by BOTH validators
+    const numericKeyPkg = {
+      ...basePkg,
+      hiddenPhases: [],
+      rubric: [{ ...basePkg.rubric[0], key: 42 as unknown as string }],
+    };
+    expect(() => normalizeAndValidateExercise(numericKeyPkg)).toThrow();
+    expect(() => validateNormalizedExercise(numericKeyPkg)).toThrow(/invalid dimension key/i);
+
+    const stringReadOnlyPkg = {
+      ...basePkg,
+      hiddenPhases: [],
+      visibleTests: [{ path: "tests/test_vis.py", content: "pass", readOnly: "true" as unknown as boolean }],
+    };
+    expect(() => normalizeAndValidateExercise(stringReadOnlyPkg)).toThrow();
+    expect(() => validateNormalizedExercise(stringReadOnlyPkg)).toThrow(/Invalid readOnly/i);
+    expect(loaderCanonicalizeExerciseForHash(stringReadOnlyPkg)).not.toBe(
+      loaderCanonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
+    );
+
+    // Oversized packages (> 256 KiB total archive budget) are rejected by BOTH validators so
+    // Kubernetes 1 MiB ConfigMap limits can never be exceeded after candidate edits + phase reveals
+    const oversizedHiddenTestPkg = {
+      ...basePkg,
+      hiddenPhases: [],
+      starterFiles: [{ path: "app.py", content: "a".repeat(200_000), readOnly: false }],
+      hiddenTests: [{ path: "tests/test_hid.py", content: "b".repeat(100_000), readOnly: true }],
+    };
+    expect(() => normalizeAndValidateExercise(oversizedHiddenTestPkg)).toThrow(/256 KiB/);
+    expect(() => validateNormalizedExercise(oversizedHiddenTestPkg)).toThrow(/256 KiB/);
+
+    // Array rubric anchors are rejected by BOTH validators and never hash equal to plain object anchors
+    const arrayAnchorsPkg = {
+      ...basePkg,
+      hiddenPhases: [],
+      rubric: [
+        {
+          ...basePkg.rubric[0],
+          anchors: [null, "Low", "Fair", "Good", "Great"] as unknown as {
+            "1": string;
+            "2": string;
+            "3": string;
+            "4": string;
+          },
+        },
+      ],
+    };
+    expect(() => normalizeAndValidateExercise(arrayAnchorsPkg)).toThrow();
+    expect(() => validateNormalizedExercise(arrayAnchorsPkg)).toThrow(/anchors must be a plain object/i);
+    expect(canonicalizeExerciseForHash(arrayAnchorsPkg)).not.toBe(
+      canonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
+    );
+    expect(loaderCanonicalizeExerciseForHash(arrayAnchorsPkg)).not.toBe(
+      loaderCanonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
+    );
+
+    // 122 multibyte long-path visible tests (PAX multi-block + embedded runner test paths)
+    // exceed the 256 KiB exact tar archive budget and are rejected by BOTH validators
+    const longMultibyteTests = Array.from({ length: 122 }, (_, i) => ({
+      path: `tests/${"é".repeat(40)}/${"α".repeat(40)}/test_${String(i).padStart(3, "0")}.py`,
+      content: "pass\n",
+      readOnly: true,
+    }));
+    const manyMultibyteTestsPkg = {
+      ...basePkg,
+      hiddenPhases: [],
+      visibleTests: longMultibyteTests,
+    };
+    expect(() => normalizeAndValidateExercise(manyMultibyteTestsPkg)).toThrow(/256 KiB/);
+    expect(() => validateNormalizedExercise(manyMultibyteTestsPkg)).toThrow(/256 KiB/);
+
+    // 240 short Unicode starter files incur PAX overhead per file -> rejected by BOTH validators
+    const shortUnicodeStarterPkg = {
+      ...basePkg,
+      hiddenPhases: [],
+      starterFiles: Array.from({ length: 240 }, (_, i) => ({
+        path: `f_é_${String(i).padStart(3, "0")}.py`,
+        content: "",
+        readOnly: false,
+      })),
+    };
+    expect(() => normalizeAndValidateExercise(shortUnicodeStarterPkg)).toThrow(/256 KiB/);
+    expect(() => validateNormalizedExercise(shortUnicodeStarterPkg)).toThrow(/256 KiB/);
+
+    // 480 empty editable ASCII starter files reserve +512 B worst-case block growth each -> rejected
+    const manyEmptyEditablePkg = {
+      ...basePkg,
+      hiddenPhases: [],
+      starterFiles: Array.from({ length: 480 }, (_, i) => ({
+        path: `e_${String(i).padStart(3, "0")}.py`,
+        content: "",
+        readOnly: false,
+      })),
+    };
+    expect(() => normalizeAndValidateExercise(manyEmptyEditablePkg)).toThrow(/256 KiB/);
+    expect(() => validateNormalizedExercise(manyEmptyEditablePkg)).toThrow(/256 KiB/);
+  });
+
+  it("rejects falsy invalid hiddenTestPhases mappings (empty string, null, false) in folder loader", async () => {
+    const repoRoot = path.resolve(process.cwd(), "../..");
+    const exercisesDir = path.join(repoRoot, "exercises");
+    const templates = await loadRubricTemplates(exercisesDir);
+    const srcFixture = path.join(exercisesDir, "gpu-billing-engine");
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "ais-loader-parity-"));
+    try {
+      for (const badVal of ["", null, false]) {
+        const copyDir = path.join(tmpBase, `case-${String(badVal)}`);
+        await fs.cp(srcFixture, copyDir, { recursive: true });
+        const manifestPath = path.join(copyDir, "exercise.json");
+        const manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+        const firstKey = Object.keys(manifest.hiddenTestPhases)[0];
+        manifest.hiddenTestPhases[firstKey] = badVal;
+        await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
+        await expect(loadExerciseFromFolder(copyDir, templates)).rejects.toThrow(/Invalid phaseId/i);
+      }
+    } finally {
+      await fs.rm(tmpBase, { recursive: true, force: true });
+    }
   });
 });

@@ -11,7 +11,19 @@ const STAFF_TTL_SEC = 60 * 60 * 12; // 12 hours
 const CANDIDATE_TTL_SEC = 60 * 60 * 8; // 8 hours
 
 function getSessionSecret(): string {
-  return process.env.SESSION_SECRET || DEV_SESSION_SECRET;
+  const raw = process.env.SESSION_SECRET;
+  const isStrictProd =
+    process.env.NODE_ENV === "production" &&
+    process.env.AIS_ALLOW_TRUSTED_LOCAL_FALLBACK !== "true";
+  if (
+    isStrictProd &&
+    (!raw || raw === DEV_SESSION_SECRET || raw.length < 24 || /^CHANGE_ME/i.test(raw))
+  ) {
+    throw new Error(
+      "SESSION_SECRET must be set to a strong non-placeholder random secret (24+ chars) in production."
+    );
+  }
+  return raw || DEV_SESSION_SECRET;
 }
 
 export function hashPassword(password: string): string {
@@ -74,10 +86,19 @@ export interface CandidateCookiePayload {
   exp: number;
 }
 
-export async function setStaffCookie(user: { id: string; role: UserRole }): Promise<void> {
+function passwordFingerprint(passwordHash: string): string {
+  return crypto.createHash("sha256").update(passwordHash).digest("hex").slice(0, 16);
+}
+
+export async function setStaffCookie(user: {
+  id: string;
+  role: UserRole;
+  passwordHash: string;
+}): Promise<void> {
   const token = signPayload({
     userId: user.id,
     role: user.role,
+    pwh: passwordFingerprint(user.passwordHash),
     exp: Date.now() + STAFF_TTL_SEC * 1000,
   });
   const jar = await cookies();
@@ -98,14 +119,22 @@ export async function clearStaffCookie(): Promise<void> {
 export async function getStaffSession(): Promise<StaffSession | null> {
   const jar = await cookies();
   const token = jar.get(STAFF_COOKIE_NAME)?.value;
-  const payload = verifySignedToken<{ userId: string; role: UserRole; exp: number }>(token);
+  const payload = verifySignedToken<{
+    userId: string;
+    role: UserRole;
+    pwh?: string;
+    exp: number;
+  }>(token);
   if (!payload) return null;
 
   const user = await prisma.user.findUnique({
     where: { id: payload.userId },
-    select: { id: true, email: true, name: true, role: true },
+    select: { id: true, email: true, name: true, role: true, passwordHash: true },
   });
   if (!user) return null;
+  if (!payload.pwh || payload.pwh !== passwordFingerprint(user.passwordHash)) {
+    return null;
+  }
   return {
     userId: user.id,
     email: user.email,

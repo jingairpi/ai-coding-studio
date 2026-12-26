@@ -1,0 +1,81 @@
+# Deployment Guide (Local, Docker Compose, and Cloud Kubernetes)
+
+AI Interview Studio runs from a single codebase across **local developer laptops**, **single-VM Docker Compose**, and **multi-replica cloud Kubernetes clusters** (GKE, EKS, AKS, k3s, kind) supporting multiple concurrent interviewers and candidate sessions.
+
+---
+
+## 1. Local Development (SQLite + Local/Ollama/Cloud Models)
+
+```bash
+npm install
+cp .env.example apps/web/.env
+npm run db:push
+npm run db:seed
+npm run exercises:sync
+npm run dev
+```
+
+Open `http://localhost:3100`.
+
+---
+
+## 2. Single-VM / Local Production-Like Stack (Docker Compose + PostgreSQL)
+
+> **Security Note**: Single-VM Docker Compose mounts `/var/run/docker.sock` so the container can spawn isolated sibling sandbox containers via `docker-cli`. Pre-pull the language images on the host (`python:3.12-alpine`, `node:22-alpine`, `golang:1.23-alpine`). For Kubernetes clusters, **never** mount `docker.sock` — use the native `deploy/k8s/` ephemeral Pod runner below.
+
+```bash
+# Required strong secrets & initial Admin bootstrap credentials
+export POSTGRES_PASSWORD=$(openssl rand -hex 16)
+export SESSION_SECRET=$(openssl rand -hex 32)
+export APP_ENCRYPTION_KEY=$(openssl rand -hex 32)
+export BOOTSTRAP_ADMIN_EMAIL="admin@company.dev"
+export BOOTSTRAP_ADMIN_PASSWORD="ReplaceWithStrongAdminPassword!"
+export DOCKER_GID=$(stat -c '%g' /var/run/docker.sock 2>/dev/null || stat -f '%g' /var/run/docker.sock)
+export AIS_SANDBOX_TMPDIR="/tmp/ais-sandbox"
+mkdir -p "$AIS_SANDBOX_TMPDIR" && chmod 1777 "$AIS_SANDBOX_TMPDIR"
+
+# Pre-pull pinned multi-arch sandbox images on the Docker host (matching packages/sandbox defaults)
+docker pull python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc
+docker pull node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
+docker pull golang:1.23-alpine@sha256:383395b794dffa5b53012a212365d40c8e37109a626ca30d6151c8348d380b5f
+
+# Start Postgres 16 + automatic schema push & initial Admin bootstrap (db-init) + App
+docker compose up --build -d
+```
+
+---
+
+## 3. Cloud Kubernetes Cluster (Multi-Replica + Isolated Ephemeral Sandbox Pods)
+
+### How Multi-User & Multi-Session Concurrency Works on Kubernetes
+- **Stateless Web Replicas (`replicas: 2..6`)**: Any Pod can serve any Admin, Interviewer, or Candidate request. `livenessProbe` hits `/api/health?live=1` (process-only), while `readinessProbe` hits `/api/health` (verifies DB connectivity and initialized tables).
+- **Zero External Brokers**: Cross-pod AI turn mutual exclusion (`activeChatTurnToken` / `activeChatTurnExpiresAt`, renewed every 30s) and evaluation worker ownership (`evaluationLeaseUntil`, renewed every 60s with 30s periodic expired-lease recovery triggered on active traffic/SSE) use atomic PostgreSQL row leases; SSE streams stay strictly ordered and gap-free across Pods because only ordered DB reads (`seq > lastSeq`) advance the stream cursor (with sticky-session Ingress cookies for low-latency same-pod wake-up and in-flight stream replay).
+- **Native Ephemeral Sandbox Pods (`ais-sandbox` Namespace)**: No `/var/run/docker.sock` or privileged DinD required. Each candidate test run spawns a locked-down ephemeral Pod (`runAsNonRoot`, `readOnlyRootFilesystem`, `drop: ["ALL"]`, `RuntimeDefault` seccomp, `automountServiceAccountToken: false`) inside `ais-sandbox`, enforced by a deny-all `NetworkPolicy`, Pod Security Standards `restricted`, and a 10-minute garbage-collection `CronJob` (`05b-sandbox-gc-cronjob.yaml`) that removes any orphaned sandbox Pods or ConfigMaps if a web Pod terminates mid-run.
+
+### Deployment Steps
+1. **Build & push the container image** (automatically configures Prisma for PostgreSQL and bundles the Prisma CLI + `scripts/bootstrap-db.mjs`; use an immutable release tag or commit SHA rather than `:latest`):
+   ```bash
+   docker build --build-arg PRISMA_PROVIDER=postgresql -t ghcr.io/<your-org>/ai-coding-studio:1.0.0 .
+   docker push ghcr.io/<your-org>/ai-coding-studio:1.0.0
+   ```
+   *(Optional)* To cut ephemeral Go test runs from ~6s cold compile down to ~1s, build and push the pre-warmed Go sandbox image and point `SANDBOX_IMAGE_GO` at its digest in `deploy/k8s/03-config-and-secret.yaml`:
+   ```bash
+   docker build -f deploy/sandbox-go.Dockerfile -t ghcr.io/<your-org>/ai-coding-studio-sandbox-go:1.23-alpine .
+   docker push ghcr.io/<your-org>/ai-coding-studio-sandbox-go:1.23-alpine
+   ```
+2. **Configure secrets & image**:
+   - Update `image:` in `deploy/k8s/04b-db-init-job.yaml` and `deploy/k8s/05-deployment.yaml` (pin immutable image tags or digests in production)
+   - Set strong non-placeholder random secrets (do not leave `CHANGE_ME*`), matching `POSTGRES_PASSWORD` & `DATABASE_URL`, and `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` in `deploy/k8s/03-config-and-secret.yaml` (`04-postgres.yaml` reads `POSTGRES_PASSWORD` from the same Secret; for production HA, point `DATABASE_URL` to managed Cloud SQL / RDS and remove `04-postgres.yaml` from `kustomization.yaml`)
+   - Update your hostname and `tls:` secret in `deploy/k8s/06-ingress.yaml`
+   - After initial sign-in as the bootstrapped Admin, configure an enabled real LLM model profile (`OPENAI`, `ANTHROPIC`, `GOOGLE`, or `OPENAI_COMPATIBLE`) in **Admin -> AI Models** before creating production sessions (strict production blocks using `MOCK` as an evaluator unless `AIS_ALLOW_MOCK_EVALUATOR_IN_PROD=true`).
+3. **Apply manifests & verify**:
+   ```bash
+   kubectl apply -k deploy/k8s/
+   kubectl -n ai-coding-studio wait --for=condition=complete job/ai-coding-studio-db-init --timeout=180s
+   kubectl -n ai-coding-studio rollout status deployment/ai-coding-studio
+   # In one terminal:
+   kubectl -n ai-coding-studio port-forward svc/ai-coding-studio 3100:80
+   # In a second terminal:
+   curl http://127.0.0.1:3100/api/health
+   ```
+   Confirm your CNI enforces `NetworkPolicy` (e.g., Calico, Cilium, GKE Dataplane, AWS VPC CNI) so `ais-sandbox/sandbox-deny-all` blocks all egress from candidate Pods. For production upgrades using versioned migrations instead of `db push`, generate and commit migrations against a staging PostgreSQL instance (`PRISMA_PROVIDER=postgresql node scripts/prisma-prepare.mjs && npx prisma migrate dev --schema=apps/web/prisma/schema.prisma --name init`) and run `prisma migrate deploy --schema=apps/web/prisma/schema.prisma` in `04b-db-init-job.yaml`.

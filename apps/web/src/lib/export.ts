@@ -1,5 +1,6 @@
 import {
   AiDimensionScoreSchema,
+  AiPolicySnapshotSchema,
   DeterministicMetricsSchema,
   InterviewerOverrideSchema,
   ProblemSnapshotSchema,
@@ -19,7 +20,10 @@ function escapeHtml(str: string): string {
     .replace(/'/g, "&#39;");
 }
 
-export async function buildSessionExportPacket(sessionId: string) {
+export async function buildSessionExportPacket(
+  sessionId: string,
+  viewer?: { role: string; userId: string }
+) {
   const session = await prisma.interviewSession.findUnique({
     where: { id: sessionId },
     include: {
@@ -45,33 +49,55 @@ export async function buildSessionExportPacket(sessionId: string) {
 
   const problem = parseJsonWithSchema(session.problemSnapshotJson, ProblemSnapshotSchema);
   const rubric = parseJsonWithSchema(session.rubricSnapshotJson, RubricSchema);
-
-  const evalData = session.evaluation
+  const aiPolicy = parseJsonWithSchema(session.aiPolicySnapshotJson, AiPolicySnapshotSchema);
+  const codingModelSummary = aiPolicy.codingModel
     ? {
-        status: session.evaluation.status,
-        aiWeightedScore: session.evaluation.aiWeightedScore,
-        finalWeightedScore: session.evaluation.finalWeightedScore,
-        humanAiDelta: session.evaluation.humanAiDelta,
-        decision: session.evaluation.decision,
-        decisionRationale: session.evaluation.decisionRationale,
-        decidedBy: session.evaluation.decidedBy?.name ?? null,
-        decidedAt: session.evaluation.decidedAt?.toISOString() ?? null,
-        aiSummary: session.evaluation.aiSummary,
-        aiStrengths: JSON.parse(session.evaluation.aiStrengthsJson || "[]") as string[],
-        aiRisks: JSON.parse(session.evaluation.aiRisksJson || "[]") as string[],
-        openQuestionsForDebrief: JSON.parse(session.evaluation.openQuestionsJson || "[]") as string[],
-        interviewerSummary: session.evaluation.interviewerSummary,
+        id: aiPolicy.codingModel.id,
+        name: aiPolicy.codingModel.name,
+        provider: aiPolicy.codingModel.provider,
+        modelId: aiPolicy.codingModel.modelId,
+      }
+    : session.codingModel;
+  const evaluatorModelSummary = aiPolicy.evaluatorModel
+    ? {
+        id: aiPolicy.evaluatorModel.id,
+        name: aiPolicy.evaluatorModel.name,
+        provider: aiPolicy.evaluatorModel.provider,
+        modelId: aiPolicy.evaluatorModel.modelId,
+      }
+    : session.evaluatorModel;
+
+  const currentEval =
+    session.evaluation && session.evaluation.evaluationEpoch === session.evaluationEpoch
+      ? session.evaluation
+      : null;
+
+  const evalData = currentEval
+    ? {
+        status: currentEval.status,
+        aiWeightedScore: currentEval.aiWeightedScore,
+        finalWeightedScore: currentEval.finalWeightedScore,
+        humanAiDelta: currentEval.humanAiDelta,
+        decision: currentEval.decision,
+        decisionRationale: currentEval.decisionRationale,
+        decidedBy: currentEval.decidedBy?.name ?? null,
+        decidedAt: currentEval.decidedAt?.toISOString() ?? null,
+        aiSummary: currentEval.aiSummary,
+        aiStrengths: JSON.parse(currentEval.aiStrengthsJson || "[]") as string[],
+        aiRisks: JSON.parse(currentEval.aiRisksJson || "[]") as string[],
+        openQuestionsForDebrief: JSON.parse(currentEval.openQuestionsJson || "[]") as string[],
+        interviewerSummary: currentEval.interviewerSummary,
         metrics:
-          session.evaluation.status === "COMPLETED"
-            ? parseJsonWithSchema(session.evaluation.deterministicMetricsJson, DeterministicMetricsSchema)
+          currentEval.status === "COMPLETED"
+            ? parseJsonWithSchema(currentEval.deterministicMetricsJson, DeterministicMetricsSchema)
             : null,
         aiDimensions:
-          session.evaluation.status === "COMPLETED"
-            ? parseJsonWithSchema(session.evaluation.aiDimensionScoresJson, z.array(AiDimensionScoreSchema))
+          currentEval.status === "COMPLETED"
+            ? parseJsonWithSchema(currentEval.aiDimensionScoresJson, z.array(AiDimensionScoreSchema))
             : [],
-        interviewerOverrides: session.evaluation.interviewerOverridesJson
+        interviewerOverrides: currentEval.interviewerOverridesJson
           ? parseJsonWithSchema(
-              session.evaluation.interviewerOverridesJson,
+              currentEval.interviewerOverridesJson,
               z.array(InterviewerOverrideSchema)
             )
           : [],
@@ -86,8 +112,8 @@ export async function buildSessionExportPacket(sessionId: string) {
       candidateName: session.candidateName,
       candidateEmail: session.candidateEmail,
       interviewer: session.interviewer,
-      codingModel: session.codingModel,
-      evaluatorModel: session.evaluatorModel,
+      codingModel: codingModelSummary,
+      evaluatorModel: evaluatorModelSummary,
       startedAt: session.startedAt?.toISOString() ?? null,
       submittedAt: session.submittedAt?.toISOString() ?? null,
       aiTurnsUsed: session.aiTurnsUsed,
@@ -100,15 +126,18 @@ export async function buildSessionExportPacket(sessionId: string) {
       difficulty: problem.difficulty,
       version: problem.version,
     },
+    revealedPhaseIds: JSON.parse(session.revealedPhaseIdsJson || "[]") as string[],
     rubric,
     evaluation: evalData,
-    interviewerNotes: session.notes.map((n) => ({
-      elapsedSec: n.elapsedSec,
-      rubricDimensionKey: n.rubricDimensionKey,
-      author: n.author.name,
-      content: n.content,
-      createdAt: n.createdAt.toISOString(),
-    })),
+    interviewerNotes: session.notes
+      .filter((n) => !viewer || viewer.role === "ADMIN" || n.authorId === viewer.userId)
+      .map((n) => ({
+        elapsedSec: n.elapsedSec,
+        rubricDimensionKey: n.rubricDimensionKey,
+        author: n.author.name,
+        content: n.content,
+        createdAt: n.createdAt.toISOString(),
+      })),
     runs: session.runs.map((r) => ({
       id: r.id,
       kind: r.kind,
@@ -129,10 +158,31 @@ export async function buildSessionExportPacket(sessionId: string) {
       tokens: m.inputTokens + m.outputTokens,
       createdAt: m.createdAt.toISOString(),
     })),
-    finalFiles: session.files.map((f) => ({
-      path: f.path,
-      content: f.content,
-    })),
+    finalFiles: (() => {
+      const isSubmittedOrLater = [
+        "SUBMITTED",
+        "TIMED_OUT",
+        "EVALUATING",
+        "EVALUATION_FAILED",
+        "REVIEWED",
+        "DECIDED",
+      ].includes(session.status);
+      if (isSubmittedOrLater) {
+        const submitSnap = [...session.snapshots].reverse().find((s) => s.trigger === "SUBMIT");
+        if (submitSnap) {
+          try {
+            const parsed = JSON.parse(submitSnap.filesJson) as Array<{ path: string; content: string }>;
+            return parsed.map((f) => ({ path: f.path, content: f.content }));
+          } catch {
+            // fallback to current files
+          }
+        }
+      }
+      return session.files.map((f) => ({
+        path: f.path,
+        content: f.content,
+      }));
+    })(),
     snapshotCount: session.snapshots.length,
     timelineCount: session.timeline.length,
   };
@@ -157,10 +207,16 @@ export function formatPacketAsMarkdown(packet: SessionExportPacket): string {
   if (packet.evaluation) {
     lines.push("## Evaluation & Decision", "");
     lines.push(`- **Final Decision**: ${packet.evaluation.decision ?? "Pending"}`);
-    lines.push(`- **AI Weighted Score**: ${packet.evaluation.aiWeightedScore} / 100`);
+    lines.push(
+      `- **AI Weighted Score**: ${packet.evaluation.aiWeightedScore !== null ? `${packet.evaluation.aiWeightedScore} / 100` : "Incomplete / Manual"}`
+    );
     if (packet.evaluation.finalWeightedScore !== null) {
+      const deltaLabel =
+        packet.evaluation.humanAiDelta !== null
+          ? String(packet.evaluation.humanAiDelta)
+          : "N/A (Manual)";
       lines.push(
-        `- **Final Weighted Score**: ${packet.evaluation.finalWeightedScore} / 100 (Human-AI Delta: ${packet.evaluation.humanAiDelta})`
+        `- **Final Weighted Score**: ${packet.evaluation.finalWeightedScore} / 100 (Human-AI Delta: ${deltaLabel})`
       );
     }
     lines.push("", `**AI Summary**: ${packet.evaluation.aiSummary}`, "");
@@ -177,14 +233,31 @@ export function formatPacketAsMarkdown(packet: SessionExportPacket): string {
       }
       lines.push("");
     }
+    lines.push(
+      `- **Revealed Phases**: ${packet.revealedPhaseIds.length > 0 ? packet.revealedPhaseIds.join(", ") : "Base problem only"}`
+    );
     lines.push("### Rubric Breakdown", "");
-    for (const dim of packet.evaluation.aiDimensions) {
-      const ov = packet.evaluation.interviewerOverrides.find(
-        (o) => o.dimensionKey === dim.dimensionKey
-      );
-      lines.push(
-        `- **${dim.dimensionKey}**: AI=${dim.score}/4${ov ? ` -> Interviewer=${ov.score}/4` : ""} — ${dim.rationale} *(Evidence: ${dim.evidenceRefs.join(", ")})*`
-      );
+    const revealedSet = new Set(packet.revealedPhaseIds);
+    for (const rDim of packet.rubric) {
+      const applicable = !rDim.phaseId || revealedSet.has(rDim.phaseId);
+      if (!applicable) {
+        lines.push(`- **${rDim.name}** (${rDim.weight}%): N/A (Phase Unrevealed)`);
+        continue;
+      }
+      const aiDim = packet.evaluation.aiDimensions.find((d) => d.dimensionKey === rDim.key);
+      const ov = packet.evaluation.interviewerOverrides.find((o) => o.dimensionKey === rDim.key);
+      const aiLabel =
+        aiDim && !aiDim.insufficientEvidence
+          ? `AI=${aiDim.score}/4`
+          : "AI=Insufficient evidence";
+      const ovLabel = ov ? ` -> Final=${ov.score}/4` : "";
+      const rationaleParts = [aiDim?.rationale, ov?.note ? `Interviewer note: ${ov.note}` : null].filter(Boolean);
+      const rationale = rationaleParts.length > 0 ? rationaleParts.join(" | ") : "Manual evaluation";
+      const evStr =
+        aiDim && aiDim.evidenceRefs.length > 0
+          ? ` *(Evidence: ${aiDim.evidenceRefs.join(", ")})*`
+          : "";
+      lines.push(`- **${rDim.name}** (${rDim.weight}%): ${aiLabel}${ovLabel} — ${rationale}${evStr}`);
     }
     lines.push("");
   }
@@ -218,7 +291,12 @@ export function formatPacketAsMarkdown(packet: SessionExportPacket): string {
   lines.push("## Final Workspace Files", "");
   for (const file of packet.finalFiles) {
     lines.push(`### \`${file.path}\``);
-    lines.push("```", file.content, "```", "");
+    const maxTicks = Math.max(
+      3,
+      ...Array.from(file.content.matchAll(/`+/g), (m) => m[0].length + 1)
+    );
+    const fence = "`".repeat(maxTicks);
+    lines.push(fence, file.content, fence, "");
   }
 
   return lines.join("\n");
@@ -229,24 +307,41 @@ export function formatPacketAsMarkdown(packet: SessionExportPacket): string {
  * styled with the organization's BrandConfig so hiring committees can review offline.
  */
 export function formatPacketAsHtml(packet: SessionExportPacket, brand: BrandConfig): string {
+  const fallbackMonogram = escapeHtml(brand.appName.slice(0, 2).toUpperCase() || "AI");
   const logoHtml = brand.logoUrl
-    ? `<img src="${escapeHtml(brand.logoUrl)}" alt="${escapeHtml(brand.appName)}" style="height:32px;width:32px;object-fit:contain;border-radius:8px;background:#fff;padding:2px;border:1px solid #e2e8f0;" />`
-    : `<div style="height:32px;width:32px;border-radius:8px;background:${escapeHtml(brand.primaryColor)};color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:14px;">AI</div>`;
+    ? `<img src="${escapeHtml(brand.logoUrl)}" alt="${escapeHtml(brand.appName)}" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" style="height:32px;width:32px;object-fit:contain;border-radius:8px;background:#fff;padding:2px;border:1px solid #e2e8f0;" /><div style="display:none;height:32px;width:32px;border-radius:8px;background:${escapeHtml(brand.primaryColor)};color:#fff;align-items:center;justify-content:center;font-weight:700;font-size:14px;">${fallbackMonogram}</div>`
+    : `<div style="height:32px;width:32px;border-radius:8px;background:${escapeHtml(brand.primaryColor)};color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:14px;">${fallbackMonogram}</div>`;
 
-  const rubricRows = (packet.evaluation?.aiDimensions ?? [])
-    .map((dim) => {
-      const ov = packet.evaluation?.interviewerOverrides.find(
-        (o) => o.dimensionKey === dim.dimensionKey
-      );
-      const refs = dim.evidenceRefs
+  const revealedSet = new Set(packet.revealedPhaseIds ?? []);
+  const rubricRows = packet.rubric
+    .map((rDim) => {
+      const applicable = !rDim.phaseId || revealedSet.has(rDim.phaseId);
+      if (!applicable) {
+        return `<div class="card" style="opacity:0.65;">
+          <div class="row-between">
+            <strong>${escapeHtml(rDim.name)} (${rDim.weight}%)</strong>
+            <span><em>N/A (Phase Unrevealed)</em></span>
+          </div>
+        </div>`;
+      }
+      const aiDim = packet.evaluation?.aiDimensions.find((d) => d.dimensionKey === rDim.key);
+      const ov = packet.evaluation?.interviewerOverrides.find((o) => o.dimensionKey === rDim.key);
+      const aiLabel =
+        aiDim && !aiDim.insufficientEvidence
+          ? `AI: <b>${aiDim.score}/4</b>`
+          : `AI: <b>Insufficient evidence</b>`;
+      const finalLabel = ov ? ` &rarr; Final: <b>${ov.score}/4</b>` : "";
+      const refs = (aiDim?.evidenceRefs ?? [])
         .map((r) => `<code class="chip">${escapeHtml(r)}</code>`)
         .join(" ");
+      const rationaleParts = [aiDim?.rationale, ov?.note ? `Interviewer note: ${ov.note}` : null].filter(Boolean);
+      const rationale = rationaleParts.length > 0 ? rationaleParts.join(" | ") : "Manual evaluation";
       return `<div class="card">
         <div class="row-between">
-          <strong>${escapeHtml(dim.dimensionKey)}</strong>
-          <span>AI: <b>${dim.score}/4</b>${ov ? ` &rarr; Final: <b>${ov.score}/4</b>` : ""}</span>
+          <strong>${escapeHtml(rDim.name)} (${rDim.weight}%)</strong>
+          <span>${aiLabel}${finalLabel}</span>
         </div>
-        <p>${escapeHtml(dim.rationale)}</p>
+        <p>${escapeHtml(rationale)}</p>
         <div>${refs}</div>
       </div>`;
     })
@@ -261,8 +356,8 @@ export function formatPacketAsHtml(packet: SessionExportPacket, brand: BrandConf
 
   const chatHtml = packet.aiTranscript
     .map(
-      (m) => `<div class="card ${m.role === "USER" ? "user-msg" : ""}">
-        <div class="meta"><b>${escapeHtml(m.role)}</b>${m.planMode ? " [Plan Mode]" : ""} • applied=${m.appliedCount} • kept=${m.hunksKept} • undone=${m.hunksUndone} • ${m.tokens} tok</div>
+      (m) => `<div id="chat-${escapeHtml(m.id)}" class="card ${m.role === "USER" ? "user-msg" : ""}">
+        <div class="meta"><b>${escapeHtml(m.role)}</b> <code class="chip">chat:${escapeHtml(m.id)}</code>${m.planMode ? " [Plan Mode]" : ""} • applied=${m.appliedCount} • kept=${m.hunksKept} • undone=${m.hunksUndone} • ${m.tokens} tok</div>
         <pre class="prose">${escapeHtml(m.content)}</pre>
       </div>`
     )
@@ -342,13 +437,25 @@ export function formatPacketAsHtml(packet: SessionExportPacket, brand: BrandConf
   <main>
     <h1 style="margin:0 0 4px;">${escapeHtml(packet.session.candidateName)}</h1>
     <div style="font-size:13px;color:#64748b;margin-bottom:18px;">
-      ${escapeHtml(packet.session.candidateEmail)} • Interviewer: ${escapeHtml(packet.session.interviewer.name)} • Model: ${escapeHtml(packet.session.codingModel.name)} • Exported ${escapeHtml(packet.exportedAt)}
+      ${escapeHtml(packet.session.candidateEmail)} • Interviewer: ${escapeHtml(packet.session.interviewer.name)} • Model: ${escapeHtml(packet.session.codingModel.name)} • Revealed Phases: ${escapeHtml(packet.revealedPhaseIds.length > 0 ? packet.revealedPhaseIds.join(", ") : "Base problem only")} • Exported ${escapeHtml(packet.exportedAt)}
     </div>
 
     <div class="kpis">
-      <div class="kpi"><div class="kpi-label">Final Score</div><div class="kpi-val">${packet.evaluation ? (packet.evaluation.finalWeightedScore ?? packet.evaluation.aiWeightedScore).toFixed(1) : "—"} / 100</div></div>
-      <div class="kpi"><div class="kpi-label">AI Score</div><div class="kpi-val">${packet.evaluation ? packet.evaluation.aiWeightedScore.toFixed(1) : "—"} / 100</div></div>
-      <div class="kpi"><div class="kpi-label">Hidden Tests</div><div class="kpi-val">${packet.evaluation?.metrics ? `${packet.evaluation.metrics.hiddenPassed}/${packet.evaluation.metrics.hiddenTotal}` : "—"}</div></div>
+      <div class="kpi"><div class="kpi-label">Final Score</div><div class="kpi-val">${packet.evaluation && packet.evaluation.finalWeightedScore !== null ? `${packet.evaluation.finalWeightedScore.toFixed(1)} / 100` : "Pending"}</div></div>
+      <div class="kpi"><div class="kpi-label">AI Score</div><div class="kpi-val">${packet.evaluation && packet.evaluation.aiWeightedScore !== null ? `${packet.evaluation.aiWeightedScore.toFixed(1)} / 100` : "—"}</div></div>
+      <div class="kpi"><div class="kpi-label">Hidden Tests</div><div class="kpi-val">${
+        !packet.evaluation?.metrics
+          ? "—"
+          : packet.evaluation.metrics.hiddenApplicable === false
+            ? "N/A"
+            : packet.evaluation.metrics.hiddenStatus &&
+                packet.evaluation.metrics.hiddenStatus !== "PASSED" &&
+                packet.evaluation.metrics.hiddenStatus !== "FAILED"
+              ? escapeHtml(
+                  `${packet.evaluation.metrics.hiddenStatus} (${packet.evaluation.metrics.hiddenPassed}/${packet.evaluation.metrics.hiddenTotal})`
+                )
+              : `${packet.evaluation.metrics.hiddenPassed}/${packet.evaluation.metrics.hiddenTotal}`
+      }</div></div>
       <div class="kpi"><div class="kpi-label">AI Turns / Tokens</div><div class="kpi-val">${packet.session.aiTurnsUsed} / ${packet.session.aiTokensUsed.toLocaleString()}</div></div>
     </div>
 

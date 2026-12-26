@@ -1,0 +1,47 @@
+{
+  "slug": "gpu-node-health-controller",
+  "title": "GPU Node Health & Remediation Controller (Python)",
+  "language": "python",
+  "difficulty": "HARD",
+  "defaultDurationMin": 50,
+  "tags": ["python", "sre", "distributed-systems", "gpu-fleet"],
+  "assistantContext": "A 6-file Python GPU fleet health controller: events.py (TelemetryEvent dataclass), policy.py (XID severity classifier), state_store.py (ClusterStateStore & NodeRecord), blast_radius.py (can_isolate_node safety cap), controller.py (NodeHealthController orchestrator). Tests run with stdlib unittest.",
+  "readOnlyFiles": ["README.md", "events.py"],
+  "defaultMaxAiTurns": 20,
+  "defaultMaxAiTokens": 45000,
+  "defaultSystemPrompt": "You are an AI pair-programming assistant in a backend and infrastructure coding interview. Help the candidate analyze cross-module invariants, edge cases, and failure modes concisely. When suggesting replacement code for the active file, wrap the complete updated file inside a single fenced code block.",
+  "rubricRef": {
+    "templateId": "infra-reliability",
+    "weightOverrides": {
+      "correctness": 30,
+      "resilience": 20,
+      "verification": 15,
+      "ai_collaboration": 20
+    },
+    "addDimensions": [
+      {
+        "key": "phase2_flapping",
+        "name": "Phase 2: Link-Flapping Suppression",
+        "description": "Implements rolling-window InfiniBand link-flap suppression while preserving blast-radius caps and ticket idempotency.",
+        "weight": 15,
+        "phaseId": "phase-2-flapping",
+        "anchors": {
+          "1": "Fails to track rolling flap windows or triggers premature/unbounded cordons.",
+          "2": "Counts flaps globally without sliding-window pruning or omits blast-radius/ticket deduplication.",
+          "3": "Correctly implements the 600-second rolling window with blast-radius and ticket idempotency.",
+          "4": "Implements clean rolling-window suppression with edge-case safety and clear persistence trade-offs."
+        }
+      }
+    ]
+  },
+  "hiddenPhases": [
+    {
+      "id": "phase-2-flapping",
+      "title": "Phase 2: InfiniBand Link-Flapping Suppression",
+      "files": ["phases/phase-2-flapping.md"]
+    }
+  ],
+  "hiddenTestPhases": {
+    "test_phase2_flapping.py": "phase-2-flapping"
+  }
+}

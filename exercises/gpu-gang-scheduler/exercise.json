@@ -1,0 +1,21 @@
+{
+  "slug": "gpu-gang-scheduler",
+  "title": "Topology-Aware GPU Gang Scheduler (Go)",
+  "language": "go",
+  "difficulty": "HARD",
+  "defaultDurationMin": 50,
+  "tags": ["go", "scheduler", "gpu-clusters", "concurrency"],
+  "assistantContext": "A multi-file Go gang scheduler for NVLink GPU clusters: go.mod, topology.go, quota.go, placer.go, scheduler.go. Tests run via go test -json ./...",
+  "readOnlyFiles": ["README.md", "go.mod", "topology.go"],
+  "defaultMaxAiTurns": 20,
+  "defaultMaxAiTokens": 45000,
+  "defaultSystemPrompt": "You are an AI pair-programming assistant in a systems and infrastructure Go coding interview. Help the candidate analyze scheduling invariants, NVLink locality, and atomic preemption rollback concisely.",
+  "rubricRef": "infra-reliability",
+  "hiddenPhases": [
+    {
+      "id": "phase-2-preemption",
+      "title": "Phase 2: Priority Preemption & Checkpointing",
+      "files": ["phases/phase-2-preemption.md"]
+    }
+  ]
+}

@@ -34,6 +34,7 @@ export default defineConfig({
         env: {
           ...process.env,
           SANDBOX_MODE: "local-fallback",
+          AIS_ALLOW_TRUSTED_LOCAL_FALLBACK: "true",
         },
       },
 });

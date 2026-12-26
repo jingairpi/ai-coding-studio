@@ -1,0 +1,71 @@
+services:
+  postgres:
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ai_coding_studio
+      POSTGRES_USER: ais
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in environment or .env}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ais -d ai_coding_studio"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  db-init:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PRISMA_PROVIDER: postgresql
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://ais:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/ai_coding_studio
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:?Set BOOTSTRAP_ADMIN_EMAIL}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:?Set BOOTSTRAP_ADMIN_PASSWORD}
+    command:
+      - sh
+      - -c
+      - "node /opt/prisma-cli/node_modules/prisma/build/index.js db push --schema=apps/web/prisma/schema.prisma --skip-generate && node scripts/bootstrap-db.mjs && node scripts/sync-exercises.mjs"
+    restart: "no"
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PRISMA_PROVIDER: postgresql
+    restart: unless-stopped
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    ports:
+      - "3100:3100"
+    # Single-VM Docker sandbox spawns sibling containers via the host Docker daemon.
+    # Bind-mount the SAME directory path on host & container and point TMPDIR at it so
+    # sibling sandbox containers see the exact workspace files created by the app.
+    # For Kubernetes clusters, NEVER mount docker.sock — use deploy/k8s/ (SANDBOX_MODE=k8s) instead.
+    group_add:
+      - "${DOCKER_GID:-0}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${AIS_SANDBOX_TMPDIR:-/tmp/ais-sandbox}:${AIS_SANDBOX_TMPDIR:-/tmp/ais-sandbox}
+    environment:
+      NODE_ENV: production
+      TMPDIR: ${AIS_SANDBOX_TMPDIR:-/tmp/ais-sandbox}
+      DATABASE_URL: postgresql://ais:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/ai_coding_studio
+      SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET (32+ byte random hex)}
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:?Set APP_ENCRYPTION_KEY (32+ byte random hex)}
+      SANDBOX_MODE: ${SANDBOX_MODE:-docker}
+      SANDBOX_REQUIRE_ISOLATION: ${SANDBOX_REQUIRE_ISOLATION:-true}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GOOGLE_GENERATIVE_AI_API_KEY: ${GOOGLE_GENERATIVE_AI_API_KEY:-}
+
+volumes:
+  pgdata:

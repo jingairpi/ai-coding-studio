@@ -1,3 +1,4 @@
+import { computeLineDiffHunks } from "./line-diff.ts";
 import type { CodeFile } from "./types.ts";
 
 export interface DiffSummary {
@@ -6,14 +7,9 @@ export interface DiffSummary {
   linesRemoved: number;
 }
 
-function splitLines(content: string): string[] {
-  if (!content) return [];
-  return content.replace(/\r\n/g, "\n").split("\n");
-}
-
 /**
- * Computes line-level additions/removals and a concise unified diff representation
- * between starter files and current workspace files.
+ * Computes true LCS-based line additions/removals and a concise contextual unified diff
+ * between base files and current workspace files.
  */
 export function computeWorkspaceDiff(
   baseFiles: ReadonlyArray<CodeFile>,
@@ -28,42 +24,47 @@ export function computeWorkspaceDiff(
   let linesRemoved = 0;
   const chunks: string[] = [];
 
-  for (const path of allPaths) {
-    const before = baseMap.get(path) ?? "";
-    const after = currMap.get(path) ?? "";
-    if (before === after) continue;
+  for (const filePath of allPaths) {
+    const inBase = baseMap.has(filePath);
+    const inCurr = currMap.has(filePath);
+    const before = baseMap.get(filePath) ?? "";
+    const after = currMap.get(filePath) ?? "";
+    if (inBase === inCurr && before === after) continue;
 
     filesChanged += 1;
-    const beforeLines = splitLines(before);
-    const afterLines = splitLines(after);
+    const hunks = computeLineDiffHunks(before, after);
+    const afterLines = after ? after.replace(/\r\n/g, "\n").split("\n") : [];
+    const diffLines: string[] = [`--- a/${filePath}`, `+++ b/${filePath}`];
 
-    const beforeSet = new Map<string, number>();
-    for (const line of beforeLines) {
-      beforeSet.set(line, (beforeSet.get(line) ?? 0) + 1);
-    }
-    const afterSet = new Map<string, number>();
-    for (const line of afterLines) {
-      afterSet.set(line, (afterSet.get(line) ?? 0) + 1);
-    }
-
-    const diffLines: string[] = [`--- a/${path}`, `+++ b/${path}`];
-    const maxLen = Math.max(beforeLines.length, afterLines.length);
-    for (let i = 0; i < maxLen; i++) {
-      const b = beforeLines[i];
-      const a = afterLines[i];
-      if (b === a) {
-        if (b !== undefined) diffLines.push(` ${i + 1}: ${b}`);
-      } else {
-        if (b !== undefined) {
-          linesRemoved += 1;
-          diffLines.push(`-${i + 1}: ${b}`);
+    for (const hunk of hunks) {
+      linesRemoved += hunk.removedLines.length;
+      linesAdded += hunk.addedLines.length;
+      diffLines.push(
+        `@@ -${hunk.beforeStartLine},${hunk.removedLines.length} +${hunk.afterStartLine},${hunk.addedLines.length} @@`
+      );
+      // Include up to 2 lines of preceding context for readability
+      const ctxStart = Math.max(1, hunk.afterStartLine - 2);
+      for (let ln = ctxStart; ln < hunk.afterStartLine; ln++) {
+        if (afterLines[ln - 1] !== undefined) {
+          diffLines.push(` ${ln}: ${afterLines[ln - 1]}`);
         }
-        if (a !== undefined) {
-          linesAdded += 1;
-          diffLines.push(`+${i + 1}: ${a}`);
+      }
+      for (let i = 0; i < hunk.removedLines.length; i++) {
+        diffLines.push(`-${hunk.beforeStartLine + i}: ${hunk.removedLines[i]}`);
+      }
+      for (let i = 0; i < hunk.addedLines.length; i++) {
+        diffLines.push(`+${hunk.afterStartLine + i}: ${hunk.addedLines[i]}`);
+      }
+      // Include up to 2 lines of trailing context
+      const trailingStart = hunk.afterEndLine + 1;
+      const trailingEnd = Math.min(afterLines.length, trailingStart + 1);
+      for (let ln = trailingStart; ln <= trailingEnd; ln++) {
+        if (afterLines[ln - 1] !== undefined) {
+          diffLines.push(` ${ln}: ${afterLines[ln - 1]}`);
         }
       }
     }
+
     chunks.push(diffLines.join("\n"));
   }
 

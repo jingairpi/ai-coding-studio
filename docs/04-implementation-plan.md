@@ -1,25 +1,62 @@
-# 实施计划（Implementation Plan）
+# Implementation Plan
 
-- **上游文档**：[01-prd.md](./01-prd.md)、[02-design.md](./02-design.md)、[03-design-verification.md](./03-design-verification.md)
+- **Upstream Documents**: [01-prd.md](./01-prd.md), [02-design.md](./02-design.md), [03-design-verification.md](./03-design-verification.md)
+- **Live Verification Report**: [05-verification-report.md](./05-verification-report.md)
 
 ---
 
-## 1. 模块架构与核心交付
+## 1. Dependency-Ordered Delivery Workstreams
 
-| 模块 | 职责与核心能力 | 质量门禁 |
+Each workstream contains only essential deliverables, upstream dependencies, and exit gates, supporting both lightweight local operation and multi-replica cloud Kubernetes deployment without Redis or Kafka.
+
+| Order | Workstream | Dependencies | Core Deliverables (Modules) | Exit Gate |
+| :---: | :--- | :--- | :--- | :--- |
+| **1** | **Domain Contracts & Data Model** | None | `packages/shared` (Zod schemas, optional `phaseId`, base-dimension constraint, frozen model configs, state machine, applicability filtering & renormalized scoring, line-level diff & security validators) + `apps/web/prisma/schema.prisma` (`evaluationEpoch`, `evaluationLeaseUntil`, `activeChatTurnToken/ExpiresAt`, `consentAcceptedAt`, nullable `aiWeightedScore`) + `scripts/prisma-prepare.mjs` dual-DB helper | `npm test -w @ais/shared` green; covers AC-08 and AC-10 domain rules |
+| **2** | **Team Accounts, Session Lifecycle & Cross-Replica Consistency** | 1 | `/admin/users` & `/api/admin/users` (row-locked last-admin protection, audit-safe deletion, password-reset cookie revocation), split `/api/health` (`?live=1` liveness vs DB+schema readiness), object-level session ownership & private note isolation, single-transaction `freezeSubmissionAndCreateSnapshot()`, DB-ordered gap-free SSE catch-up with cross-pod presence/binding sync, periodic 30s expired-lease recovery + active lease renewal | `apps/web/test/security-dto.test.ts` green; covers AC-01 to AC-04 and AC-11 core logic |
+| **3** | **Multi-Mode Sandbox (K8s Pod / Docker / Local) & AI Orchestration** | 1 | `packages/sandbox` (K8s ephemeral Pod executor `k8s-executor.ts` with independent Pod suffix, PAX tar, head/tail log preservation, separate startup/execution deadlines; Docker Fail-Closed with `docker rm -f` timeout cleanup, exit `137 -> TIMEOUT` with resource-limit notice in `stderr` header, `125/126/127` and K8s infra errors -> `UNAVAILABLE`; per-run random nonce; exact Python/TS/Go single-test matching) + `packages/ai` (AES-256-GCM, context compaction, secret redaction) + local + DB lease AI turn mutual exclusion & joint token budget clamping | `npm test -w @ais/sandbox` and `npm test -w @ais/ai` green; covers Mock K8s API, exact/zero-match tests, Fail-Closed, and redaction |
+| **4** | **Hybrid Evaluation, Manual Fallback & Decision Locking** | 2, 3 | `runEvaluationPipeline()` (reads frozen `SUBMIT` snapshot, 60s lease renewal, phase-scoped filtering without falling back to unrevealed tests, `UNAVAILABLE -> EVALUATION_FAILED`, epoch-guarded atomic commit & resubmission re-trigger) + `verifyEvidenceRefs()` (snapshot line bounds & concrete artifact citation gate) + `decision/route.ts` (`expectedEvaluationEpoch` enforcement, atomic `DECIDED` lock, `EVALUATION_FAILED` manual completion) | Covers AC-08 and AC-10 scoring and evaluation invariants |
+| **5** | **UI/UX Refinements, Cloud-Native Packaging & E2E Validation** | 2, 3, 4 | Three-role UI (resizable split-pane IDE, safe `MarkdownContent` renderer, submit confirmation modal, clickable evidence deep-link jumps, Monaco inline diff, Follow Candidate, Team & Branding views), `Dockerfile` (self-contained `/opt/prisma-cli` + `scripts/bootstrap-db.mjs` + `docker-cli`), `docker-compose.yml` (strict required secrets, `PGDATA`, `db-init`, shared `AIS_SANDBOX_TMPDIR` mount), `deploy/k8s/` Kustomize manifests (`00`–`06` incl. `ais-sandbox` Deny-All `NetworkPolicy`, `04b-db-init-job.yaml`, `05b-sandbox-gc-cronjob.yaml`), offline HTML exporter, Playwright multi-role & concurrent multi-session E2E tests, refreshed demo GIF/MP4 | `npm run build && npm run test:e2e` green; `docker compose config` & `kubectl kustomize deploy/k8s` clean |
+
+---
+
+## 2. Database Migration, Compatibility & Rollback Strategy
+- **Local Development (SQLite, verified locally)**: Run `npm run db:push` to sync schema and `npm run db:seed` to initialize local sample data.
+- **Container / Cloud Production (PostgreSQL + K8s / Docker Compose)**:
+  1. **Initial Bootstrap**: `Dockerfile` runs `PRISMA_PROVIDER=postgresql node scripts/prisma-prepare.mjs` at build time and bundles `/opt/prisma-cli`, `scripts/bootstrap-db.mjs`, `scripts/exercise-loader.mjs`, and `scripts/sync-exercises.mjs`. Fresh Docker Compose (`db-init`) and Kubernetes (`deploy/k8s/04b-db-init-job.yaml`) clusters execute schema sync, idempotent initial Admin bootstrap, and idempotent exercise catalog sync automatically.
+  2. **Versioned Production Migrations (Recommended for Ongoing Releases)**: Against a **dev/staging** PostgreSQL instance, run `PRISMA_PROVIDER=postgresql node scripts/prisma-prepare.mjs` and `npx prisma migrate dev --schema=apps/web/prisma/schema.prisma --name init`, commit the generated `apps/web/prisma/migrations` directory (never run `migrate dev` against production), back up production PostgreSQL first, and execute `prisma migrate deploy --schema=apps/web/prisma/schema.prisma` in `04b-db-init-job.yaml`.
+  3. **Verification**: Apply `deploy/k8s/`, wait for `ai-coding-studio-db-init` completion, verify `/api/health`, and run live three-language sandbox Pod smoke tests.
+- **Compatibility & Rollback**: Prefer additive nullable/defaulted columns for schema evolution so rolling back application replicas stays backward-compatible; restore pre-release backups if an irreversible migration occurs.
+
+---
+
+## 3. Key Operational Risks & Mitigations
+| Risk | Trigger Signal | Minimal Mitigation |
 | :--- | :--- | :--- |
-| **`packages/shared`** | Zod 领域模型、状态机（含评估中恢复与决策锁定）、确定性加权 Rubric 计分、路径/单测过滤/品牌校验、行级 Hunk Diff 与局部回滚 | `npm test -w @ais/shared` |
-| **`packages/sandbox`** | Docker Fail-Closed 强隔离 + 本地开发降级调度器、每轮随机 Nonce 抗伪造标记、Python/TypeScript/Go 精准单用例过滤、进程组超时强杀与输出截断 | `npm test -w @ais/sandbox` |
-| **`packages/ai`** | AES-256-GCM 凭据加密、多 Provider 工厂、流式编码助手（多文件上下文/Plan Mode/上下文窗口 70% 自动压缩/诊断密钥脱敏）、防注入 Rubric 评估器与证据存在性核验 | `npm test -w @ais/ai` |
-| **`apps/web` 后端** | SQLite/PostgreSQL 可移植 Prisma Schema（含 `evaluationEpoch` 与 `consentAcceptedAt`）、单事务 `appendTimelineEvent`、易失在线态推送、单会话单在途 AI 回合互斥、`REVEAL_PHASE` 非覆盖保护、`RESET_CANDIDATE_BINDING` 即时断连、对象级会话权限、带 CSP 离线品牌 HTML 导出器 | `npm run typecheck && npm test -w @ais/web` |
-| **`apps/web` 前端** | 组织品牌零闪烁主题与定制页、管理员模型/题库/分析工作台、候选人 Monaco 多文件 IDE（原生撤销 + 内联 Hunk Diff + 流式重连 + Plan Mode + 单用例运行 + 命令面板）、面试官实时控制台（在线状态 + 跟随切换 + 阶段揭示 + 结束/恢复 + 评估与决策工作台） | `npm run build && npm run test:e2e` |
+| Missing language container images or unschedulable cluster | Sandbox returns `UNAVAILABLE` | Fail-Closed refuses silent downgrade; pre-pull `python:3.12-alpine`, `node:22-alpine`, `golang:1.23-alpine` or expand cluster node pool |
+| Application Pod crash during evaluation | Stranded `EVALUATING` session | Periodic 30s recovery transitions rows with expired `evaluationLeaseUntil` to `EVALUATION_FAILED` and emits SSE event for retry or manual completion |
+| Orphaned sandbox Pods/ConfigMaps after Pod crash | Leftover objects in `ais-sandbox` | `deploy/k8s/05b-sandbox-gc-cronjob.yaml` runs every 10 minutes from `ai-coding-studio` with cross-namespace RBAC to purge managed objects > 10 minutes old |
+| Upstream LLM outage or invalid API key | Frequent `AI_ERROR` events | Candidates see calm fallback notice and refunded turns; interviewers inspect redacted diagnostics; future sessions can switch to a healthy model profile |
+| Legacy multi-phase problems missing `phaseId` annotations | Hidden tests not filtered on unrevealed phases | Unannotated tests/dimensions default to base scope; verify `hiddenTestPhases` in `exercise.json` or imported `ExercisePackage` JSON before activating multi-phase problems |
 
 ---
 
-## 2. 端到端验证门禁
-每次架构或代码变更必须全部通过以下验证后方可收口：
-1. `npm run typecheck`（全包 0 类型错误）
-2. `npm test`（`@ais/shared`、`@ais/sandbox`、`@ais/ai`、`@ais/web` 全部 Vitest 单元测试通过）
-3. `npm run build`（Next.js 生产构建通过）
-4. `npm run test:e2e`（Playwright 多角色 Computer-Use 端到端闭环通过）
-5. 若在实现或验证中暴露新的设计或需求缺口，先回退更新 [01-prd.md](./01-prd.md) / [02-design.md](./02-design.md) / [03-design-verification.md](./03-design-verification.md) 再推进实现。
+## 4. Quality Gates & Pre-Production Verification Checklist
+
+### 4.1 Automated Pre-Merge Gates (Currently Green)
+- **Automated Pre-Merge Gates (Currently Green)**:
+  1. `npm run check:docs` — 4/4 automated hygiene checks pass (`ZERO_CJK`, `ZERO_VENDOR_BRANDING`, `ZERO_VERSION_TAGS`, `PRD_ZERO_TECH_LEAKS`).
+  2. `npm run typecheck` — 0 TypeScript errors across all 4 packages.
+  3. `npm test` — 95/95 unit & adversarial tests pass (`@ais/shared`, `@ais/sandbox`, `@ais/ai`, `@ais/web`).
+  4. `npm run exercises:validate` — 4/4 standardized exercises pass schema + starter-fail + base-only & phase-revealed reference-solution validation (Python, TypeScript, Go).
+  5. `npm run build` — Prisma Client generation and Next.js optimized build across all 43 application routes.
+  6. `npm run test:e2e` — 4/4 Playwright Computer-Use E2E suites pass (including standardized rubric templates, JSON import/export, multi-user concurrent multi-session isolation, and `/api/health`).
+  7. `docker compose config --quiet` and `kubectl kustomize deploy/k8s` — configuration and manifest rendering pass.
+
+### 4.2 Pre-Production Live Environment Gates (Covering `Partial` Items in `03-design-verification.md`)
+- **Verified Locally on Live Containers & `kind` + Cilium eBPF Cluster (see `05-verification-report.md` §3)**:
+  - Live Docker sandbox (`SANDBOX_MODE=docker`, `python:3.12-alpine`, `node:22-alpine`, `golang:1.23-alpine`): 4/4 exercises validated, `--network=none`, OOM `137 -> TIMEOUT`, exact filtering & crash handling.
+  - Live `kind` (`v1.37.0`) + Cilium eBPF CNI (`v1.20.3`) + PostgreSQL 16 (`deploy/k8s/`): `04b-db-init-job.yaml` bootstrap + idempotent re-sync, 2/2 app replicas `/api/health`, `restricted` PSS enforcement, least-privilege RBAC, Cilium `sandbox-deny-all` `NetworkPolicy` egress blocking (internet, PostgreSQL, App Service, kube-apiserver, DNS), live 3-language ephemeral Pod runs + 6-stage hidden evaluation + decision lock, OOM `137 -> TIMEOUT`, zero leaked sandbox resources, `05b-sandbox-gc-cronjob.yaml` execution, and Playwright browser smoke test.
+- **Remaining Staging / Cloud Pre-Cutover Gates**:
+  - **Live Docker Compose Smoke**: Run `docker compose up --build` against an empty Postgres volume with required secrets and `AIS_SANDBOX_TMPDIR`, verify `db-init` exits `0`, and execute a real Python/TypeScript/Go test run inside a sibling Docker container.
+  - **Multi-Node Cloud Kubernetes Staging**: Verify cloud metadata `169.254.169.254` blocking, multi-node cross-pod SSE delivery, HPA/PDB rollout behavior, Ingress TLS termination, managed PostgreSQL failover, and 20-concurrent-session latency against PRD §7 baselines.
+  - **Additional Integration Tests**: Same-path `REVEAL_PHASE` conflict skip, concurrent save/submit interleaving, mid-evaluation resume + resubmission interleaving, live binding-reset SSE disconnect, post-`DECIDED` concurrent `409` rejection, and offline browser inspection of exported `viewer.html`.

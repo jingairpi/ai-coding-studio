@@ -8,6 +8,7 @@ import {
   Cpu,
   LogOut,
   Palette,
+  UserCog,
   Users,
 } from "lucide-react";
 import { BrandMark, useBrand } from "./BrandProvider";
@@ -31,6 +32,7 @@ export function StaffShell({ user, children }: StaffShellProps) {
     { href: "/admin", label: "Admin Analytics", icon: BarChart3, roles: ["ADMIN"] },
     { href: "/admin/models", label: "AI Models", icon: Cpu, roles: ["ADMIN"] },
     { href: "/admin/problems", label: "Problems & Rubrics", icon: BookOpen, roles: ["ADMIN"] },
+    { href: "/admin/users", label: "Team", icon: UserCog, roles: ["ADMIN"] },
     { href: "/admin/branding", label: "Branding", icon: Palette, roles: ["ADMIN"] },
   ].filter((item) => item.roles.includes(user.role));
 

@@ -1,4 +1,4 @@
-import type { CodeFile } from "./types.ts";
+import type { CodeFile, HiddenPhase } from "./types.ts";
 
 const RESERVED_FILENAMES = new Set([
   "_ais_runner.py",
@@ -7,8 +7,10 @@ const RESERVED_FILENAMES = new Set([
   "_ais_runner.go",
 ]);
 
+const RESERVED_TOP_SEGMENTS = new Set([".tmp", ".gocache", ".gopath"]);
+
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
-const TEST_FILTER_RE = /^[A-Za-z0-9_.:/\- ]{1,160}$/;
+const TEST_FILTER_RE = /^[^\x00-\x1f\x7f;|&`$]{1,1024}$/;
 const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
 const MAX_LOGO_DATA_URI_BYTES = 262_144;
 
@@ -23,6 +25,9 @@ export function sanitizeWorkspacePath(rawPath: string): string {
   }
   if (trimmed.includes("\0") || /[\x00-\x1f]/.test(trimmed)) {
     throw new Error("File path contains invalid control characters");
+  }
+  if (trimmed.includes("::")) {
+    throw new Error(`File path cannot contain reserved delimiter "::": ${rawPath}`);
   }
   if (trimmed.startsWith("/") || /^[a-zA-Z]:/.test(trimmed)) {
     throw new Error(`Absolute file paths are not allowed: ${rawPath}`);
@@ -41,6 +46,9 @@ export function sanitizeWorkspacePath(rawPath: string): string {
 
   const normalized = cleanSegments.join("/");
   const basename = cleanSegments[cleanSegments.length - 1];
+  if (RESERVED_TOP_SEGMENTS.has(cleanSegments[0])) {
+    throw new Error(`Reserved sandbox path is not allowed: ${normalized}`);
+  }
   if (RESERVED_FILENAMES.has(basename)) {
     throw new Error(`Reserved runner filename is not allowed: ${normalized}`);
   }
@@ -50,11 +58,40 @@ export function sanitizeWorkspacePath(rawPath: string): string {
   return normalized;
 }
 
+function pathsCollideAsAncestorOrDescendant(a: string, b: string): boolean {
+  return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+/**
+ * Returns files from unrevealed phases that remain write-protected for the candidate.
+ * Any path already introduced as editable (!readOnly) in starterFiles OR in an already-revealed
+ * phase remains writable even if a later unrevealed phase also references that path.
+ */
+export function getProtectedUnrevealedPhaseFiles(
+  starterFiles: ReadonlyArray<CodeFile>,
+  hiddenPhases: ReadonlyArray<HiddenPhase> = [],
+  revealedPhaseIds: ReadonlySet<string> = new Set()
+): CodeFile[] {
+  const alreadyEditablePaths = new Set<string>([
+    ...starterFiles.filter((f) => !f.readOnly).map((f) => sanitizeWorkspacePath(f.path)),
+    ...hiddenPhases
+      .filter((ph) => revealedPhaseIds.has(ph.id))
+      .flatMap((ph) => ph.files)
+      .filter((f) => !f.readOnly)
+      .map((f) => sanitizeWorkspacePath(f.path)),
+  ]);
+  return hiddenPhases
+    .filter((ph) => !revealedPhaseIds.has(ph.id))
+    .flatMap((ph) => ph.files)
+    .filter((f) => !alreadyEditablePaths.has(sanitizeWorkspacePath(f.path)));
+}
+
 export function assertCandidateCanWritePath(
   rawPath: string,
   starterFiles: ReadonlyArray<CodeFile>,
   hiddenTestFiles: ReadonlyArray<CodeFile>,
-  unrevealedPhaseFiles: ReadonlyArray<CodeFile> = []
+  unrevealedPhaseFiles: ReadonlyArray<CodeFile> = [],
+  existingWorkspacePaths: ReadonlyArray<string> = []
 ): string {
   const normalized = sanitizeWorkspacePath(rawPath);
   const protectedSet = new Set([
@@ -62,25 +99,38 @@ export function assertCandidateCanWritePath(
     ...unrevealedPhaseFiles.map((f) => sanitizeWorkspacePath(f.path)),
   ]);
   if (protectedSet.has(normalized)) {
-    throw new Error(`Cannot write to protected evaluation path: ${normalized}`);
+    throw new Error(`Cannot write to protected path: ${normalized}`);
   }
   const matchingStarter = starterFiles.find(
     (f) => sanitizeWorkspacePath(f.path) === normalized
   );
   if (matchingStarter?.readOnly) {
-    throw new Error(`Cannot modify read-only file: ${normalized}`);
+    throw new Error(`Cannot write to protected path: ${normalized}`);
+  }
+  const allKnownPaths = [
+    ...starterFiles.map((f) => sanitizeWorkspacePath(f.path)),
+    ...hiddenTestFiles.map((f) => sanitizeWorkspacePath(f.path)),
+    ...unrevealedPhaseFiles.map((f) => sanitizeWorkspacePath(f.path)),
+    ...existingWorkspacePaths.map((p) => sanitizeWorkspacePath(p)),
+  ];
+  for (const existing of allKnownPaths) {
+    if (pathsCollideAsAncestorOrDescendant(normalized, existing)) {
+      throw new Error(`Cannot write to protected path: ${normalized}`);
+    }
   }
   return normalized;
 }
 
 export function sanitizeTestNameFilter(rawFilter: string | null | undefined): string | undefined {
   if (!rawFilter) return undefined;
-  const trimmed = rawFilter.trim();
-  if (!trimmed) return undefined;
-  if (!TEST_FILTER_RE.test(trimmed)) {
+  if (rawFilter.length > 1024) {
+    throw new Error("Test name filter exceeds maximum length");
+  }
+  if (!rawFilter.trim()) return undefined;
+  if (!TEST_FILTER_RE.test(rawFilter)) {
     throw new Error("Invalid test name filter characters");
   }
-  return trimmed;
+  return rawFilter;
 }
 
 export function validateHexColor(raw: string): string {

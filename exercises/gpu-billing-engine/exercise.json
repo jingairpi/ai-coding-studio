@@ -1,0 +1,24 @@
+{
+  "slug": "gpu-billing-engine",
+  "title": "GPU Per-Second Metering & SLA Billing Engine (TypeScript)",
+  "language": "typescript",
+  "difficulty": "HARD",
+  "defaultDurationMin": 50,
+  "tags": ["typescript", "billing", "fintech", "metering"],
+  "assistantContext": "A multi-file TypeScript GPU billing engine using Node built-in node:test and BigInt micro-USD arithmetic: src/types.ts, src/pricing.ts, src/metering.ts, src/sla_credit.ts, src/billing_service.ts.",
+  "readOnlyFiles": ["README.md", "src/types.ts"],
+  "defaultMaxAiTurns": 20,
+  "defaultMaxAiTokens": 45000,
+  "defaultSystemPrompt": "You are an AI pair-programming assistant in a backend engineering coding interview. Help the candidate analyze cross-module invariants, precision math, and edge cases concisely. When suggesting replacement code for the active file, wrap the complete updated file inside a single fenced code block.",
+  "rubricRef": "fullstack-api",
+  "hiddenPhases": [
+    {
+      "id": "phase-2-spot-billing",
+      "title": "Phase 2: Spot Preemption Grace Window",
+      "files": ["phases/phase-2-spot-preemption.md"]
+    }
+  ],
+  "hiddenTestPhases": {
+    "billing.phase2.test.ts": "phase-2-spot-billing"
+  }
+}

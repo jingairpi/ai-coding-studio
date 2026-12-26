@@ -73,25 +73,37 @@ export async function POST(req: Request) {
 
     await checkAndEnforceTimeout(session.id);
 
-    session = await prisma.interviewSession.findUnique({
-      where: { id: session.id },
-      include: { codingModel: true },
-    });
-    if (!session) {
+    const hydrated = await prisma.$transaction(
+      async (tx) => {
+        const s = await tx.interviewSession.findUnique({
+          where: { id: session!.id },
+          include: { codingModel: true },
+        });
+        if (!s) return null;
+        const files = await tx.workspaceFile.findMany({ where: { sessionId: s.id } });
+        const aiMessages = await tx.aiMessage.findMany({
+          where: { sessionId: s.id },
+          orderBy: { seq: "asc" },
+        });
+        const visibleRuns = await tx.executionRun.findMany({
+          where: { sessionId: s.id, kind: "VISIBLE" },
+          orderBy: { seq: "desc" },
+        });
+        return { s, files, aiMessages, visibleRuns };
+      },
+      { isolationLevel: "Serializable" }
+    );
+    if (!hydrated) {
       return Response.json({ error: "Session not found" }, { status: 404 });
     }
 
-    const [files, aiMessages, visibleRuns] = await Promise.all([
-      prisma.workspaceFile.findMany({ where: { sessionId: session.id } }),
-      prisma.aiMessage.findMany({ where: { sessionId: session.id }, orderBy: { seq: "asc" } }),
-      prisma.executionRun.findMany({
-        where: { sessionId: session.id, kind: "VISIBLE" },
-        orderBy: { seq: "desc" },
-      }),
-    ]);
-
     return Response.json({
-      session: toCandidateSessionDTO(session, files, aiMessages, visibleRuns),
+      session: toCandidateSessionDTO(
+        hydrated.s,
+        hydrated.files,
+        hydrated.aiMessages,
+        hydrated.visibleRuns
+      ),
     });
   } catch (err) {
     return Response.json(

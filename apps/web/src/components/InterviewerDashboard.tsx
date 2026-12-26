@@ -27,7 +27,7 @@ interface SessionSummary {
   inviteToken: string | null;
   evaluation: {
     status: string;
-    aiWeightedScore: number;
+    aiWeightedScore: number | null;
     finalWeightedScore: number | null;
     decision: string | null;
   } | null;
@@ -88,7 +88,7 @@ export function InterviewerDashboard() {
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     try {
       const qs = new URLSearchParams();
@@ -96,40 +96,65 @@ export function InterviewerDashboard() {
       if (search.trim()) qs.set("q", search.trim());
 
       const [sessRes, probRes, modRes] = await Promise.all([
-        fetch(`/api/sessions?${qs.toString()}`),
-        fetch("/api/admin/problems"),
-        fetch("/api/admin/models"),
+        fetch(`/api/sessions?${qs.toString()}`, { signal }),
+        fetch("/api/admin/problems", { signal }),
+        fetch("/api/admin/models", { signal }),
       ]);
+      if (signal?.aborted) return;
       if (sessRes.ok) {
         const d = await sessRes.json();
         setSessions(d.sessions || []);
       }
+      let loadedProblems: ProblemOption[] = [];
       if (probRes.ok) {
         const d = await probRes.json();
-        const list = d.problems || [];
-        setProblems(list);
-        if (list.length > 0 && !problemId) {
-          setProblemId(list[0].id);
-          setDurationMin(list[0].defaultDurationMin);
+        loadedProblems = d.problems || [];
+        setProblems(loadedProblems);
+        if (loadedProblems.length > 0 && !problemId) {
+          setProblemId(loadedProblems[0].id);
+          setDurationMin(loadedProblems[0].defaultDurationMin);
         }
       }
       if (modRes.ok) {
         const d = await modRes.json();
         const enabled = (d.models || []).filter((m: ModelOption) => m.enabled);
         setModels(enabled);
-        if (enabled.length > 0 && !codingModelId) {
-          setCodingModelId(enabled[0].id);
-          setEvaluatorModelId(enabled[0].id);
+        const codingEligible = enabled.filter(
+          (m: ModelOption) => m.roleScope === "CODING" || m.roleScope === "BOTH"
+        );
+        const evalEligible = enabled.filter(
+          (m: ModelOption) => m.roleScope === "EVALUATOR" || m.roleScope === "BOTH"
+        );
+        if (codingEligible.length > 0 && !codingModelId) {
+          const initialProblem = loadedProblems.find((p) => p.id === (problemId || loadedProblems[0]?.id));
+          const preferredCoding = initialProblem?.defaultCodingModelId
+            ? codingEligible.find((m: ModelOption) => m.id === initialProblem.defaultCodingModelId)
+            : undefined;
+          setCodingModelId(preferredCoding?.id || codingEligible[0].id);
+        }
+        if (evalEligible.length > 0 && !evaluatorModelId) {
+          setEvaluatorModelId(evalEligible[0].id);
         }
       }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
-  }, [statusFilter, search, problemId, codingModelId]);
+  }, [statusFilter, search, problemId, codingModelId, evaluatorModelId]);
 
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    const ctrl = new AbortController();
+    if (!search.trim()) {
+      void loadData(ctrl.signal);
+      return () => ctrl.abort();
+    }
+    const timer = setTimeout(() => void loadData(ctrl.signal), 120);
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [loadData, search]);
 
   async function handleCreateSession(e: React.FormEvent) {
     e.preventDefault();
@@ -218,7 +243,10 @@ export function InterviewerDashboard() {
           <option value="SCHEDULED">Scheduled</option>
           <option value="LOBBY">Lobby</option>
           <option value="ACTIVE">Active (Live)</option>
+          <option value="SUBMITTED">Submitted</option>
+          <option value="TIMED_OUT">Timed Out</option>
           <option value="EVALUATING">Evaluating</option>
+          <option value="EVALUATION_FAILED">Evaluation Failed</option>
           <option value="REVIEWED">Reviewed (Pending Decision)</option>
           <option value="DECIDED">Decided</option>
         </select>
@@ -283,7 +311,9 @@ export function InterviewerDashboard() {
                     {s.evaluation ? (
                       <div>
                         <div className="font-semibold text-slate-900">
-                          {(s.evaluation.finalWeightedScore ?? s.evaluation.aiWeightedScore).toFixed(1)} / 100
+                          {(s.evaluation.finalWeightedScore ?? s.evaluation.aiWeightedScore) !== null
+                            ? `${(s.evaluation.finalWeightedScore ?? s.evaluation.aiWeightedScore)!.toFixed(1)} / 100`
+                            : "Manual review"}
                         </div>
                         <div className="text-[11px] text-slate-500">
                           {s.evaluation.decision || "Pending human decision"}
@@ -383,7 +413,23 @@ export function InterviewerDashboard() {
                 <select
                   data-testid="create-problem-select"
                   value={problemId}
-                  onChange={(e) => setProblemId(e.target.value)}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setProblemId(nextId);
+                    const matched = problems.find((p) => p.id === nextId);
+                    if (matched) {
+                      setDurationMin(matched.defaultDurationMin);
+                      if (matched.defaultCodingModelId) {
+                        const eligible = models.find(
+                          (m) =>
+                            m.id === matched.defaultCodingModelId &&
+                            m.enabled &&
+                            (m.roleScope === "CODING" || m.roleScope === "BOTH")
+                        );
+                        if (eligible) setCodingModelId(eligible.id);
+                      }
+                    }
+                  }}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
                 >
                   {problems.map((p) => (
@@ -405,11 +451,13 @@ export function InterviewerDashboard() {
                     onChange={(e) => setCodingModelId(e.target.value)}
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
                   >
-                    {models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name} ({m.provider})
-                      </option>
-                    ))}
+                    {models
+                      .filter((m) => m.roleScope === "CODING" || m.roleScope === "BOTH")
+                      .map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name} ({m.provider})
+                        </option>
+                      ))}
                   </select>
                 </div>
                 <div>
@@ -422,11 +470,13 @@ export function InterviewerDashboard() {
                     onChange={(e) => setEvaluatorModelId(e.target.value)}
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
                   >
-                    {models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name} ({m.provider})
-                      </option>
-                    ))}
+                    {models
+                      .filter((m) => m.roleScope === "EVALUATOR" || m.roleScope === "BOTH")
+                      .map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name} ({m.provider})
+                        </option>
+                      ))}
                   </select>
                 </div>
               </div>
@@ -456,7 +506,7 @@ export function InterviewerDashboard() {
                 <button
                   type="submit"
                   data-testid="confirm-create-session-btn"
-                  disabled={creating}
+                  disabled={creating || !problemId}
                   className="rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-4 py-2 text-xs font-medium cursor-pointer"
                 >
                   {creating ? "Creating..." : "Create & Generate Invite Link"}

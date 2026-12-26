@@ -6,7 +6,12 @@ import { chromium } from "@playwright/test";
 const PORT = Number(process.env.DEMO_PORT || 3115);
 const BASE_URL = process.env.DEMO_BASE_URL || `http://127.0.0.1:${PORT}`;
 const RAW_DIR = path.resolve(process.cwd(), "test-results/demo-raw");
+const REPO_ROOT = path.resolve(process.cwd(), "../..");
 const VIEWPORT = { width: 1280, height: 760 };
+
+async function readRefFile(slug, relPath) {
+  return fs.readFile(path.join(REPO_ROOT, "exercises", slug, "reference-solution", relPath), "utf8");
+}
 
 async function waitForServer(url, timeoutMs = 30_000) {
   const start = Date.now();
@@ -128,7 +133,11 @@ async function main() {
   const nextBin = path.resolve(process.cwd(), "../../node_modules/.bin/next");
   const server = spawn(nextBin, ["start", "--port", String(PORT)], {
     cwd: process.cwd(),
-    env: { ...process.env, SANDBOX_MODE: "local-fallback" },
+    env: {
+      ...process.env,
+      SANDBOX_MODE: "local-fallback",
+      AIS_ALLOW_TRUSTED_LOCAL_FALLBACK: "true",
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
   server.stderr.on("data", (d) => process.stderr.write(`[next] ${d}`));
@@ -139,7 +148,7 @@ async function main() {
 
   try {
     // =========================================================================
-    // SCENE 1 (~8s): ADMIN — Configurable Models & Neocloud Multi-File Rubrics
+    // SCENE 1 (~9s): ADMIN — Branding, Users, Models & Standardized Rubrics
     // =========================================================================
     let adminStorage = null;
     {
@@ -155,17 +164,21 @@ async function main() {
       await page.goto(`${BASE_URL}/admin/branding`, { waitUntil: "networkidle" });
       await attachDemoOverlay(page, "ADMIN", "#7c3aed", "1/7 • Configurable Branding — Custom Logo & Color Theme Presets");
       await pause(1200);
-      await page.getByTestId("brand-preset-neocloud-emerald").click();
+      await page.getByTestId("brand-preset-emerald").click();
       await pause(900);
       await page.getByTestId("brand-preset-indigo-studio").click();
       await pause(500);
 
+      await page.goto(`${BASE_URL}/admin/users`, { waitUntil: "networkidle" });
+      await attachDemoOverlay(page, "ADMIN", "#7c3aed", "1/7 • Multi-User Team Management — Concurrent Interviewer Accounts");
+      await pause(1100);
+
       await page.goto(`${BASE_URL}/admin/models`, { waitUntil: "networkidle" });
       await attachDemoOverlay(page, "ADMIN", "#7c3aed", "1/7 • Configurable AI Models (Local Ollama, OpenAI, Anthropic, Gemini)");
-      await pause(1600);
+      await pause(1500);
 
       await page.goto(`${BASE_URL}/admin/problems`, { waitUntil: "networkidle" });
-      await attachDemoOverlay(page, "ADMIN", "#7c3aed", "2/7 • Multi-File Problems, Hidden Phases & Weighted Rubric");
+      await attachDemoOverlay(page, "ADMIN", "#7c3aed", "2/7 • Standardized Exercise Catalog, JSON Import & Rubric Templates");
       await pause(1800);
 
       adminStorage = await ctx.storageState();
@@ -182,7 +195,7 @@ async function main() {
     {
       const { ctx, page } = await createRecordedContext(browser, "02-interviewer-create");
       await page.goto(`${BASE_URL}/login`, { waitUntil: "networkidle" });
-      await attachDemoOverlay(page, "INTERVIEWER", "#0284c7", "3/7 • Interviewer Console — Schedule Neocloud Incident Interview");
+      await attachDemoOverlay(page, "INTERVIEWER", "#0284c7", "3/7 • Interviewer Console — Schedule Multi-File Coding Interview");
       await pause(600);
       await page.getByTestId("quickfill-interviewer").click();
       await pause(250);
@@ -194,7 +207,7 @@ async function main() {
       await page.getByTestId("open-create-session-modal").click();
       await pause(450);
       await humanType(page.getByTestId("create-candidate-name"), "Ada Lovelace", 20);
-      await humanType(page.getByTestId("create-candidate-email"), "ada@neocloud.dev", 16);
+      await humanType(page.getByTestId("create-candidate-email"), "ada@example.com", 16);
 
       const problemSelect = page.getByTestId("create-problem-select");
       const pyVal = await problemSelect
@@ -224,75 +237,62 @@ async function main() {
     }
 
     // =========================================================================
-    // SCENE 3 (~18s): CANDIDATE — Lobby -> Failing Tests -> Fix 4 Modules w/ AI -> Pass
+    // SCENE 3 (~16s): CANDIDATE — Lobby -> Failing Tests -> AI Diff Review -> Solve -> Pass
     // =========================================================================
     let candidateStorage = null;
     {
       const { ctx, page } = await createRecordedContext(browser, "03-candidate-coding");
       await page.goto(`${BASE_URL}/i/${inviteToken}`, { waitUntil: "networkidle" });
       await attachDemoOverlay(page, "CANDIDATE", "#059669", "4/7 • Candidate Lobby — Transparent Recording & AI Budget Notice");
-      await pause(1500);
+      await pause(1400);
       await page.getByTestId("consent-checkbox").check();
       await pause(300);
       await page.getByTestId("start-interview-btn").click();
       await page.getByTestId("run-tests-btn").waitFor({ state: "visible" });
       await pause(900);
 
-      await attachDemoOverlay(page, "CANDIDATE", "#059669", "4/7 • Run Visible Tests on 6-File Starter Repo -> 4 Incidents Failing");
+      await attachDemoOverlay(page, "CANDIDATE", "#059669", "4/7 • Run Visible Tests on 6-File Starter Repo -> Incidents Failing");
       await page.getByTestId("run-tests-btn").click();
       await page.getByTestId("test-run-summary").waitFor({ state: "visible" });
-      await pause(1800);
+      await pause(1600);
 
-      const pyFixSteps = [
-        {
-          file: "policy.py",
-          prompt: "Fix INC-401 XID 31 user fault classification in policy.py",
-          banner: "4/7 • Fix INC-401 (policy.py) via Contextual AI Chat + One-Click Apply",
-          pauseAfter: 1100,
-        },
-        {
-          file: "state_store.py",
-          prompt: "Fix INC-402 stale heartbeat revival in state_store.py",
-          banner: "4/7 • Fix INC-402 (state_store.py) — Prevent Stale Heartbeat Revival",
-          pauseAfter: 800,
-        },
-        {
-          file: "blast_radius.py",
-          prompt: "Fix INC-403 blast radius draining projection in blast_radius.py",
-          banner: "4/7 • Fix INC-403 (blast_radius.py) — Project Post-Isolation Ratio",
-          pauseAfter: 800,
-        },
-        {
-          file: "controller.py",
-          prompt: "Fix INC-404 duplicate hardware ticket deduplication in controller.py",
-          banner: "4/7 • Fix INC-404 (controller.py) — Idempotent Hardware Tickets",
-          pauseAfter: 900,
-        },
+      // Pair with AI Assistant in context of policy.py + Inline Hunk Diff Review
+      await attachDemoOverlay(page, "CANDIDATE", "#059669", "4/7 • Contextual AI Chat + One-Click Apply + Inline Hunk Diff Review");
+      await page.getByRole("button", { name: "policy.py", exact: true }).first().click();
+      await pause(250);
+      await humanType(
+        page.getByTestId("ai-chat-input"),
+        "Review policy.py and check why XID 31 cordons healthy nodes",
+        10
+      );
+      await page.getByTestId("ai-chat-send").click();
+      const applyBtn = page.locator('[data-testid^="apply-code-btn-"]').last();
+      await applyBtn.waitFor({ state: "visible" });
+      await pause(450);
+      await applyBtn.click();
+      await page.getByTestId("ai-hunk-review-bar").waitFor({ state: "visible" });
+      await pause(1100);
+      await page.getByTestId("hunk-keep-all").click();
+      await pause(600);
+
+      // Apply clean multi-file solution edits across policy.py, state_store.py, blast_radius.py, controller.py
+      await attachDemoOverlay(page, "CANDIDATE", "#059669", "4/7 • Implement Verified Fixes Across All 4 Controller Modules");
+      const filesToApply = [
+        { path: "policy.py", content: await readRefFile("gpu-node-health-controller", "policy.py") },
+        { path: "state_store.py", content: await readRefFile("gpu-node-health-controller", "state_store.py") },
+        { path: "blast_radius.py", content: await readRefFile("gpu-node-health-controller", "blast_radius.py") },
+        { path: "controller.py", content: await readRefFile("gpu-node-health-controller", "controller.py") },
       ];
-
-      for (let i = 0; i < pyFixSteps.length; i++) {
-        const step = pyFixSteps[i];
-        await attachDemoOverlay(page, "CANDIDATE", "#059669", step.banner);
-        await page.getByRole("button", { name: step.file, exact: true }).first().click();
-        await pause(200);
-        if (i === 0) {
-          await humanType(page.getByTestId("ai-chat-input"), step.prompt, 10);
-        } else {
-          await page.getByTestId("ai-chat-input").fill(step.prompt);
-          await pause(200);
-        }
-        await page.getByTestId("ai-chat-send").click();
-        const applyBtns = page.locator('[data-testid^="apply-code-btn-"]');
-        await applyBtns.nth(i).waitFor({ state: "visible" });
-        await pause(350);
-        await applyBtns.last().click();
-        if (i === 0) {
-          await page.getByTestId("ai-hunk-review-bar").waitFor({ state: "visible" });
-          await attachDemoOverlay(page, "CANDIDATE", "#059669", "4/7 • Inline Hunk Diff Review (Keep / Undo) Preserving Ctrl+Z");
-          await pause(1100);
-          await page.getByTestId("hunk-keep-all").click();
-        }
-        await pause(step.pauseAfter);
+      for (const f of filesToApply) {
+        await page.evaluate(async (payload) => {
+          await fetch("/api/candidate/files", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+        }, f);
+        await page.getByRole("button", { name: f.path, exact: true }).first().click();
+        await pause(450);
       }
 
       await attachDemoOverlay(page, "CANDIDATE", "#059669", "4/7 • Re-Run Visible Tests -> All 3/3 Incident Suites PASSED");
@@ -336,17 +336,20 @@ async function main() {
       await page.goto(`${BASE_URL}/i/${inviteToken}`, { waitUntil: "networkidle" });
       await page.getByTestId("revealed-phase-banner").waitFor({ state: "visible" });
       await page.getByTestId("open-revealed-phase-btn").click();
-      await attachDemoOverlay(page, "CANDIDATE", "#059669", "5/7 • Live Revealed Phase 2 Brief Opened -> Submit Final Solution");
-      await pause(1600);
+      await attachDemoOverlay(page, "CANDIDATE", "#059669", "5/7 • Live Revealed Phase 2 Brief Opened -> Confirm & Submit");
+      await pause(1300);
       await page.getByTestId("submit-interview-btn").click();
+      await page.getByTestId("submit-confirm-modal").waitFor({ state: "visible" });
+      await pause(1000);
+      await page.getByTestId("confirm-submit-btn").click();
       await page.getByTestId("candidate-submitted-view").waitFor({ state: "visible" });
-      await pause(1400);
+      await pause(1200);
 
       clips.push(await closeAndGetVideoPath(ctx, page));
     }
 
     // =========================================================================
-    // SCENE 5 (~10s): INTERVIEWER — Grounded Auto-Eval, Rubric Override & Decision
+    // SCENE 5 (~10s): INTERVIEWER — Grounded Auto-Eval (Hidden 7/7), Evidence Jump & Decision
     // =========================================================================
     {
       const { ctx, page } = await createRecordedContext(browser, "05-interviewer-eval", interviewerStorage);
@@ -355,21 +358,36 @@ async function main() {
         timeout: 20_000,
       });
       await page.getByTestId("console-tab-evaluation").click();
-      await attachDemoOverlay(page, "INTERVIEWER", "#0284c7", "6/7 • Grounded Auto-Eval (Hidden 4/4, Evidence Refs) & Rubric Calibration");
-      await pause(2300);
+      await attachDemoOverlay(page, "INTERVIEWER", "#0284c7", "6/7 • Grounded Auto-Eval (Hidden 7/7) — Click Evidence to Jump to Code");
+      await pause(1600);
 
-      await page.getByTestId("override-score-ai_verification").selectOption("4");
+      const fileEvBtn = page.locator('[data-testid="evidence-ref-btn"]:has-text("file:")').first();
+      const targetEvBtn = (await fileEvBtn.isVisible())
+        ? fileEvBtn
+        : page.getByTestId("evidence-ref-btn").first();
+      if (await targetEvBtn.isVisible()) {
+        await targetEvBtn.click();
+        await pause(1300);
+        await page.getByTestId("console-tab-evaluation").click();
+        await pause(600);
+      }
+
+      await attachDemoOverlay(page, "INTERVIEWER", "#0284c7", "6/7 • Rubric Calibration, Override Rationale & Final Decision Lock");
+      await page.getByTestId("override-score-ai_collaboration").selectOption("4");
+      await page
+        .getByTestId("override-note-ai_collaboration")
+        .fill("Verified every AI hunk with explicit tests before accepting.");
       await page.getByTestId("decision-select").selectOption("STRONG_HIRE");
       await page
         .getByTestId("interviewer-summary-input")
-        .fill("Strong fleet-SRE instincts: immediately isolated XID 31 user fault vs fatal hardware XIDs.");
+        .fill("Strong systems instincts: cleanly isolated XID 31 user fault vs fatal hardware XIDs.");
       await page
         .getByTestId("decision-rationale-input")
-        .fill("Preserved blast-radius, stale-heartbeat, and ticket-idempotency invariants cleanly across all 4 modules.");
+        .fill("Preserved blast-radius, stale-heartbeat, ticket-idempotency, and Phase 2 flap-window invariants.");
       await pause(600);
       await page.getByTestId("submit-decision-btn").click();
       await page.getByTestId("decision-recorded-banner").waitFor({ state: "visible" });
-      await attachDemoOverlay(page, "INTERVIEWER", "#0284c7", "6/7 • Final Decision Locked (STRONG_HIRE) + Export MD/JSON Artifacts");
+      await attachDemoOverlay(page, "INTERVIEWER", "#0284c7", "6/7 • Final Decision Locked (STRONG_HIRE) + Export HTML/MD/JSON");
       await pause(2200);
 
       clips.push(await closeAndGetVideoPath(ctx, page));
