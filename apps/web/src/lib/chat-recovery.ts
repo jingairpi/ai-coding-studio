@@ -55,16 +55,17 @@ export interface PendingChatTurnState {
 }
 
 export type PendingHydrationDecision =
-  | { action: "RESOLVED_COMPLETED"; nextCursorSeq: number; userAdmitted: true }
-  | { action: "RESOLVED_FAILED"; nextCursorSeq: number; userAdmitted: true }
-  | { action: "RESOLVED_NOT_ADMITTED"; nextCursorSeq: number; userAdmitted: false }
-  | { action: "RESOLVED_IDLE"; nextCursorSeq: number; userAdmitted: boolean }
-  | { action: "KEEP_WAITING"; nextCursorSeq: number; userAdmitted: boolean };
+  | { action: "RESOLVED_COMPLETED"; nextCursorSeq: number; userAdmitted: true; resetConsecutive204?: boolean }
+  | { action: "RESOLVED_FAILED"; nextCursorSeq: number; userAdmitted: true; resetConsecutive204?: boolean }
+  | { action: "RESOLVED_NOT_ADMITTED"; nextCursorSeq: number; userAdmitted: false; resetConsecutive204?: boolean }
+  | { action: "RESOLVED_IDLE"; nextCursorSeq: number; userAdmitted: boolean; resetConsecutive204?: boolean }
+  | { action: "KEEP_WAITING"; nextCursorSeq: number; userAdmitted: boolean; resetConsecutive204?: boolean };
 
 /**
  * Pure state-transition decision for persistent chat recovery upon receiving an authoritative
  * session hydration snapshot. Compares generic reload completion against immutable `baselineSeq`
- * (never the advancing `cursorSeq`) and confirms non-admission only after two consecutive 204s.
+ * (never the advancing `cursorSeq`), confirms non-admission only after two consecutive 204s,
+ * and invalidates prior pre-admission 204s whenever a newly observed PENDING USER arrives.
  */
 export function evaluatePendingChatHydration(
   pending: Pick<PendingChatTurnState, "clientRequestId" | "baselineSeq" | "cursorSeq" | "userAdmitted">,
@@ -83,6 +84,16 @@ export function evaluatePendingChatHydration(
       return { action: "RESOLVED_FAILED", nextCursorSeq, userAdmitted: true };
     }
     if (turnStatus.status === "PENDING") {
+      // If USER was NOT previously known to be admitted, prior 204 responses occurred BEFORE
+      // delayed admission completed — invalidate them and keep waiting for the live turn!
+      if (!pending.userAdmitted) {
+        return {
+          action: "KEEP_WAITING",
+          nextCursorSeq,
+          userAdmitted: true,
+          resetConsecutive204: true,
+        };
+      }
       if (got204 && consecutive204 >= 2) {
         return { action: "RESOLVED_FAILED", nextCursorSeq, userAdmitted: true };
       }

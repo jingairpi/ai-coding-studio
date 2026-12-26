@@ -1,6 +1,10 @@
 import http from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
-import { estimateExerciseArchiveBytes, MAX_EXERCISE_PACKAGE_TAR_BYTES } from "@ais/shared";
+import {
+  estimateExerciseArchiveBytes,
+  estimateTarEntryBytes,
+  MAX_EXERCISE_PACKAGE_TAR_BYTES,
+} from "@ais/shared";
 import { buildTarBuffer, executeInSandbox } from "../src/index.ts";
 import { buildNodeRunnerScript, buildPythonRunnerScript } from "../src/runners.ts";
 
@@ -598,21 +602,44 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
   });
 
   it("keeps real buildTarBuffer() archive strictly below Kubernetes 1 MiB ConfigMap limit at max package + candidate budgets", () => {
-    // Construct a valid package right at the 256 KiB archive budget (multibyte long test paths)
-    const starterFiles = [{ path: "app.py", content: "a".repeat(60_000), readOnly: false }];
-    const visibleTests = Array.from({ length: 40 }, (_, i) => ({
-      path: `tests/${"é".repeat(35)}/test_vis_${String(i).padStart(2, "0")}.py`,
+    // 1. Verify estimateTarEntryBytes >= actual tar entry bytes across ASCII, short Unicode, and long multibyte paths
+    for (const sample of [
+      { path: "a.py", content: "" },
+      { path: "é.py", content: "x" },
+      { path: "tests/test_é12.py", content: "import unittest\n" },
+      { path: `tests/${"a".repeat(130)}/test_long.py`, content: "pass\n" },
+      { path: `tests/${"é".repeat(45)}/${"α".repeat(45)}/test_mb.py`, content: "y".repeat(513) },
+    ]) {
+      const actualEntryBytes = buildTarBuffer([sample]).length - 1024;
+      const estimatedEntryBytes = estimateTarEntryBytes(
+        sample.path,
+        Buffer.byteLength(sample.content, "utf8")
+      );
+      expect(estimatedEntryBytes, sample.path).toBeGreaterThanOrEqual(actualEntryBytes);
+    }
+
+    // 2. Construct a valid package right at the 256 KiB cap (258..262 KiB) including short Unicode
+    //    test paths AND 80 empty editable starter files that each trigger +512 B block growth when edited.
+    const emptyEditableStarters = Array.from({ length: 80 }, (_, i) => ({
+      path: `src/m_${String(i).padStart(2, "0")}.py`,
+      content: "",
+      readOnly: false,
+    }));
+    const mainStarter = { path: "app.py", content: "a".repeat(86_000), readOnly: false };
+    const starterFiles = [mainStarter, ...emptyEditableStarters];
+    const visibleTests = Array.from({ length: 25 }, (_, i) => ({
+      path: `tests/test_é_${String(i).padStart(2, "0")}.py`,
       content: "import unittest\n",
       readOnly: true,
     }));
     const hiddenTests = [
-      { path: "tests/test_hidden.py", content: "h".repeat(30_000), readOnly: true },
+      { path: "tests/test_hidden.py", content: "h".repeat(12_000), readOnly: true },
     ];
     const hiddenPhases = [
       {
         id: "phase-2",
         title: "Phase 2",
-        files: [{ path: "phase2.py", content: "p".repeat(30_000), readOnly: false }],
+        files: [{ path: "phase2.py", content: "p".repeat(10_000), readOnly: false }],
       },
     ];
 
@@ -622,12 +649,15 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       hiddenTests,
       hiddenPhases,
     });
+    expect(est).toBeGreaterThanOrEqual(256_000);
     expect(est).toBeLessThanOrEqual(MAX_EXERCISE_PACKAGE_TAR_BYTES);
 
-    // Add 50 candidate-created files with 190-char multibyte paths totaling 550,000 bytes
+    // Candidate adds 1 byte to every one of the 80 empty starter files (80 B content, +40,960 B tar padding)
+    // plus 50 candidate-created files with long multibyte paths using the remaining 549,920 bytes (= 550,000 B total).
+    const editedEmptyStarters = emptyEditableStarters.map((f) => ({ ...f, content: "x" }));
     const candidateFiles = Array.from({ length: 50 }, (_, i) => ({
       path: `cand/${"β".repeat(45)}/${"γ".repeat(45)}/f_${String(i).padStart(2, "0")}.py`,
-      content: "x".repeat(11_000),
+      content: "x".repeat(i === 0 ? 10_920 : 11_000),
     }));
     const allTestPaths = [...visibleTests, ...hiddenTests].map((t) => t.path);
     const pyRunnerContent = buildPythonRunnerScript("__AIS_RESULT_TEST__:", allTestPaths);
@@ -638,7 +668,8 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       ["_ais_runner.mjs", nodeRunnerContent],
     ] as const) {
       const tarBuf = buildTarBuffer([
-        ...starterFiles,
+        mainStarter,
+        ...editedEmptyStarters,
         ...visibleTests,
         ...hiddenTests,
         ...hiddenPhases.flatMap((ph) => ph.files),

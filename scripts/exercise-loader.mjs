@@ -454,19 +454,33 @@ export function validateNormalizedExercise(ex) {
   }
 
   // Enforce the exact same 256 KiB total sandbox archive budget as packages/shared/src/exercise-package.ts
-  // (exact UTF-8 PAX block rounding + generated runner size with embedded test paths).
+  // (exact UTF-8 PAX block rounding incl. short non-ASCII paths + 512 B editable rounding growth + runner).
   const MAX_EXERCISE_PACKAGE_TAR_BYTES = 262_144;
   const estimateTarEntryBytes = (pathStr, contentBytes) => {
     const pathBytes = Buffer.byteLength(pathStr, "utf8");
-    const paxBlocks = pathBytes > 99 ? 512 + Math.ceil((pathBytes + 16) / 512) * 512 : 0;
+    const needsPax = pathBytes > 99 || /[^\x20-\x7e]/.test(pathStr);
+    const paxBlocks = needsPax ? 512 + Math.ceil((pathBytes + 16) / 512) * 512 : 0;
     return paxBlocks + 512 + Math.ceil(contentBytes / 512) * 512;
   };
-  const filesTarBytes = [
-    ...ex.starterFiles,
+  const officialEditableFiles = [
+    ...ex.starterFiles.filter((f) => !f.readOnly),
+    ...ex.hiddenPhases.flatMap((ph) => ph.files.filter((f) => !f.readOnly)),
+  ];
+  const officialReadOnlyFiles = [
+    ...ex.starterFiles.filter((f) => f.readOnly),
+    ...ex.hiddenPhases.flatMap((ph) => ph.files.filter((f) => f.readOnly)),
     ...ex.visibleTests,
     ...ex.hiddenTests,
-    ...ex.hiddenPhases.flatMap((ph) => ph.files),
-  ].reduce((sum, f) => sum + estimateTarEntryBytes(f.path, Buffer.byteLength(f.content, "utf8")), 0);
+  ];
+  const filesTarBytes =
+    officialEditableFiles.reduce(
+      (sum, f) => sum + estimateTarEntryBytes(f.path, Buffer.byteLength(f.content, "utf8")) + 512,
+      0
+    ) +
+    officialReadOnlyFiles.reduce(
+      (sum, f) => sum + estimateTarEntryBytes(f.path, Buffer.byteLength(f.content, "utf8")),
+      0
+    );
   const embeddedTestPathsBytes = [...ex.visibleTests, ...ex.hiddenTests].reduce(
     (sum, t) => sum + Buffer.byteLength(JSON.stringify(t.path), "utf8") + 2,
     16

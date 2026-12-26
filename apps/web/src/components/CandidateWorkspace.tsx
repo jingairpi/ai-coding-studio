@@ -558,6 +558,9 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
               consecutive204
             );
             curPending.cursorSeq = decision.nextCursorSeq;
+            if (decision.resetConsecutive204) {
+              consecutive204 = 0;
+            }
             if (decision.userAdmitted) {
               curPending.userAdmitted = true;
               curPending.draftText = undefined;
@@ -1173,8 +1176,12 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
               return { outcome: "RECOVERED", userAdmitted: true, lastSeq: currentCursor };
             }
             if (status.status === "PENDING") {
+              const wasAlreadyAdmitted = userAdmitted;
               userAdmitted = true;
-              if (gotIdle204 && consecutive204 >= 2) {
+              if (!wasAlreadyAdmitted) {
+                // Delayed admission just landed AFTER prior 204(s): invalidate stale idle counts.
+                consecutive204 = 0;
+              } else if (gotIdle204 && consecutive204 >= 2) {
                 setStreamingText(null);
                 setChatError(
                   "The previous AI assistant turn did not complete. Your turn budget was preserved; you may retry."

@@ -114,8 +114,9 @@ function utf8ByteLength(s: string): number {
  */
 export function estimateTarEntryBytes(pathStr: string, contentBytes: number): number {
   const pathBytes = utf8ByteLength(pathStr);
-  // PAX record format: `<len> path=<path>\n` (at most pathBytes + 16 bytes for length prefix/key/newline)
-  const paxBlocks = pathBytes > 99 ? 512 + Math.ceil((pathBytes + 16) / 512) * 512 : 0;
+  // Matches buildTarBuffer() in @ais/sandbox: emits PAX blocks for paths > 99 bytes OR any non-ASCII char.
+  const needsPax = pathBytes > 99 || /[^\x20-\x7e]/.test(pathStr);
+  const paxBlocks = needsPax ? 512 + Math.ceil((pathBytes + 16) / 512) * 512 : 0;
   const ustarHeader = 512;
   const contentBlocks = Math.ceil(contentBytes / 512) * 512;
   return paxBlocks + ustarHeader + contentBlocks;
@@ -123,28 +124,41 @@ export function estimateTarEntryBytes(pathStr: string, contentBytes: number): nu
 
 /**
  * Computes the worst-case Kubernetes sandbox PAX tar footprint of an exercise package:
- * ALL starterFiles + visibleTests + hiddenTests + all hiddenPhases[].files + the generated
+ * ALL starterFiles + visibleTests + hiddenTests + all hiddenPhases[].files (plus 512 B
+ * worst-case content-block rounding growth per editable official file) + the generated
  * test runner script (which embeds all official test paths as JSON).
  * Bounded to `MAX_EXERCISE_PACKAGE_TAR_BYTES` (256 KiB) so adding up to 550 KB of candidate
  * edits across <= 50 candidate-created files (<= 50 * 2,560 B tar overhead) + 1,024 B EOF
  * trailer is guaranteed <= 941,168 B < 1,048,576 B (Kubernetes 1 MiB ConfigMap limit).
  */
 export function estimateExerciseArchiveBytes(pkg: {
-  starterFiles: ReadonlyArray<Pick<CodeFile, "path" | "content">>;
+  starterFiles: ReadonlyArray<Pick<CodeFile, "path" | "content" | "readOnly">>;
   visibleTests: ReadonlyArray<Pick<CodeFile, "path" | "content">>;
   hiddenTests: ReadonlyArray<Pick<CodeFile, "path" | "content">>;
-  hiddenPhases?: ReadonlyArray<{ files: ReadonlyArray<Pick<CodeFile, "path" | "content">> }>;
+  hiddenPhases?: ReadonlyArray<{
+    files: ReadonlyArray<Pick<CodeFile, "path" | "content" | "readOnly">>;
+  }>;
 }): number {
-  const allFiles = [
-    ...pkg.starterFiles,
+  const officialEditableFiles = [
+    ...pkg.starterFiles.filter((f) => !f.readOnly),
+    ...(pkg.hiddenPhases ?? []).flatMap((ph) => ph.files.filter((f) => !f.readOnly)),
+  ];
+  const officialReadOnlyFiles = [
+    ...pkg.starterFiles.filter((f) => f.readOnly),
+    ...(pkg.hiddenPhases ?? []).flatMap((ph) => ph.files.filter((f) => f.readOnly)),
     ...pkg.visibleTests,
     ...pkg.hiddenTests,
-    ...(pkg.hiddenPhases ?? []).flatMap((ph) => ph.files),
   ];
-  const filesTarBytes = allFiles.reduce(
-    (sum, f) => sum + estimateTarEntryBytes(f.path, utf8ByteLength(f.content)),
-    0
-  );
+  const filesTarBytes =
+    officialEditableFiles.reduce(
+      // Reserve +512 B per editable official file for worst-case 0->1 byte content-block growth
+      (sum, f) => sum + estimateTarEntryBytes(f.path, utf8ByteLength(f.content)) + 512,
+      0
+    ) +
+    officialReadOnlyFiles.reduce(
+      (sum, f) => sum + estimateTarEntryBytes(f.path, utf8ByteLength(f.content)),
+      0
+    );
   // Base runner template (<= 12 KiB) + JSON-escaped official test paths embedded in runner
   const officialTests = [...pkg.visibleTests, ...pkg.hiddenTests];
   const embeddedTestPathsBytes = officialTests.reduce(
@@ -371,8 +385,8 @@ export function canonicalizeExerciseForHash(ex: {
       .map((f) => ({
         path: f.path,
         content: f.content,
-        readOnly: Boolean(f.readOnly),
-        ...(f.phaseId ? { phaseId: f.phaseId } : {}),
+        readOnly: f.readOnly === undefined ? false : f.readOnly,
+        ...(f.phaseId !== undefined ? { phaseId: f.phaseId } : {}),
       }))
       .sort((a, b) => a.path.localeCompare(b.path));
 
@@ -399,13 +413,16 @@ export function canonicalizeExerciseForHash(ex: {
       name: d.name,
       description: d.description,
       weight: d.weight,
-      ...(d.phaseId ? { phaseId: d.phaseId } : {}),
-      anchors: {
-        "1": d.anchors["1"],
-        "2": d.anchors["2"],
-        "3": d.anchors["3"],
-        "4": d.anchors["4"],
-      },
+      ...(d.phaseId !== undefined ? { phaseId: d.phaseId } : {}),
+      anchors:
+        d.anchors && typeof d.anchors === "object" && !Array.isArray(d.anchors)
+          ? {
+              "1": d.anchors["1"],
+              "2": d.anchors["2"],
+              "3": d.anchors["3"],
+              "4": d.anchors["4"],
+            }
+          : d.anchors,
     })),
     defaultSystemPrompt: ex.defaultSystemPrompt,
     defaultMaxAiTurns: ex.defaultMaxAiTurns,

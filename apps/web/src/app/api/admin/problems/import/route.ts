@@ -78,23 +78,32 @@ export async function POST(req: Request) {
     let action: "CREATE" | "UPDATE" | "UNCHANGED" = "CREATE";
     let contentChanged = true;
     if (existing) {
-      const prevCanonical = canonicalizeExerciseForHash({
-        slug: existing.slug,
-        title: existing.title,
-        descriptionMd: existing.descriptionMd,
-        assistantContext: existing.assistantContext,
-        language: existing.language,
-        difficulty: existing.difficulty,
-        defaultDurationMin: existing.defaultDurationMin,
-        starterFiles: JSON.parse(existing.starterFilesJson),
-        visibleTests: JSON.parse(existing.visibleTestsJson),
-        hiddenTests: JSON.parse(existing.hiddenTestsJson),
-        hiddenPhases: JSON.parse(existing.hiddenPhasesJson || "[]"),
-        rubric: JSON.parse(existing.rubricJson),
-        defaultSystemPrompt: existing.defaultSystemPrompt,
-        defaultMaxAiTurns: existing.defaultMaxAiTurns,
-        defaultMaxAiTokens: existing.defaultMaxAiTokens,
-      });
+      let prevCanonical: string | null = null;
+      try {
+        const existingPkg = {
+          slug: existing.slug,
+          title: existing.title,
+          descriptionMd: existing.descriptionMd,
+          assistantContext: existing.assistantContext,
+          language: existing.language,
+          difficulty: existing.difficulty,
+          defaultDurationMin: existing.defaultDurationMin,
+          starterFiles: JSON.parse(existing.starterFilesJson),
+          visibleTests: JSON.parse(existing.visibleTestsJson),
+          hiddenTests: JSON.parse(existing.hiddenTestsJson),
+          hiddenPhases: JSON.parse(existing.hiddenPhasesJson || "[]"),
+          rubric: JSON.parse(existing.rubricJson),
+          defaultSystemPrompt: existing.defaultSystemPrompt,
+          defaultMaxAiTurns: existing.defaultMaxAiTurns,
+          defaultMaxAiTokens: existing.defaultMaxAiTokens,
+        };
+        // Re-validate persisted DB record so invalid legacy records (e.g. array anchors)
+        // are never falsely treated as UNCHANGED during a corrective import.
+        normalizeAndValidateExercise(existingPkg);
+        prevCanonical = canonicalizeExerciseForHash(existingPkg);
+      } catch {
+        prevCanonical = null;
+      }
       const nextCanonical = canonicalizeExerciseForHash(normalized);
       contentChanged = prevCanonical !== nextCanonical;
       const modelChanged =

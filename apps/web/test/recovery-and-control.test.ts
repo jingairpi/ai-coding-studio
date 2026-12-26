@@ -33,7 +33,7 @@ type MockSessionRow = {
   aiTokensUsed: number;
 };
 
-const { mockState, mockTx } = vi.hoisted(() => {
+const { mockState, mockTx, claimChatTurnLeaseMock } = vi.hoisted(() => {
   const state = {
     sessionId: "sess-replay-test",
     session: null as MockSessionRow | null,
@@ -85,7 +85,8 @@ const { mockState, mockTx } = vi.hoisted(() => {
     },
   };
 
-  return { mockState: state, mockTx: tx };
+  const claimChatTurnLeaseMock = vi.fn(async () => true);
+  return { mockState: state, mockTx: tx, claimChatTurnLeaseMock };
 });
 
 vi.mock("@/lib/prisma", () => ({
@@ -119,7 +120,7 @@ vi.mock("@/lib/session-service", () => ({
       hiddenPhases: [],
     }),
   })),
-  claimChatTurnLease: vi.fn(async () => true),
+  claimChatTurnLease: claimChatTurnLeaseMock,
   releaseChatTurnLease: vi.fn(async () => undefined),
   renewChatTurnLease: vi.fn(async () => undefined),
   toRuntimeModelConfig: vi.fn(),
@@ -317,6 +318,21 @@ describe("apps/web — targeted turn pairing and coalesced reconciliation", () =
       action: "RESOLVED_COMPLETED",
       nextCursorSeq: 7,
       userAdmitted: true,
+    });
+
+    // Delayed admission arriving AFTER two prior 204s: newly observed PENDING USER must
+    // invalidate the stale 204s and KEEP_WAITING (NEVER falsely conclude RESOLVED_FAILED!)
+    const delayedAdmissionAfterTwo204s = evaluatePendingChatHydration(
+      ambiguous,
+      [{ id: "m6", seq: 6, role: "USER", clientRequestId: "req-outage-1" }],
+      true,
+      2
+    );
+    expect(delayedAdmissionAfterTwo204s).toEqual({
+      action: "KEEP_WAITING",
+      nextCursorSeq: 6,
+      userAdmitted: true,
+      resetConsecutive204: true,
     });
   });
 
@@ -587,7 +603,18 @@ describe("apps/web — GET /api/candidate/chat?replay=1 route behavior", () => {
     const retryId = resolveRetryClientRequestId(restored, "Fix the race", () => "req-unexpected");
     expect(retryId).toBe("req-orig-409");
 
-    // Step 4: POST returns 409 (active lease), so client routes 409 through GET ?replay=1&clientRequestId=req-orig-409
+    // Step 4: Actual POST returns HTTP 409 because the delayed original holds the active DB lease
+    claimChatTurnLeaseMock.mockResolvedValueOnce(false);
+    const conflictRes = await chatPOST(
+      new Request("http://localhost/api/candidate/chat?stream=1", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        body: JSON.stringify({ message: "Fix the race", clientRequestId: retryId }),
+      })
+    );
+    expect(conflictRes.status).toBe(409);
+
+    // Step 5: On 409, client routes through GET ?replay=1&clientRequestId=req-orig-409 and attaches
     let tick = 0;
     mockState.onSnapshotTick = () => {
       tick += 1;

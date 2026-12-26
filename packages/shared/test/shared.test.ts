@@ -617,6 +617,9 @@ describe("packages/shared — workspace diff", () => {
     };
     expect(() => normalizeAndValidateExercise(arrayAnchorsPkg)).toThrow();
     expect(() => validateNormalizedExercise(arrayAnchorsPkg)).toThrow(/anchors must be a plain object/i);
+    expect(canonicalizeExerciseForHash(arrayAnchorsPkg)).not.toBe(
+      canonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
+    );
     expect(loaderCanonicalizeExerciseForHash(arrayAnchorsPkg)).not.toBe(
       loaderCanonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
     );
@@ -635,6 +638,32 @@ describe("packages/shared — workspace diff", () => {
     };
     expect(() => normalizeAndValidateExercise(manyMultibyteTestsPkg)).toThrow(/256 KiB/);
     expect(() => validateNormalizedExercise(manyMultibyteTestsPkg)).toThrow(/256 KiB/);
+
+    // 240 short Unicode starter files incur PAX overhead per file -> rejected by BOTH validators
+    const shortUnicodeStarterPkg = {
+      ...basePkg,
+      hiddenPhases: [],
+      starterFiles: Array.from({ length: 240 }, (_, i) => ({
+        path: `f_é_${String(i).padStart(3, "0")}.py`,
+        content: "",
+        readOnly: false,
+      })),
+    };
+    expect(() => normalizeAndValidateExercise(shortUnicodeStarterPkg)).toThrow(/256 KiB/);
+    expect(() => validateNormalizedExercise(shortUnicodeStarterPkg)).toThrow(/256 KiB/);
+
+    // 480 empty editable ASCII starter files reserve +512 B worst-case block growth each -> rejected
+    const manyEmptyEditablePkg = {
+      ...basePkg,
+      hiddenPhases: [],
+      starterFiles: Array.from({ length: 480 }, (_, i) => ({
+        path: `e_${String(i).padStart(3, "0")}.py`,
+        content: "",
+        readOnly: false,
+      })),
+    };
+    expect(() => normalizeAndValidateExercise(manyEmptyEditablePkg)).toThrow(/256 KiB/);
+    expect(() => validateNormalizedExercise(manyEmptyEditablePkg)).toThrow(/256 KiB/);
   });
 
   it("rejects falsy invalid hiddenTestPhases mappings (empty string, null, false) in folder loader", async () => {
