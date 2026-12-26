@@ -61,27 +61,43 @@ export async function GET(req: Request) {
   // Read authoritative session/lease FIRST, then latest messages inside a Serializable snapshot
   // (supported identically on SQLite and PostgreSQL). Monotonic ordering ALSO guarantees even under
   // READ COMMITTED: if activeLeaseValid is false, commit finished BEFORE reading latestAssistant & counters.
-  const { latestSession, latestUser, latestAssistant } = await prisma.$transaction(async (tx) => {
-    const s = await tx.interviewSession.findUnique({
-      where: { id: auth.session.id },
-      select: {
-        activeChatTurnToken: true,
-        activeChatTurnExpiresAt: true,
-        aiPolicySnapshotJson: true,
-        aiTurnsUsed: true,
-        aiTokensUsed: true,
-      },
-    });
-    const u = await tx.aiMessage.findFirst({
-      where: { sessionId: auth.session.id, role: "USER" },
-      orderBy: { seq: "desc" },
-    });
-    const a = await tx.aiMessage.findFirst({
-      where: { sessionId: auth.session.id, role: "ASSISTANT" },
-      orderBy: { seq: "desc" },
-    });
-    return { latestSession: s, latestUser: u, latestAssistant: a };
-  }, snapshotTxOpts);
+  const { latestSession, latestUser, latestAssistant, pairedUserForAssistant } =
+    await prisma.$transaction(async (tx) => {
+      const s = await tx.interviewSession.findUnique({
+        where: { id: auth.session.id },
+        select: {
+          activeChatTurnToken: true,
+          activeChatTurnExpiresAt: true,
+          aiPolicySnapshotJson: true,
+          aiTurnsUsed: true,
+          aiTokensUsed: true,
+        },
+      });
+      const u = await tx.aiMessage.findFirst({
+        where: { sessionId: auth.session.id, role: "USER" },
+        orderBy: { seq: "desc" },
+      });
+      const a = await tx.aiMessage.findFirst({
+        where: { sessionId: auth.session.id, role: "ASSISTANT" },
+        orderBy: { seq: "desc" },
+      });
+      const pairedU = a
+        ? await tx.aiMessage.findFirst({
+            where: {
+              sessionId: auth.session.id,
+              role: "USER",
+              seq: { lt: a.seq },
+            },
+            orderBy: { seq: "desc" },
+          })
+        : null;
+      return {
+        latestSession: s,
+        latestUser: u,
+        latestAssistant: a,
+        pairedUserForAssistant: pairedU,
+      };
+    }, snapshotTxOpts);
 
   const activeLeaseValid = Boolean(
     latestSession?.activeChatTurnToken &&
@@ -89,15 +105,27 @@ export async function GET(req: Request) {
       latestSession.activeChatTurnExpiresAt.getTime() > Date.now()
   );
 
-  // Only serve the local in-memory turn if it matches the authoritative DB lease (when active)
-  // or matches the latest committed USER message (when completed), preventing stale replica replay.
+  // Only serve the local in-memory turn if it matches the authoritative DB lease (when active),
+  // OR if completed AND strictly fresher than parsedAfterSeq so a stale cached turn can never
+  // falsely confirm a subsequent un-admitted prompt or overwrite updated appliedCount on reload.
   const candidateLocalTurn = getActiveTurn(auth.session.id);
+  const localCompletedIsFresh = Boolean(
+    candidateLocalTurn?.done &&
+      (!latestUser || candidateLocalTurn.userMessageId === latestUser.id) &&
+      (parsedAfterSeq === null ||
+        (candidateLocalTurn.assistantMessage
+          ? candidateLocalTurn.assistantMessage.seq > parsedAfterSeq
+          : Boolean(
+              candidateLocalTurn.error &&
+                candidateLocalTurn.userMessage &&
+                candidateLocalTurn.userMessage.seq > parsedAfterSeq
+            )))
+  );
   const turn =
     candidateLocalTurn &&
     (activeLeaseValid
       ? candidateLocalTurn.turnToken === latestSession!.activeChatTurnToken
-      : candidateLocalTurn.done &&
-        (!latestUser || candidateLocalTurn.userMessageId === latestUser.id))
+      : localCompletedIsFresh)
       ? candidateLocalTurn
       : undefined;
 
@@ -117,18 +145,18 @@ export async function GET(req: Request) {
       );
       const encoder = new TextEncoder();
       const payload = {
-        ...(latestUser && latestUser.seq < latestAssistant.seq
+        ...(pairedUserForAssistant
           ? {
               userMessage: {
-                id: latestUser.id,
-                seq: latestUser.seq,
-                role: latestUser.role,
-                content: latestUser.content,
-                planMode: latestUser.planMode,
-                appliedCount: latestUser.appliedCount,
-                hunksKept: latestUser.hunksKept,
-                hunksUndone: latestUser.hunksUndone,
-                createdAt: latestUser.createdAt.toISOString(),
+                id: pairedUserForAssistant.id,
+                seq: pairedUserForAssistant.seq,
+                role: pairedUserForAssistant.role,
+                content: pairedUserForAssistant.content,
+                planMode: pairedUserForAssistant.planMode,
+                appliedCount: pairedUserForAssistant.appliedCount,
+                hunksKept: pairedUserForAssistant.hunksKept,
+                hunksUndone: pairedUserForAssistant.hunksUndone,
+                createdAt: pairedUserForAssistant.createdAt.toISOString(),
               },
             }
           : {}),

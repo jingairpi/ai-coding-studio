@@ -431,8 +431,9 @@ export function parseGoTestJsonOutput(stdout: string): {
   const startedTests = new Map<string, { pkg: string; test: string }>();
   const finishedTests = new Set<string>();
   const passedPackages = new Set<string>();
+  const pkgCompletedNormally = new Set<string>();
   const pkgAbnormalExit = new Set<string>();
-  const panicCandidatesByPkg = new Map<string, string>();
+  const panicCandidatesByPkg = new Map<string, { test: string | null; message: string }>();
   const rawCases: Array<TestCaseResult & { _pkg: string }> = [];
   const loadErrorItems: Array<{ pkg: string; message: string }> = [];
   const prettyLines: string[] = [];
@@ -471,15 +472,24 @@ export function parseGoTestJsonOutput(stdout: string): {
         pushLoadError(pkgKey, `build:${pkgKey || "package"}: ${detail}`);
       } else if (!evt.Test && evt.Action === "pass" && pkgKey) {
         passedPackages.add(pkgKey);
+        pkgCompletedNormally.add(pkgKey);
       } else if (!evt.Test && evt.Action === "output" && evt.Output && pkgKey) {
         const arr = packageBuildOutput.get(pkgKey) ?? [];
         arr.push(evt.Output.trimEnd());
         packageBuildOutput.set(pkgKey, arr);
+        // Go's testing.M.Run() prints bare "FAIL\n" / "PASS\n" ONLY when the test binary finishes
+        // running all scheduled tests normally (never emitted when an unrecovered panic crashes the binary).
+        if (evt.Output.trim() === "FAIL" || evt.Output.trim() === "PASS") {
+          pkgCompletedNormally.add(pkgKey);
+        }
         if (GO_EXIT2_RE.test(evt.Output)) {
           pkgAbnormalExit.add(pkgKey);
         }
         if (GO_PANIC_RE.test(evt.Output) && !panicCandidatesByPkg.has(pkgKey)) {
-          panicCandidatesByPkg.set(pkgKey, `panic:${pkgKey}: ${evt.Output.trim()}`);
+          panicCandidatesByPkg.set(pkgKey, {
+            test: null,
+            message: `panic:${pkgKey}: ${evt.Output.trim()}`,
+          });
         }
       } else if (!evt.Test && evt.Action === "fail" && pkgKey) {
         const pkgFailedTests = failedTestsByPackage.get(pkgKey) ?? 0;
@@ -492,6 +502,11 @@ export function parseGoTestJsonOutput(stdout: string): {
           }
         }
       } else if (evt.Test && evt.Action === "run") {
+        // A later test starting in the same package proves an earlier panic candidate did not kill the binary
+        const existingPanic = panicCandidatesByPkg.get(pkgKey);
+        if (existingPanic && existingPanic.test && existingPanic.test !== evt.Test) {
+          panicCandidatesByPkg.delete(pkgKey);
+        }
         startedTests.set(testKey, { pkg: pkgKey, test: evt.Test });
         if (pkgKey) {
           let pkgs = casePackagesSet.get(evt.Test);
@@ -508,6 +523,10 @@ export function parseGoTestJsonOutput(stdout: string): {
       } else if (evt.Test && evt.Action === "skip") {
         finishedTests.add(testKey);
       } else if (evt.Test && (evt.Action === "pass" || evt.Action === "fail")) {
+        const existingPanic = panicCandidatesByPkg.get(pkgKey);
+        if (existingPanic && existingPanic.test && existingPanic.test !== evt.Test) {
+          panicCandidatesByPkg.delete(pkgKey);
+        }
         finishedTests.add(testKey);
         const passed = evt.Action === "pass";
         if (pkgKey) {
@@ -522,9 +541,8 @@ export function parseGoTestJsonOutput(stdout: string): {
           failedTestsByPackage.set(pkgKey, (failedTestsByPackage.get(pkgKey) ?? 0) + 1);
         }
         const logs = outputByTest.get(testKey)?.join("\n");
-        // Only classify a failing test's panic/fatal output as an unrecovered runtime crash when
-        // it carries Go's runtime stack trace (`goroutine N [...]`) or the package exited with status 2.
-        // Ordinary tests that log `"panic: recovered"` and fail an assertion remain normal FAILED.
+        // Candidate unrecovered panic: failing test with both `panic:`/`fatal error:` and runtime stack trace.
+        // Will be discarded if the test binary subsequently executes another test or completes M.Run() normally ("FAIL\n").
         if (
           !passed &&
           logs &&
@@ -534,10 +552,10 @@ export function parseGoTestJsonOutput(stdout: string): {
         ) {
           const panicLine =
             logs.split(/\r?\n/).find((l) => GO_PANIC_RE.test(l))?.trim() ?? logs.trim();
-          panicCandidatesByPkg.set(
-            pkgKey,
-            `panic:${pkgKey || "package"}: ${evt.Test} triggered unrecovered panic (${panicLine.slice(0, 160)})`
-          );
+          panicCandidatesByPkg.set(pkgKey, {
+            test: evt.Test,
+            message: `panic:${pkgKey || "package"}: ${evt.Test} triggered unrecovered panic (${panicLine.slice(0, 160)})`,
+          });
         }
         rawCases.push({
           _pkg: pkgKey,
@@ -554,11 +572,15 @@ export function parseGoTestJsonOutput(stdout: string): {
     }
   }
 
-  // Promote confirmed panic/fatal crashes (or package-level `exit status 2`) when package did not pass
-  for (const [pkg, msg] of panicCandidatesByPkg.entries()) {
-    if (!passedPackages.has(pkg)) {
-      pushLoadError(pkg, msg);
+  // Promote confirmed panic/fatal crashes ONLY when the package did NOT complete M.Run() normally
+  // (no PASS / bare "FAIL\n"), and for package-level panic text only if no ordinary test failure explains the fail
+  // or abnormal exit status 2 was observed.
+  for (const [pkg, cand] of panicCandidatesByPkg.entries()) {
+    if (passedPackages.has(pkg) || pkgCompletedNormally.has(pkg)) continue;
+    if (cand.test === null && (failedTestsByPackage.get(pkg) ?? 0) > 0 && !pkgAbnormalExit.has(pkg)) {
+      continue;
     }
+    pushLoadError(pkg, cand.message);
   }
   for (const pkg of pkgAbnormalExit) {
     if (!passedPackages.has(pkg) && !loadErrorItems.some((e) => e.pkg === pkg)) {

@@ -301,18 +301,43 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     let active = true;
     const afterSeq = session.aiMessages.reduce((max, m) => Math.max(max, m.seq), 0);
     async function checkReplay() {
+      let sawInFlightOrError = false;
       try {
         const res = await fetch(`/api/candidate/chat?replay=1&afterSeq=${afterSeq}`, {
           headers: { Accept: "text/event-stream" },
         });
-        if (!active || res.status === 204 || !res.ok || !res.body) return;
+        if (!active || res.status === 204) return;
+        if (!res.ok || !res.body) {
+          if (res.status >= 500 || res.status === 408 || res.status === 429) {
+            sawInFlightOrError = true;
+            setChatSending(true);
+            const { recovered } = await recoverInterruptedChatTurn(afterSeq, {
+              accept204AsIdle: true,
+            });
+            if (active && !recovered) {
+              setChatError("Unable to reconnect to an in-flight AI response. Please retry.");
+            }
+          }
+          return;
+        }
+        sawInFlightOrError = true;
         setChatSending(true);
-        const { receivedTerminal } = await consumeSseChatStream(res.body);
+        const { receivedTerminal } = await consumeSseChatStream(res.body, afterSeq);
         if (active && !receivedTerminal) {
-          await recoverInterruptedChatTurn(afterSeq);
+          const { recovered } = await recoverInterruptedChatTurn(afterSeq);
+          if (active && !recovered) {
+            setChatError("Connection interrupted while resuming AI response.");
+          }
         }
       } catch {
-        // ignore if no active turn
+        if (!active) return;
+        setChatSending(true);
+        const { recovered } = await recoverInterruptedChatTurn(afterSeq, {
+          accept204AsIdle: !sawInFlightOrError,
+        });
+        if (active && !recovered) {
+          setChatError("Connection interrupted while resuming AI response.");
+        }
       } finally {
         if (active) {
           setChatSending(false);
@@ -584,7 +609,8 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   }
 
   async function consumeSseChatStream(
-    body: ReadableStream<Uint8Array>
+    body: ReadableStream<Uint8Array>,
+    minAssistantSeq?: number
   ): Promise<{ receivedTerminal: boolean }> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
@@ -614,14 +640,32 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       } else if (eventName === "delta" && typeof parsed.text === "string") {
         setStreamingText((prev) => (prev ?? "") + parsed.text);
       } else if (eventName === "done" && parsed.assistantMessage) {
-        receivedTerminal = true;
+        const isFreshDone =
+          minAssistantSeq === undefined || parsed.assistantMessage.seq > minAssistantSeq;
+        if (isFreshDone) {
+          receivedTerminal = true;
+        }
         setStreamingText(null);
         if (parsed.compactedHistory) setCompactedBanner(true);
         setSession((prev) => {
           if (!prev) return prev;
           const byId = new Map(prev.aiMessages.map((m) => [m.id, m]));
-          if (parsed.userMessage) byId.set(parsed.userMessage.id, parsed.userMessage);
-          byId.set(parsed.assistantMessage.id, parsed.assistantMessage);
+          const mergeMsg = (incoming: CandidateChatMsg) => {
+            const existing = byId.get(incoming.id);
+            byId.set(
+              incoming.id,
+              existing
+                ? {
+                    ...incoming,
+                    appliedCount: Math.max(existing.appliedCount ?? 0, incoming.appliedCount ?? 0),
+                    hunksKept: Math.max(existing.hunksKept ?? 0, incoming.hunksKept ?? 0),
+                    hunksUndone: Math.max(existing.hunksUndone ?? 0, incoming.hunksUndone ?? 0),
+                  }
+                : incoming
+            );
+          };
+          if (parsed.userMessage) mergeMsg(parsed.userMessage);
+          mergeMsg(parsed.assistantMessage);
           const mergedMessages = Array.from(byId.values()).sort((a, b) => a.seq - b.seq);
           const nextBudget = parsed.budget;
           const isBudgetNewer =
@@ -664,17 +708,24 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     return { receivedTerminal };
   }
 
-  async function recoverInterruptedChatTurn(afterSeq: number): Promise<boolean> {
+  async function recoverInterruptedChatTurn(
+    afterSeq: number,
+    options?: { accept204AsIdle?: boolean }
+  ): Promise<{ recovered: boolean; userAdmitted: boolean }> {
     const delays = [300, 800, 1500];
+    let userAdmitted = false;
     for (const delayMs of delays) {
+      let gotIdle204 = false;
       try {
         const replayRes = await fetch(`/api/candidate/chat?replay=1&afterSeq=${afterSeq}`, {
           headers: { Accept: "text/event-stream" },
         });
-        if (replayRes.status === 200 && replayRes.body) {
+        if (replayRes.status === 204) {
+          gotIdle204 = true;
+        } else if (replayRes.status === 200 && replayRes.body) {
           setStreamingText("");
-          const { receivedTerminal } = await consumeSseChatStream(replayRes.body);
-          if (receivedTerminal) return true;
+          const { receivedTerminal } = await consumeSseChatStream(replayRes.body, afterSeq);
+          if (receivedTerminal) return { recovered: true, userAdmitted: true };
         }
       } catch {
         // retry via session reconciliation below
@@ -685,12 +736,18 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           const data = await sessRes.json();
           const dto: CandidateSessionDTO = data.session;
           setSession((prev) => mergeSessionMonotonic(prev, dto));
+          if (dto.aiMessages.some((m) => m.role === "USER" && m.seq > afterSeq)) {
+            userAdmitted = true;
+          }
           const hasCommittedReply = dto.aiMessages.some(
             (m) => m.role === "ASSISTANT" && m.seq > afterSeq
           );
           if (hasCommittedReply) {
             setStreamingText(null);
-            return true;
+            return { recovered: true, userAdmitted: true };
+          }
+          if (gotIdle204 && options?.accept204AsIdle) {
+            return { recovered: true, userAdmitted };
           }
         }
       } catch {
@@ -698,7 +755,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       }
       await new Promise((r) => setTimeout(r, delayMs));
     }
-    return false;
+    return { recovered: false, userAdmitted };
   }
 
   async function handleSendChat(e: React.FormEvent) {
@@ -740,17 +797,19 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       if (!res.body) {
         throw new Error("Empty response stream");
       }
-      const { receivedTerminal } = await consumeSseChatStream(res.body);
+      const { receivedTerminal } = await consumeSseChatStream(res.body, baselineSeq);
       if (!receivedTerminal) {
-        const recovered = await recoverInterruptedChatTurn(baselineSeq);
+        const { recovered, userAdmitted } = await recoverInterruptedChatTurn(baselineSeq);
         if (!recovered) {
+          if (!userAdmitted) setChatInput(msgText);
           setChatError("Connection interrupted while streaming AI response.");
           setStreamingText(null);
         }
       }
     } catch {
-      const recovered = await recoverInterruptedChatTurn(baselineSeq);
+      const { recovered, userAdmitted } = await recoverInterruptedChatTurn(baselineSeq);
       if (!recovered) {
+        if (!userAdmitted) setChatInput(msgText);
         setChatError("Connection interrupted while streaming AI response.");
         setStreamingText(null);
       }

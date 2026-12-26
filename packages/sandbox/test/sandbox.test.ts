@@ -769,21 +769,40 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(mixedDiagParsed.total).toBe(2);
     expect(mixedDiagParsed.loadErrors).toHaveLength(0);
 
-    // Failing test printing recovered "panic:" diagnostic BEFORE t.Fatal (NO goroutine stack trace)
-    // MUST remain ordinary FAILED (0 loadErrors), NOT ERROR!
-    const failedRecoveredDiagSample = [
-      '{"Action":"run","Package":"example/mix2","Test":"TestOk"}',
-      '{"Action":"pass","Package":"example/mix2","Test":"TestOk","Elapsed":0.01}',
+    // Failing test printing recovered "panic:" + debug.Stack() followed by another test OR normal
+    // testing.M.Run() "FAIL\n" summary MUST remain ordinary FAILED (0 loadErrors), NOT ERROR!
+    const failedRecoveredStackSample = [
+      '{"Action":"run","Package":"example/mix2","Test":"TestOk1"}',
+      '{"Action":"pass","Package":"example/mix2","Test":"TestOk1","Elapsed":0.01}',
       '{"Action":"run","Package":"example/mix2","Test":"TestRecoveredThenFail"}',
       '{"Action":"output","Package":"example/mix2","Test":"TestRecoveredThenFail","Output":"panic: recovered expected condition\\n"}',
+      '{"Action":"output","Package":"example/mix2","Test":"TestRecoveredThenFail","Output":"goroutine 35 [running]:\\nruntime/debug.Stack()\\n"}',
       '{"Action":"output","Package":"example/mix2","Test":"TestRecoveredThenFail","Output":"assertion failed: expected 2, got 1\\n"}',
       '{"Action":"fail","Package":"example/mix2","Test":"TestRecoveredThenFail","Elapsed":0.01}',
+      '{"Action":"run","Package":"example/mix2","Test":"TestOk2"}',
+      '{"Action":"pass","Package":"example/mix2","Test":"TestOk2","Elapsed":0.01}',
+      '{"Action":"output","Package":"example/mix2","Output":"FAIL\\n"}',
       '{"Action":"fail","Package":"example/mix2","Elapsed":0.02}',
     ].join("\n");
-    const failedRecoveredParsed = parseGoTestJsonOutput(failedRecoveredDiagSample);
-    expect(failedRecoveredParsed.passed).toBe(1);
-    expect(failedRecoveredParsed.total).toBe(2);
+    const failedRecoveredParsed = parseGoTestJsonOutput(failedRecoveredStackSample);
+    expect(failedRecoveredParsed.passed).toBe(2);
+    expect(failedRecoveredParsed.total).toBe(3);
     expect(failedRecoveredParsed.loadErrors).toHaveLength(0);
+
+    // Package-level recovered "panic:" diagnostic alongside ordinary failing test MUST remain FAILED (0 loadErrors)
+    const pkgRecoveredDiagSample = [
+      '{"Action":"run","Package":"example/mix3","Test":"TestOk"}',
+      '{"Action":"pass","Package":"example/mix3","Test":"TestOk","Elapsed":0.01}',
+      '{"Action":"output","Package":"example/mix3","Output":"panic: recovered background warning\\n"}',
+      '{"Action":"run","Package":"example/mix3","Test":"TestAssertFail"}',
+      '{"Action":"output","Package":"example/mix3","Test":"TestAssertFail","Output":"expected 1, got 0\\n"}',
+      '{"Action":"fail","Package":"example/mix3","Test":"TestAssertFail","Elapsed":0.01}',
+      '{"Action":"fail","Package":"example/mix3","Elapsed":0.02}',
+    ].join("\n");
+    const pkgRecoveredParsed = parseGoTestJsonOutput(pkgRecoveredDiagSample);
+    expect(pkgRecoveredParsed.passed).toBe(1);
+    expect(pkgRecoveredParsed.total).toBe(2);
+    expect(pkgRecoveredParsed.loadErrors).toHaveLength(0);
 
     // Mid-test unrecovered panic inside Test2 (has Go runtime goroutine stack trace + package fails!) -> loadErrors populated
     const midPanicSample = [
