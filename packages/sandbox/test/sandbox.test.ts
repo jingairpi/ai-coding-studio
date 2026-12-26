@@ -1832,7 +1832,7 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(pyCollFull.status).toBe("FAILED");
     expect(pyCollFull.passedCount).toBe(2);
     expect(pyCollFull.totalCount).toBe(5);
-    const pySurrId = pyCollFull.testCases.find((c) => c.name.endsWith("test_value\ud800"))!.name;
+    const pySurrId = pyCollFull.testCases.find((c) => c.name.startsWith("ais-u:") && c.name.endsWith("test_value~d800"))!.name;
     const pySpaceId = pyCollFull.testCases.find((c) => c.name.endsWith("test_space "))!.name;
     const pyLongId = pyCollFull.testCases.find((c) => c.name.includes("q".repeat(240)))!.name;
     expect(pyLongId.length).toBeGreaterThan(320);
@@ -1904,7 +1904,7 @@ describe("packages/sandbox — execution & security isolation", () => {
       expect(rr.testCases[0].error).toContain(msg);
     }
 
-    // Python surrogate-pair vs astral code-point JSON collision MUST fail closed (ERROR), never false PASSED 1/1
+    // Python surrogate-pair vs astral code-point IDs stay collision-free via injective `ais-u:` encoding (static AND dynamic)
     const pyPairCollisionTests = [
       {
         path: "tests/test_pair_collision.py",
@@ -1927,6 +1927,9 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(pyPairFull.passedCount).toBe(1);
     expect(pyPairFull.totalCount).toBe(2);
     const pyPairFailedId = pyPairFull.testCases.find((c) => !c.passed)!.name;
+    const pyPairPassedId = pyPairFull.testCases.find((c) => c.passed)!.name;
+    expect(pyPairFailedId).not.toBe(pyPairPassedId);
+    expect(pyPairFailedId.startsWith("ais-u:")).toBe(true);
     const pyPairRerun = await executeInSandbox({
       language: "python",
       mode: "local-fallback",
@@ -1934,8 +1937,72 @@ describe("packages/sandbox — execution & security isolation", () => {
       testFiles: pyPairCollisionTests,
       testNameFilter: pyPairFailedId,
     });
-    expect(pyPairRerun.status).toBe("ERROR");
-    expect(pyPairRerun.stderr).toContain("Ambiguous exact filter");
+    expect(pyPairRerun.status).toBe("FAILED");
+    expect(pyPairRerun.passedCount).toBe(0);
+    expect(pyPairRerun.totalCount).toBe(1);
+    expect(pyPairRerun.testCases[0].name).toBe(pyPairFailedId);
+    expect(pyPairRerun.testCases[0].error).toContain("pair fails");
+
+    // Dynamic disappearing astral ID with surviving surrogate-pair sibling (and reverse) MUST return ERROR, never false PASSED 1/1
+    for (const [disappearing, surviving] of [
+      ['test_value\\U00010000', 'test_value\\ud800\\udc00'],
+      ['test_value\\ud800\\udc00', 'test_value\\U00010000'],
+    ] as const) {
+      const dynCollisionTests = [
+        {
+          path: "tests/test_dyn_coll.py",
+          content: [
+            "import unittest, os",
+            "class T(unittest.TestCase): pass",
+            `setattr(T, "${surviving}", lambda self: None)`,
+            'if not os.getenv("AIS_TEST_FILTER_JSON"):',
+            `    setattr(T, "${disappearing}", lambda self: self.fail("disappeared fails"))`,
+          ].join("\n"),
+          readOnly: true,
+        },
+      ];
+      const dfull = await executeInSandbox({
+        language: "python",
+        mode: "local-fallback",
+        workspaceFiles: pyCollisionFiles,
+        testFiles: dynCollisionTests,
+      });
+      expect(dfull.status).toBe("FAILED");
+      const dfailId = dfull.testCases.find((c) => !c.passed)!.name;
+      const drerun = await executeInSandbox({
+        language: "python",
+        mode: "local-fallback",
+        workspaceFiles: pyCollisionFiles,
+        testFiles: dynCollisionTests,
+        testNameFilter: dfailId,
+      });
+      expect(drerun.status).toBe("ERROR");
+      expect(drerun.passedCount).toBe(0);
+    }
+
+    // Nested Outer.T Python TestCase exposed via alias still works with bare shorthand filter `test_ok`
+    const pyNestedRes = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: pyCollisionFiles,
+      testFiles: [
+        {
+          path: "tests/test_nested_cls.py",
+          content: [
+            "import unittest",
+            "class Outer:",
+            "    class T(unittest.TestCase):",
+            "        def test_ok(self): pass",
+            "TestT = Outer.T",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+      testNameFilter: "test_ok",
+    });
+    expect(pyNestedRes.status).toBe("PASSED");
+    expect(pyNestedRes.passedCount).toBe(1);
+    expect(pyNestedRes.totalCount).toBe(1);
 
     // Python dynamically disappearing full ID MUST NOT suffix-match another method containing the full ID -> ERROR
     const pyDynSpoofTests = [
@@ -1982,14 +2049,14 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(
       matchesStructuredTestFilter(
         "python",
-        "_ais_test_0_tests_test_a_py.T.test_other.test_ok",
+        "ais-u:_ais_test_0_tests_test_a_py.T.test_ok~d800",
         "test_ok"
       )
     ).toBe(false);
     expect(
       matchesStructuredTestFilter(
         "python",
-        "_ais_test_0_tests_test_a_py.T.test_ok",
+        "_ais_test_0_tests_test_a_py.Outer.T.test_ok",
         "test_ok"
       )
     ).toBe(true);

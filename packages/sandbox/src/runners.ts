@@ -24,6 +24,14 @@ import unittest
 
 EXPLICIT_TEST_FILES = ${serializedFiles}
 
+def _wire_id(raw_id):
+    if raw_id.startswith("ais-u:") or any(0xD800 <= ord(c) <= 0xDFFF for c in raw_id):
+        return "ais-u:" + "".join(
+            "~~" if c == "~" else (f"~{ord(c):04x}" if 0xD800 <= ord(c) <= 0xDFFF else c)
+            for c in raw_id
+        )
+    return raw_id
+
 class AisTestResult(unittest.TestResult):
     def __init__(self):
         super().__init__()
@@ -53,7 +61,7 @@ class AisTestResult(unittest.TestResult):
         if tid in self._subtest_failures and tid not in self._recorded:
             self._recorded.add(tid)
             self.cases.append({
-                "name": tid,
+                "name": _wire_id(tid),
                 "passed": False,
                 "durationMs": self._duration_ms(test),
                 "error": "\\n".join(self._subtest_failures[tid]),
@@ -66,23 +74,24 @@ class AisTestResult(unittest.TestResult):
         sub_errs = self._subtest_failures.get(tid)
         if sub_errs:
             self.cases.append({
-                "name": tid,
+                "name": _wire_id(tid),
                 "passed": False,
                 "durationMs": self._duration_ms(test),
                 "error": "\\n".join(sub_errs),
             })
             return
         self.cases.append({
-            "name": tid,
+            "name": _wire_id(tid),
             "passed": True,
             "durationMs": self._duration_ms(test),
         })
 
     def addFailure(self, test, err):
         super().addFailure(test, err)
-        self._recorded.add(test.id())
+        tid = test.id()
+        self._recorded.add(tid)
         self.cases.append({
-            "name": test.id(),
+            "name": _wire_id(tid),
             "passed": False,
             "durationMs": self._duration_ms(test),
             "error": self._exc_info_to_string(err, test),
@@ -90,9 +99,10 @@ class AisTestResult(unittest.TestResult):
 
     def addError(self, test, err):
         super().addError(test, err)
-        self._recorded.add(test.id())
+        tid = test.id()
+        self._recorded.add(tid)
         self.cases.append({
-            "name": test.id(),
+            "name": _wire_id(tid),
             "passed": False,
             "durationMs": self._duration_ms(test),
             "error": self._exc_info_to_string(err, test),
@@ -100,9 +110,10 @@ class AisTestResult(unittest.TestResult):
 
     def addUnexpectedSuccess(self, test):
         super().addUnexpectedSuccess(test)
-        self._recorded.add(test.id())
+        tid = test.id()
+        self._recorded.add(tid)
         self.cases.append({
-            "name": test.id(),
+            "name": _wire_id(tid),
             "passed": False,
             "durationMs": self._duration_ms(test),
             "error": "Unexpected success",
@@ -171,12 +182,13 @@ def main():
         raw_filter = os.environ.get("AIS_TEST_FILTER", "")
     test_filter = raw_filter if isinstance(raw_filter, str) and raw_filter.strip() else ""
     if test_filter:
-        def _json_id(s):
-            return json.loads(json.dumps(s))
-        target_jid = _json_id(test_filter)
-        is_full_id = test_filter.startswith("_ais_test_") or test_filter.count(".") >= 2
+        is_full_id = (
+            test_filter.startswith("ais-u:")
+            or test_filter.startswith("_ais_test_")
+            or test_filter.count(".") >= 2
+        )
         all_tests = list(_flatten_tests(discovered))
-        exact_full = [t for t in all_tests if t.id() == test_filter or _json_id(t.id()) == target_jid]
+        exact_full = [t for t in all_tests if _wire_id(t.id()) == test_filter]
         if len(exact_full) == 1:
             matched = exact_full
         elif len(exact_full) > 1:
@@ -184,7 +196,7 @@ def main():
                 "name": "filter",
                 "passed": False,
                 "durationMs": 0,
-                "error": f"Ambiguous exact filter matched {len(exact_full)} tests after JSON round-trip normalization.",
+                "error": f"Ambiguous exact filter matched {len(exact_full)} tests.",
             })
             matched = []
         elif is_full_id:
@@ -194,13 +206,13 @@ def main():
                 suffix = [
                     t for t in all_tests
                     if getattr(t, "_testMethodName", "") == test_filter
-                    or _json_id(getattr(t, "_testMethodName", "")) == target_jid
+                    and not _wire_id(t.id()).startswith("ais-u:")
                 ]
             else:
                 suffix = [
                     t for t in all_tests
                     if f"{t.__class__.__qualname__}.{getattr(t, '_testMethodName', '')}" == test_filter
-                    or _json_id(f"{t.__class__.__qualname__}.{getattr(t, '_testMethodName', '')}") == target_jid
+                    and not _wire_id(t.id()).startswith("ais-u:")
                 ]
             if len(suffix) > 1:
                 load_errors.append({
@@ -607,19 +619,13 @@ export function matchesStructuredTestFilter(
 ): boolean {
   if (language === "python") {
     if (caseName === filter) return true;
-    const isFullId = filter.startsWith("_ais_test_") || filter.split(".").length >= 3;
+    const isFullId =
+      filter.startsWith("ais-u:") ||
+      filter.startsWith("_ais_test_") ||
+      filter.split(".").length >= 3;
     if (isFullId) return false;
-    const parts = caseName.split(".");
-    if (caseName.startsWith("_ais_test_")) {
-      if (parts.length < 3) return false;
-      return !filter.includes(".")
-        ? parts.slice(2).join(".") === filter
-        : parts.slice(1).join(".") === filter;
-    }
-    if (parts.length < 2) return false;
-    return !filter.includes(".")
-      ? parts[parts.length - 1] === filter
-      : parts.slice(-2).join(".") === filter;
+    if (caseName.startsWith("ais-u:")) return false;
+    return caseName.endsWith(`.${filter}`);
   }
   const sepIdx = filter.indexOf("::");
   if (sepIdx > 0) {
