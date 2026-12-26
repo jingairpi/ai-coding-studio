@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  createAsyncSingleFlightGuard,
   createCoalescedReconciler,
   evaluatePendingChatHydration,
   inspectTargetedTurnStatus,
@@ -101,14 +102,29 @@ vi.mock("@/lib/session-service", () => ({
   requireCandidateSession: vi.fn(async () => ({
     session: { id: mockState.sessionId },
   })),
-  checkAndEnforceTimeout: vi.fn(),
-  claimChatTurnLease: vi.fn(),
-  releaseChatTurnLease: vi.fn(),
-  renewChatTurnLease: vi.fn(),
+  checkAndEnforceTimeout: vi.fn(async () => ({
+    ...mockState.session,
+    status: "ACTIVE",
+    problemSnapshotJson: JSON.stringify({
+      title: "Sample",
+      slug: "sample",
+      descriptionMd: "# Sample Task\nSolve it.",
+      language: "python",
+      difficulty: "MEDIUM",
+      version: 1,
+      starterFiles: [{ path: "app.py", content: "pass", readOnly: false }],
+      visibleTests: [{ path: "tests/test_vis.py", content: "pass", readOnly: true }],
+      hiddenTests: [],
+      hiddenPhases: [],
+    }),
+  })),
+  claimChatTurnLease: vi.fn(async () => true),
+  releaseChatTurnLease: vi.fn(async () => undefined),
+  renewChatTurnLease: vi.fn(async () => undefined),
   toRuntimeModelConfig: vi.fn(),
 }));
 
-import { GET as chatReplayGET } from "../src/app/api/candidate/chat/route.ts";
+import { GET as chatReplayGET, POST as chatPOST } from "../src/app/api/candidate/chat/route.ts";
 
 function makeAiPolicyJson() {
   return JSON.stringify({
@@ -302,6 +318,40 @@ describe("apps/web — targeted turn pairing and coalesced reconciliation", () =
       userAdmitted: true,
     });
   });
+
+  it("blocks duplicate chat submissions synchronously while dirty-file flushing is awaiting", async () => {
+    const guard = createAsyncSingleFlightGuard();
+    let flushResolve!: () => void;
+    let postCount = 0;
+
+    const sendAction = () =>
+      guard.run(async () => {
+        await new Promise<void>((resolve) => {
+          flushResolve = resolve;
+        });
+        postCount += 1;
+      });
+
+    // Trigger two rapid submissions before the delayed dirty-file flush finishes
+    const first = sendAction();
+    expect(guard.isActive()).toBe(true);
+    const second = await sendAction();
+    expect(second.ran).toBe(false);
+
+    flushResolve();
+    const firstRes = await first;
+    expect(firstRes.ran).toBe(true);
+    expect(postCount).toBe(1);
+    expect(guard.isActive()).toBe(false);
+
+    // Guard also releases cleanly if an error is thrown
+    await expect(
+      guard.run(async () => {
+        throw new Error("flush failed");
+      })
+    ).rejects.toThrow("flush failed");
+    expect(guard.isActive()).toBe(false);
+  });
 });
 
 describe("apps/web — GET /api/candidate/chat?replay=1 route behavior", () => {
@@ -430,5 +480,34 @@ describe("apps/web — GET /api/candidate/chat?replay=1 route behavior", () => {
     expect(errEvt).toBeTruthy();
     expect(errEvt!.data.clientRequestId).toBe("req-failed-A");
     expect(errEvt!.data.message).toBe("Provider rate limited; please retry.");
+  });
+
+  it("returns the already-committed reply idempotently when POST retries an admitted clientRequestId even at maxTurns", async () => {
+    mockState.session!.aiTurnsUsed = 10; // At maxTurns=10 to prove idempotency runs before 429 budget gate
+    mockState.messages = [
+      makeMsg(20, "USER", "Original prompt", "req-idem-1"),
+      makeMsg(21, "ASSISTANT", "Already committed answer"),
+    ];
+
+    const res = await chatPOST(
+      new Request("http://localhost/api/candidate/chat?stream=1", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        body: JSON.stringify({
+          message: "Original prompt",
+          clientRequestId: "req-idem-1",
+        }),
+      })
+    );
+    expect(res.status).toBe(200);
+    const events = await readSseEvents(res);
+    expect(events).toHaveLength(1);
+    expect(events[0].event).toBe("done");
+    expect((events[0].data.assistantMessage as { content: string }).content).toBe(
+      "Already committed answer"
+    );
+    expect((events[0].data.userMessage as { clientRequestId?: string }).clientRequestId).toBe(
+      "req-idem-1"
+    );
   });
 });

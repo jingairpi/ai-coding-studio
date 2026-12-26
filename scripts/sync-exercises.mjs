@@ -10,7 +10,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PrismaClient } from "@prisma/client";
-import { computeExerciseHash, loadAllExercises } from "./exercise-loader.mjs";
+import {
+  computeExerciseHash,
+  loadAllExercises,
+  validateNormalizedExercise,
+} from "./exercise-loader.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -43,23 +47,31 @@ function parseArgs(argv) {
 }
 
 function hashExistingDbProblem(row) {
-  return computeExerciseHash({
-    slug: row.slug,
-    title: row.title,
-    descriptionMd: row.descriptionMd,
-    assistantContext: row.assistantContext,
-    language: row.language,
-    difficulty: row.difficulty,
-    defaultDurationMin: row.defaultDurationMin,
-    starterFiles: JSON.parse(row.starterFilesJson),
-    visibleTests: JSON.parse(row.visibleTestsJson),
-    hiddenTests: JSON.parse(row.hiddenTestsJson),
-    hiddenPhases: JSON.parse(row.hiddenPhasesJson || "[]"),
-    rubric: JSON.parse(row.rubricJson),
-    defaultSystemPrompt: row.defaultSystemPrompt,
-    defaultMaxAiTurns: row.defaultMaxAiTurns,
-    defaultMaxAiTokens: row.defaultMaxAiTokens,
-  });
+  try {
+    const existing = {
+      slug: row.slug,
+      title: row.title,
+      descriptionMd: row.descriptionMd,
+      assistantContext: row.assistantContext,
+      language: row.language,
+      difficulty: row.difficulty,
+      defaultDurationMin: row.defaultDurationMin,
+      starterFiles: JSON.parse(row.starterFilesJson),
+      visibleTests: JSON.parse(row.visibleTestsJson),
+      hiddenTests: JSON.parse(row.hiddenTestsJson),
+      hiddenPhases: JSON.parse(row.hiddenPhasesJson || "[]"),
+      rubric: JSON.parse(row.rubricJson),
+      defaultSystemPrompt: row.defaultSystemPrompt,
+      defaultMaxAiTurns: row.defaultMaxAiTurns,
+      defaultMaxAiTokens: row.defaultMaxAiTokens,
+    };
+    // Re-validate persisted DB payload so an invalid legacy record can never be
+    // falsely treated as unchanged through hash equivalence during a correcting sync.
+    validateNormalizedExercise(existing);
+    return computeExerciseHash(existing);
+  } catch {
+    return null;
+  }
 }
 
 async function main() {

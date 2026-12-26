@@ -15,6 +15,7 @@ import {
 
 const MAX_WORKSPACE_FILES = 50;
 const MAX_WORKSPACE_TOTAL_BYTES = 700_000;
+const MAX_K8S_SAFE_WORKSPACE_BYTES = 920_000;
 
 const SaveFileSchema = z.object({
   path: z.string().min(1).max(200),
@@ -120,35 +121,34 @@ export async function PUT(req: Request) {
       if (body.createOnly && existingFile) {
         return { kind: "ALREADY_EXISTS" as const };
       }
-      // Quota enforcement applies only to candidate-authored additions so revealing official
-      // starter/phase files (read-only OR editable) can never lock a candidate out of saving
-      // existing files or submitting their work.
-      const officialEditablePaths = new Set<string>([
-        ...problemSnapshot.starterFiles.filter((f) => !f.readOnly).map((f) => f.path),
+      // Quota enforcement applies only to candidate-authored additions and accounts ONLY for
+      // official editable files already introduced into the workspace (starter + revealed phases).
+      // Excluding unrevealed phases prevents candidates from consuming unrevealed phase allowance
+      // before reveal (and avoids leaking unrevealed phase sizes in 413 messages).
+      const revealedOfficialEditableFiles = [
+        ...problemSnapshot.starterFiles.filter((f) => !f.readOnly),
         ...(problemSnapshot.hiddenPhases ?? [])
+          .filter((ph) => freshRevealedIds.has(ph.id))
           .flatMap((ph) => ph.files)
-          .filter((f) => !f.readOnly)
-          .map((f) => f.path),
-      ]);
-      const officialBaselineBytesByPath = new Map<string, number>();
-      for (const f of [
-        ...problemSnapshot.starterFiles,
-        ...(problemSnapshot.hiddenPhases ?? []).flatMap((ph) => ph.files),
-      ]) {
-        if (f.readOnly) continue;
-        const bytes = Buffer.byteLength(f.content, "utf8");
-        const prev = officialBaselineBytesByPath.get(f.path) ?? 0;
-        if (bytes > prev) officialBaselineBytesByPath.set(f.path, bytes);
-      }
-      const officialBaselineBytes = Array.from(officialBaselineBytesByPath.values()).reduce(
-        (sum, b) => sum + b,
-        0
+          .filter((f) => !f.readOnly),
+      ];
+      const revealedOfficialEditablePaths = new Set<string>(
+        revealedOfficialEditableFiles.map((f) => f.path)
       );
+      const revealedBaselineBytesByPath = new Map<string, number>();
+      for (const f of revealedOfficialEditableFiles) {
+        const bytes = Buffer.byteLength(f.content, "utf8");
+        const prev = revealedBaselineBytesByPath.get(f.path) ?? 0;
+        if (bytes > prev) revealedBaselineBytesByPath.set(f.path, bytes);
+      }
+      const revealedOfficialBaselineBytes = Array.from(
+        revealedBaselineBytesByPath.values()
+      ).reduce((sum, b) => sum + b, 0);
 
       const editableFiles = allCurrentFiles.filter((f) => !f.readOnly);
-      if (!existingFile && !officialEditablePaths.has(safePath)) {
+      if (!existingFile && !revealedOfficialEditablePaths.has(safePath)) {
         const candidateCreatedCount = editableFiles.filter(
-          (f) => !officialEditablePaths.has(f.path)
+          (f) => !revealedOfficialEditablePaths.has(f.path)
         ).length;
         if (candidateCreatedCount + 1 > MAX_WORKSPACE_FILES) {
           return {
@@ -157,15 +157,21 @@ export async function PUT(req: Request) {
           };
         }
       }
+      const currentTotalBytes = editableFiles.reduce(
+        (acc, f) => acc + Buffer.byteLength(f.content, "utf8"),
+        0
+      );
       const otherBytes = editableFiles
         .filter((f) => f.path !== safePath)
         .reduce((acc, f) => acc + Buffer.byteLength(f.content, "utf8"), 0);
       const nextTotalBytes = otherBytes + Buffer.byteLength(body.content, "utf8");
-      const effectiveTotalByteLimit = Math.max(
-        MAX_WORKSPACE_TOTAL_BYTES,
-        officialBaselineBytes + MAX_WORKSPACE_TOTAL_BYTES
+      // Cap total editable workspace within Kubernetes ConfigMap safety budget (920 KB),
+      // while always allowing non-growing saves of existing files so submission never locks out.
+      const effectiveTotalByteLimit = Math.min(
+        MAX_K8S_SAFE_WORKSPACE_BYTES,
+        revealedOfficialBaselineBytes + MAX_WORKSPACE_TOTAL_BYTES
       );
-      if (nextTotalBytes > effectiveTotalByteLimit) {
+      if (nextTotalBytes > effectiveTotalByteLimit && nextTotalBytes > currentTotalBytes) {
         return {
           kind: "LIMIT_EXCEEDED" as const,
           reason: `Workspace editable content cannot exceed ${Math.round(effectiveTotalByteLimit / 1000)} KB.`,

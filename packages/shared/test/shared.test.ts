@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 // @ts-expect-error Pure-Node ESM loader validated for strict parity with ExercisePackageSchema
-import { validateNormalizedExercise } from "../../../scripts/exercise-loader.mjs";
+import { canonicalizeExerciseForHash as loaderCanonicalizeExerciseForHash, validateNormalizedExercise } from "../../../scripts/exercise-loader.mjs";
 import {
   applyDiffHunk,
   assertCandidateCanWritePath,
@@ -541,6 +541,28 @@ describe("packages/shared — workspace diff", () => {
     );
     expect(() => validateNormalizedExercise(editableStarterToReadOnly)).toThrow(
       /cannot turn editable starter file read-only/
+    );
+
+    // Empty phaseId on rubric dimension or hidden test is rejected by BOTH validators
+    const emptyRubricPhaseId = {
+      ...basePkg,
+      hiddenPhases: [],
+      rubric: [{ ...basePkg.rubric[0], phaseId: "" }],
+    };
+    expect(() => normalizeAndValidateExercise(emptyRubricPhaseId)).toThrow();
+    expect(() => validateNormalizedExercise(emptyRubricPhaseId)).toThrow(/invalid phaseId/i);
+
+    const emptyHiddenTestPhaseId = {
+      ...basePkg,
+      hiddenPhases: [],
+      hiddenTests: [{ path: "tests/test_hid.py", content: "pass", readOnly: true, phaseId: "" }],
+    };
+    expect(() => normalizeAndValidateExercise(emptyHiddenTestPhaseId)).toThrow();
+    expect(() => validateNormalizedExercise(emptyHiddenTestPhaseId)).toThrow(/invalid phaseId/i);
+
+    // Canonical hash in sync loader distinguishes explicit empty phaseId from omitted phaseId
+    expect(loaderCanonicalizeExerciseForHash(emptyRubricPhaseId)).not.toBe(
+      loaderCanonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
     );
   });
 });

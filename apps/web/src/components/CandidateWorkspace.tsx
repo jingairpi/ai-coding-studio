@@ -23,6 +23,7 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  createAsyncSingleFlightGuard,
   createCoalescedReconciler,
   evaluatePendingChatHydration,
   inspectTargetedTurnStatus,
@@ -239,6 +240,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   const saveChainsRef = useRef<Map<string, Promise<boolean>>>(new Map());
   const lastPeriodicSnapshotAtRef = useRef<number>(Date.now());
   const reconcilerRef = useRef<CoalescedReconciler | null>(null);
+  const chatSendGuardRef = useRef(createAsyncSingleFlightGuard());
   const pendingChatTurnRef = useRef<PendingChatTurnState | null>(null);
 
   const hydrate = useCallback((dto: CandidateSessionDTO) => {
@@ -426,24 +428,39 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       return;
     }
     let cancelled = false;
+    let wakePendingSleep: (() => void) | null = null;
+    const onBrowserOnline = () => {
+      wakePendingSleep?.();
+    };
+    window.addEventListener("online", onBrowserOnline);
+
+    const sleepInterruptible = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          wakePendingSleep = null;
+          resolve();
+        }, ms);
+        wakePendingSleep = () => {
+          clearTimeout(timer);
+          wakePendingSleep = null;
+          resolve();
+        };
+      });
 
     const runPendingChatRecovery = async () => {
-      const MAX_RECOVERY_WINDOW_MS = 150_000;
+      // Never prematurely restore an ambiguous draft on a client-side wall-clock timeout while
+      // offline: keep probing with bounded backoff (1.5s -> 3s -> 5s, plus immediate wake-up on
+      // browser "online") until authoritative server contact confirms completion, failure, or
+      // definitive non-admission (or auth/session status ends the interview).
+      const backoffStepsMs = [1500, 3000, 5000];
       let consecutive204 = 0;
+      let offlineAttempts = 0;
 
       while (!cancelled && pendingChatTurnRef.current) {
         const pending = pendingChatTurnRef.current;
-        if (Date.now() - pending.startedAt > MAX_RECOVERY_WINDOW_MS) {
-          const draftToRestore = !pending.userAdmitted ? pending.draftText : undefined;
-          pendingChatTurnRef.current = null;
-          setPendingChatRecovery(false);
-          setStreamingText(null);
-          if (draftToRestore) setChatInput((cur) => cur || draftToRestore);
-          setChatError("Connection timed out while waiting for the AI response. Please retry.");
-          return;
-        }
-
         let got204 = false;
+        let reachedServer = false;
+
         try {
           const qs = new URLSearchParams({
             replay: "1",
@@ -454,11 +471,21 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             headers: { Accept: "text/event-stream" },
           });
           if (cancelled) return;
+          if (replayRes.status === 401 || replayRes.status === 403) {
+            pendingChatTurnRef.current = null;
+            setPendingChatRecovery(false);
+            setStreamingText(null);
+            return;
+          }
           if (replayRes.status === 204) {
+            reachedServer = true;
             got204 = true;
             consecutive204 += 1;
           } else if (replayRes.status === 200 && replayRes.body) {
+            reachedServer = true;
             consecutive204 = 0;
+            // Reset partial text before each replay because the server resends accumulated text.
+            setStreamingText("");
             const streamRes = await consumeSseChatStream(
               replayRes.body,
               pending.baselineSeq,
@@ -503,7 +530,15 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         // Also check authoritative session hydration (compares against immutable baselineSeq!)
         try {
           const sessRes = await fetch("/api/candidate/session");
-          if (!cancelled && sessRes.ok && pendingChatTurnRef.current) {
+          if (cancelled) return;
+          if (sessRes.status === 401 || sessRes.status === 403) {
+            pendingChatTurnRef.current = null;
+            setPendingChatRecovery(false);
+            setStreamingText(null);
+            return;
+          }
+          if (sessRes.ok && pendingChatTurnRef.current) {
+            reachedServer = true;
             const data = await sessRes.json();
             const dto: CandidateSessionDTO = data.session;
             setSession((prev) => mergeSessionMonotonic(prev, dto));
@@ -555,16 +590,20 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             }
           }
         } catch {
-          // stay alive and retry
+          // stay alive and retry until authoritative reconciliation
         }
 
-        await new Promise((r) => setTimeout(r, 1500));
+        offlineAttempts = reachedServer ? 0 : Math.min(offlineAttempts + 1, backoffStepsMs.length - 1);
+        const delayMs = backoffStepsMs[offlineAttempts];
+        await sleepInterruptible(delayMs);
       }
     };
 
     void runPendingChatRecovery();
     return () => {
       cancelled = true;
+      window.removeEventListener("online", onBrowserOnline);
+      wakePendingSleep?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingChatRecovery, session?.sessionId, session?.status]);
@@ -1167,109 +1206,117 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
 
   async function handleSendChat(e: React.FormEvent) {
     e.preventDefault();
-    if (!chatInput.trim() || chatSending || pendingChatRecovery) return;
-    const saved = await flushAllDirtyFiles();
-    if (!saved) {
-      setChatError("Failed to save your latest edits before sending to AI. Please retry.");
+    const msgText = chatInput.trim();
+    if (!msgText || chatSending || pendingChatRecovery || chatSendGuardRef.current.isActive()) {
       return;
     }
-    setChatSending(true);
-    setChatError(null);
-    setStreamingText("");
-    const baselineSeq = (session?.aiMessages ?? []).reduce((m, x) => Math.max(m, x.seq), 0);
-    const clientRequestId =
-      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-        ? crypto.randomUUID()
-        : `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    const msgText = chatInput.trim();
-    setChatInput("");
-    let sawAdmittedUser = false;
+    // Acquire synchronous send guard BEFORE awaiting dirty-file flushing so rapid double-clicks
+    // or double-Enter presses during file save can never submit duplicate POSTs.
+    await chatSendGuardRef.current.run(async () => {
+      setChatSending(true);
+      setChatError(null);
+      try {
+        const saved = await flushAllDirtyFiles();
+        if (!saved) {
+          setChatError("Failed to save your latest edits before sending to AI. Please retry.");
+          return;
+        }
+        setStreamingText("");
+        const baselineSeq = (session?.aiMessages ?? []).reduce((m, x) => Math.max(m, x.seq), 0);
+        const clientRequestId =
+          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        setChatInput("");
+        let sawAdmittedUser = false;
 
-    const finalizeRecovery = (
-      rec: Awaited<ReturnType<typeof recoverInterruptedChatTurn>>,
-      fallbackErr: string
-    ) => {
-      if (rec.outcome === "RECOVERED") return;
-      if (rec.outcome === "NOT_ADMITTED") {
-        setChatInput(msgText);
-        setChatError(fallbackErr);
-        setStreamingText(null);
-        return;
-      }
-      // Both PENDING_REMOTE (admitted) AND UNRESOLVED (network outage before confirmation)
-      // stay pending in the background recovery loop until authoritative server evidence
-      // confirms completion, failure, or non-admission — preventing duplicate charging.
-      pendingChatTurnRef.current = {
-        clientRequestId,
-        baselineSeq,
-        cursorSeq: rec.lastSeq,
-        userAdmitted: rec.userAdmitted,
-        ...(rec.userAdmitted ? {} : { draftText: msgText }),
-        startedAt: Date.now(),
-      };
-      setPendingChatRecovery(true);
-      setStreamingText(null);
-      setChatError("Connection interrupted. Reconnecting to verify your AI request...");
-    };
+        const finalizeRecovery = (
+          rec: Awaited<ReturnType<typeof recoverInterruptedChatTurn>>,
+          fallbackErr: string
+        ) => {
+          if (rec.outcome === "RECOVERED") return;
+          if (rec.outcome === "NOT_ADMITTED") {
+            setChatInput(msgText);
+            setChatError(fallbackErr);
+            setStreamingText(null);
+            return;
+          }
+          // Both PENDING_REMOTE (admitted) AND UNRESOLVED (network outage before confirmation)
+          // stay pending in the background recovery loop until authoritative server evidence
+          // confirms completion, failure, or non-admission — preventing duplicate charging.
+          pendingChatTurnRef.current = {
+            clientRequestId,
+            baselineSeq,
+            cursorSeq: rec.lastSeq,
+            userAdmitted: rec.userAdmitted,
+            ...(rec.userAdmitted ? {} : { draftText: msgText }),
+            startedAt: Date.now(),
+          };
+          setPendingChatRecovery(true);
+          setStreamingText(null);
+          setChatError("Connection interrupted. Reconnecting to verify your AI request...");
+        };
 
-    try {
-      const res = await fetch("/api/candidate/chat?stream=1", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "text/event-stream",
-        },
-        body: JSON.stringify({
-          message: msgText,
-          clientRequestId,
-          activeFilePath: activeFile?.path ?? null,
-          selectedCode: selectedCode || null,
-          includeLastTestOutput: includeLastError,
-          planMode,
-        }),
-      });
-      if (!res.ok) {
-        // Gateway/transient 5xx errors may have admitted the prompt before proxy disconnect:
-        // reconcile before deciding whether to restore the draft.
-        if (res.status >= 500 || res.status === 408) {
+        try {
+          const res = await fetch("/api/candidate/chat?stream=1", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "text/event-stream",
+            },
+            body: JSON.stringify({
+              message: msgText,
+              clientRequestId,
+              activeFilePath: activeFile?.path ?? null,
+              selectedCode: selectedCode || null,
+              includeLastTestOutput: includeLastError,
+              planMode,
+            }),
+          });
+          if (!res.ok) {
+            // Gateway/transient 5xx errors may have admitted the prompt before proxy disconnect:
+            // reconcile before deciding whether to restore the draft.
+            if (res.status >= 500 || res.status === 408) {
+              const rec = await recoverInterruptedChatTurn(baselineSeq, {
+                expectedClientRequestId: clientRequestId,
+                alreadyAdmitted: sawAdmittedUser,
+              });
+              finalizeRecovery(rec, "AI assistant is temporarily unavailable. Please retry.");
+              return;
+            }
+            const data = await res.json().catch(() => ({}));
+            setChatError(data.error || "AI assistant is temporarily unavailable.");
+            setChatInput(msgText);
+            setStreamingText(null);
+            return;
+          }
+          if (!res.body) {
+            throw new Error("Empty response stream");
+          }
+          const streamRes = await consumeSseChatStream(res.body, baselineSeq, clientRequestId, {
+            onUserAdmitted: () => {
+              sawAdmittedUser = true;
+            },
+          });
+          if (streamRes.sawAdmittedUser) sawAdmittedUser = true;
+          if (!streamRes.receivedTerminal) {
+            const rec = await recoverInterruptedChatTurn(baselineSeq, {
+              expectedClientRequestId: clientRequestId,
+              alreadyAdmitted: sawAdmittedUser,
+            });
+            finalizeRecovery(rec, "Connection interrupted while streaming AI response.");
+          }
+        } catch {
           const rec = await recoverInterruptedChatTurn(baselineSeq, {
             expectedClientRequestId: clientRequestId,
             alreadyAdmitted: sawAdmittedUser,
           });
-          finalizeRecovery(rec, "AI assistant is temporarily unavailable. Please retry.");
-          return;
+          finalizeRecovery(rec, "Connection interrupted while streaming AI response.");
         }
-        const data = await res.json().catch(() => ({}));
-        setChatError(data.error || "AI assistant is temporarily unavailable.");
-        setChatInput(msgText);
-        setStreamingText(null);
-        return;
+      } finally {
+        setChatSending(false);
       }
-      if (!res.body) {
-        throw new Error("Empty response stream");
-      }
-      const streamRes = await consumeSseChatStream(res.body, baselineSeq, clientRequestId, {
-        onUserAdmitted: () => {
-          sawAdmittedUser = true;
-        },
-      });
-      if (streamRes.sawAdmittedUser) sawAdmittedUser = true;
-      if (!streamRes.receivedTerminal) {
-        const rec = await recoverInterruptedChatTurn(baselineSeq, {
-          expectedClientRequestId: clientRequestId,
-          alreadyAdmitted: sawAdmittedUser,
-        });
-        finalizeRecovery(rec, "Connection interrupted while streaming AI response.");
-      }
-    } catch {
-      const rec = await recoverInterruptedChatTurn(baselineSeq, {
-        expectedClientRequestId: clientRequestId,
-        alreadyAdmitted: sawAdmittedUser,
-      });
-      finalizeRecovery(rec, "Connection interrupted while streaming AI response.");
-    } finally {
-      setChatSending(false);
-    }
+    });
   }
 
   async function handleApplyCodeBlock(messageId: string, code: string) {

@@ -93,7 +93,7 @@ export function validateRubricDimensions(dims, label = "rubric") {
     if (!d || typeof d !== "object") {
       throw new Error(`${label}: invalid dimension entry`);
     }
-    if (!/^[a-z][a-z0-9_]*$/.test(String(d.key || "")) || String(d.key).length > 64) {
+    if (!/^[a-z0-9_]+$/.test(String(d.key || "")) || String(d.key).length > 64) {
       throw new Error(`${label}: invalid dimension key "${d.key}"`);
     }
     if (keys.has(d.key)) {
@@ -109,8 +109,13 @@ export function validateRubricDimensions(dims, label = "rubric") {
     if (typeof d.weight !== "number" || !Number.isFinite(d.weight) || d.weight <= 0 || d.weight > 100) {
       throw new Error(`${label}: dimension "${d.key}" has invalid weight ${d.weight}`);
     }
+    if (d.phaseId !== undefined) {
+      if (typeof d.phaseId !== "string" || d.phaseId.length < 1 || d.phaseId.length > 64) {
+        throw new Error(`${label}: dimension "${d.key}" has invalid phaseId "${d.phaseId}"`);
+      }
+    }
     sum += d.weight;
-    if (!d.phaseId) hasBase = true;
+    if (d.phaseId === undefined) hasBase = true;
     for (const lvl of ["1", "2", "3", "4"]) {
       if (!d.anchors || typeof d.anchors[lvl] !== "string" || !d.anchors[lvl].trim()) {
         throw new Error(`${label}: dimension "${d.key}" missing anchor "${lvl}"`);
@@ -277,6 +282,45 @@ export function validateNormalizedExercise(ex) {
     throw new Error(`Exercise "${ex.slug}" must have at least one visible test file`);
   }
 
+  if (ex.tags !== undefined) {
+    if (!Array.isArray(ex.tags) || ex.tags.length > 12) {
+      throw new Error(`Invalid tags in exercise "${ex.slug}" (must be array of <= 12 items)`);
+    }
+    for (const tag of ex.tags) {
+      if (typeof tag !== "string" || tag.length < 1 || tag.length > 40) {
+        throw new Error(`Invalid tag "${tag}" in exercise "${ex.slug}" (must be 1..40 chars)`);
+      }
+    }
+  }
+  if (ex.interviewerGuideMd !== undefined) {
+    if (typeof ex.interviewerGuideMd !== "string" || ex.interviewerGuideMd.length > 40000) {
+      throw new Error(`interviewerGuideMd exceeds 40000 chars in exercise "${ex.slug}"`);
+    }
+  }
+
+  const validateFileEntries = (files, groupLabel) => {
+    for (const f of files) {
+      if (!f || typeof f !== "object") {
+        throw new Error(`Invalid file entry in ${groupLabel}`);
+      }
+      sanitizeWorkspacePath(f.path);
+      if (typeof f.content !== "string") {
+        throw new Error(`Invalid file content for "${f.path}" in ${groupLabel}`);
+      }
+      if (f.phaseId !== undefined) {
+        if (typeof f.phaseId !== "string" || f.phaseId.length < 1 || f.phaseId.length > 64) {
+          throw new Error(`Invalid phaseId "${f.phaseId}" on file "${f.path}" in ${groupLabel}`);
+        }
+      }
+    }
+  };
+  validateFileEntries(ex.starterFiles, `${ex.slug}:starterFiles`);
+  validateFileEntries(ex.visibleTests, `${ex.slug}:visibleTests`);
+  validateFileEntries(ex.hiddenTests, `${ex.slug}:hiddenTests`);
+  if (ex.referenceSolution) {
+    validateFileEntries(ex.referenceSolution, `${ex.slug}:referenceSolution`);
+  }
+
   assertUniquePaths(ex.starterFiles, `${ex.slug}:starterFiles`);
   assertUniquePaths(ex.visibleTests, `${ex.slug}:visibleTests`);
   assertUniquePaths(ex.hiddenTests, `${ex.slug}:hiddenTests`);
@@ -299,18 +343,20 @@ export function validateNormalizedExercise(ex) {
       throw new Error(`Duplicate hiddenPhase id "${ph.id}" in exercise "${ex.slug}"`);
     }
     phaseIds.add(ph.id);
+    validateFileEntries(ph.files, `${ex.slug}:hiddenPhases[${ph.id}]`);
     assertUniquePaths(ph.files, `${ex.slug}:hiddenPhases[${ph.id}]`);
   }
 
   for (const ht of ex.hiddenTests) {
-    if (ht.phaseId && !phaseIds.has(ht.phaseId)) {
+    if (ht.phaseId !== undefined && !phaseIds.has(ht.phaseId)) {
       throw new Error(
         `Exercise "${ex.slug}": hidden test "${ht.path}" references unknown phaseId "${ht.phaseId}"`
       );
     }
   }
+  validateRubricDimensions(ex.rubric, `${ex.slug}:rubric`);
   for (const dim of ex.rubric) {
-    if (dim.phaseId && !phaseIds.has(dim.phaseId)) {
+    if (dim.phaseId !== undefined && !phaseIds.has(dim.phaseId)) {
       throw new Error(
         `Exercise "${ex.slug}": rubric dimension "${dim.key}" references unknown phaseId "${dim.phaseId}"`
       );
@@ -394,7 +440,7 @@ export function canonicalizeExerciseForHash(ex) {
         path: f.path,
         content: f.content,
         readOnly: Boolean(f.readOnly),
-        ...(f.phaseId ? { phaseId: f.phaseId } : {}),
+        ...(f.phaseId !== undefined ? { phaseId: f.phaseId } : {}),
       }))
       .sort((a, b) => a.path.localeCompare(b.path));
 
@@ -421,7 +467,7 @@ export function canonicalizeExerciseForHash(ex) {
       name: d.name,
       description: d.description,
       weight: d.weight,
-      ...(d.phaseId ? { phaseId: d.phaseId } : {}),
+      ...(d.phaseId !== undefined ? { phaseId: d.phaseId } : {}),
       anchors: {
         "1": d.anchors["1"],
         "2": d.anchors["2"],

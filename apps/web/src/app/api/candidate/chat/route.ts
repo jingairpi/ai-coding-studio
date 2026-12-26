@@ -790,6 +790,50 @@ export async function POST(req: Request) {
 
   const aiPolicy = parseJsonWithSchema(latest.aiPolicySnapshotJson, AiPolicySnapshotSchema);
   const problemSnapshot = parseJsonWithSchema(latest.problemSnapshotJson, ProblemSnapshotSchema);
+  const wantsStreamEarly =
+    req.headers.get("accept")?.includes("text/event-stream") ||
+    new URL(req.url).searchParams.get("stream") === "1";
+
+  // Server-side idempotency on clientRequestId (checked BEFORE budget gates while holding the
+  // exclusive cross-replica turn lease): retrying a previously admitted request never creates
+  // a duplicate USER row or consumes a second AI turn/token charge.
+  if (body.clientRequestId) {
+    const recentUsers = await prisma.aiMessage.findMany({
+      where: { sessionId: latest.id, role: "USER" },
+      orderBy: { seq: "desc" },
+      take: 30,
+    });
+    const existingReqUser =
+      recentUsers.find(
+        (row) => extractClientRequestId(row.contextMetaJson) === body.clientRequestId
+      ) ?? null;
+    if (existingReqUser) {
+      const paired = await findPairedAssistantForUser(prisma, latest.id, existingReqUser.seq);
+      if (paired.assistant) {
+        const idempotentPayload = {
+          userMessage: toMessageDto(existingReqUser, true),
+          assistantMessage: toMessageDto(paired.assistant, false),
+          budget: {
+            turnsUsed: latest.aiTurnsUsed,
+            turnsRemaining: Math.max(0, aiPolicy.maxTurns - latest.aiTurnsUsed),
+            tokensUsed: latest.aiTokensUsed,
+            tokensRemaining: Math.max(0, aiPolicy.maxTokens - latest.aiTokensUsed),
+          },
+        };
+        if (wantsStreamEarly) {
+          return makeOneShotSseResponse("done", idempotentPayload);
+        }
+        return Response.json(idempotentPayload);
+      }
+      if (wantsStreamEarly) {
+        return makeOneShotSseResponse("error", {
+          clientRequestId: body.clientRequestId,
+          message: TURN_INCOMPLETE_NOTICE,
+        });
+      }
+      return Response.json({ error: TURN_INCOMPLETE_NOTICE }, { status: 409 });
+    }
+  }
 
   const remainingTokens = Math.max(0, aiPolicy.maxTokens - latest.aiTokensUsed);
   if (remainingTokens < 64) {

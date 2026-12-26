@@ -111,6 +111,28 @@ export function evaluatePendingChatHydration(
   return { action: "KEEP_WAITING", nextCursorSeq, userAdmitted: sawUser };
 }
 
+/**
+ * Synchronous single-flight async guard.
+ * Acquires the lock synchronously BEFORE any awaited work (such as flushing dirty files)
+ * so rapid double-clicks or double-Enter presses can never start concurrent sends.
+ */
+export function createAsyncSingleFlightGuard() {
+  let active = false;
+  return {
+    isActive: () => active,
+    async run<T>(fn: () => Promise<T>): Promise<{ ran: boolean; result?: T }> {
+      if (active) return { ran: false };
+      active = true;
+      try {
+        const result = await fn();
+        return { ran: true, result };
+      } finally {
+        active = false;
+      }
+    },
+  };
+}
+
 export type ReconcileOutcome = "ok" | "auth_error" | "retryable_error";
 
 export interface CoalescedReconciler {

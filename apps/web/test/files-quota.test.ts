@@ -129,4 +129,122 @@ describe("apps/web — PUT /api/candidate/files quota with revealed editable pha
     );
     expect(resOverLimit.status).toBe(413);
   });
+
+  it("excludes unrevealed phase bytes before reveal, allows saves after reveal, and enforces K8s 920 KB ceiling", async () => {
+    const starter = [{ path: "app.py", content: "a".repeat(1000), readOnly: false }];
+    const phase2Content = "p".repeat(100_000);
+    state.problemSnapshotJson = JSON.stringify({
+      title: "Byte Budget Task",
+      slug: "byte-budget-task",
+      descriptionMd: "# Byte Budget Task\nCheck before and after reveal near byte limit.",
+      language: "python",
+      difficulty: "MEDIUM",
+      version: 1,
+      starterFiles: starter,
+      visibleTests: [{ path: "tests/test_vis.py", content: "pass", readOnly: true }],
+      hiddenTests: [{ path: "tests/test_hid.py", content: "pass", readOnly: true }],
+      hiddenPhases: [
+        {
+          id: "phase-2",
+          title: "Phase 2",
+          files: [{ path: "phase2.py", content: phase2Content, readOnly: false }],
+        },
+      ],
+    });
+    state.revealedPhaseIdsJson = "[]";
+    state.files = [{ path: "app.py", content: starter[0].content, readOnly: false, updatedAt: new Date() }];
+
+    // Before reveal: limit is 1 KB + 700 KB = 701 KB (does NOT include unrevealed 100 KB phase!)
+    const c1 = await saveFilePUT(
+      new Request("http://localhost/api/candidate/files", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: "cand1.py", content: "x".repeat(400_000) }),
+      })
+    );
+    expect(c1.status).toBe(200);
+
+    const c2TooBigBeforeReveal = await saveFilePUT(
+      new Request("http://localhost/api/candidate/files", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: "cand2.py", content: "y".repeat(350_000) }),
+      })
+    );
+    expect(c2TooBigBeforeReveal.status).toBe(413);
+    const errBody = (await c2TooBigBeforeReveal.json()) as { error: string };
+    expect(errBody.error).toContain("701 KB");
+
+    // Candidate stays within pre-reveal budget (400 KB + 290 KB + 1 KB = 691 KB <= 701 KB)
+    const c2Ok = await saveFilePUT(
+      new Request("http://localhost/api/candidate/files", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: "cand2.py", content: "y".repeat(290_000) }),
+      })
+    );
+    expect(c2Ok.status).toBe(200);
+
+    // Interviewer reveals the 100 KB editable phase file -> workspace total is 791 KB <= 801 KB
+    state.revealedPhaseIdsJson = JSON.stringify(["phase-2"]);
+    state.files.push({
+      path: "phase2.py",
+      content: phase2Content,
+      readOnly: false,
+      updatedAt: new Date(),
+    });
+
+    // Saving unchanged starter file AND saving/editing newly revealed phase file BOTH succeed!
+    const saveStarterAfter = await saveFilePUT(
+      new Request("http://localhost/api/candidate/files", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: "app.py", content: starter[0].content }),
+      })
+    );
+    expect(saveStarterAfter.status).toBe(200);
+
+    const savePhaseAfter = await saveFilePUT(
+      new Request("http://localhost/api/candidate/files", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: "phase2.py", content: phase2Content + "\n# edited\n" }),
+      })
+    );
+    expect(savePhaseAfter.status).toBe(200);
+
+    // K8s 920 KB ceiling blocks growth past 920 KB even with a large revealed baseline
+    state.problemSnapshotJson = JSON.stringify({
+      title: "Huge Baseline Task",
+      slug: "huge-baseline-task",
+      descriptionMd: "# Huge Baseline Task\nVerify K8s ConfigMap ceiling.",
+      language: "python",
+      difficulty: "MEDIUM",
+      version: 1,
+      starterFiles: [{ path: "app.py", content: "b".repeat(300_000), readOnly: false }],
+      visibleTests: [{ path: "tests/test_vis.py", content: "pass", readOnly: true }],
+      hiddenTests: [{ path: "tests/test_hid.py", content: "pass", readOnly: true }],
+      hiddenPhases: [],
+    });
+    state.revealedPhaseIdsJson = "[]";
+    state.files = [{ path: "app.py", content: "b".repeat(300_000), readOnly: false, updatedAt: new Date() }];
+
+    const big1 = await saveFilePUT(
+      new Request("http://localhost/api/candidate/files", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: "big1.py", content: "z".repeat(350_000) }),
+      })
+    );
+    expect(big1.status).toBe(200);
+
+    const overK8sCap = await saveFilePUT(
+      new Request("http://localhost/api/candidate/files", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: "big2.py", content: "z".repeat(350_000) }),
+      })
+    );
+    expect(overK8sCap.status).toBe(413);
+  });
 });
