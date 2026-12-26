@@ -358,7 +358,25 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         if (res.ok) {
           const data = await res.json();
           const dto: CandidateSessionDTO = data.session;
-          setSession(dto);
+          // Merge AI transcript and budget monotonically so an older delayed refresh
+          // response can never erase a newly replayed or completed AI assistant reply.
+          setSession((prev) => {
+            if (!prev || prev.sessionId !== dto.sessionId) return dto;
+            const prevMaxSeq = prev.aiMessages.reduce((m, x) => Math.max(m, x.seq), 0);
+            const nextMaxSeq = dto.aiMessages.reduce((m, x) => Math.max(m, x.seq), 0);
+            const byId = new Map(prev.aiMessages.map((m) => [m.id, m]));
+            for (const m of dto.aiMessages) byId.set(m.id, m);
+            const mergedMessages = Array.from(byId.values()).sort((a, b) => a.seq - b.seq);
+            const keepPrevBudget =
+              nextMaxSeq < prevMaxSeq ||
+              dto.aiBudget.turnsUsed < prev.aiBudget.turnsUsed ||
+              dto.aiBudget.tokensUsed < prev.aiBudget.tokensUsed;
+            return {
+              ...dto,
+              aiMessages: mergedMessages,
+              aiBudget: keepPrevBudget ? prev.aiBudget : dto.aiBudget,
+            };
+          });
           setRemainingSec(dto.remainingSec);
           setFilesMap((prev) => {
             const merged = { ...prev };

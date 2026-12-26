@@ -623,8 +623,28 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(uncaughtRes.status).toBe("ERROR");
   });
 
-  it("reports TypeScript premature process.exit(0) (sync, async/delayed, setImmediate, and multi-file) as ERROR, never false PASSED", async () => {
+  it("reports TypeScript premature process.exit(0) (sync, async/delayed, staggered top-level await, setImmediate, and multi-file) as ERROR, never false PASSED", async () => {
     const scenarios = [
+      {
+        name: "sync exit(0) in test 2",
+        code: [
+          'import test from "node:test";',
+          'import assert from "node:assert/strict";',
+          'test("t1", () => { assert.equal(1, 1); });',
+          'test("t2", () => { process.exit(0); });',
+          'test("t3", () => { assert.equal(1, 2); });',
+        ].join("\n"),
+      },
+      {
+        name: "staggered top-level await then exit(0)",
+        code: [
+          'import test from "node:test";',
+          'test("one", () => {});',
+          'await new Promise((r) => setTimeout(r, 20));',
+          'test("two", () => process.exit(0));',
+          'test("three", () => { throw new Error("should fail"); });',
+        ].join("\n"),
+      },
       {
         name: "async 20ms delay then exit(0)",
         code: [
@@ -722,6 +742,22 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(harmlessParsed.passed).toBe(1);
     expect(harmlessParsed.total).toBe(1);
     expect(harmlessParsed.loadErrors).toHaveLength(0);
+
+    // Passing test printing "panic:" alongside a DIFFERENT test failing an ordinary assertion
+    // MUST remain ordinary FAILED (0 loadErrors), NOT ERROR!
+    const mixedDiagSample = [
+      '{"Action":"run","Package":"example/mix","Test":"TestRec"}',
+      '{"Action":"output","Package":"example/mix","Test":"TestRec","Output":"panic: recovered expected condition\\n"}',
+      '{"Action":"pass","Package":"example/mix","Test":"TestRec","Elapsed":0.01}',
+      '{"Action":"run","Package":"example/mix","Test":"TestBad"}',
+      '{"Action":"output","Package":"example/mix","Test":"TestBad","Output":"expected 2, got 1\\n"}',
+      '{"Action":"fail","Package":"example/mix","Test":"TestBad","Elapsed":0.01}',
+      '{"Action":"fail","Package":"example/mix","Elapsed":0.02}',
+    ].join("\n");
+    const mixedDiagParsed = parseGoTestJsonOutput(mixedDiagSample);
+    expect(mixedDiagParsed.passed).toBe(1);
+    expect(mixedDiagParsed.total).toBe(2);
+    expect(mixedDiagParsed.loadErrors).toHaveLength(0);
 
     // Mid-test unrecovered panic inside Test2 (package fails!) -> loadErrors populated
     const midPanicSample = [

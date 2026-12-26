@@ -235,16 +235,38 @@ const files = EXPLICIT_TEST_FILES.length > 0
 const fileNameSet = new Set(files.flatMap((f) => [f, path.relative(process.cwd(), f), path.basename(f)]));
 const rawFilter = (process.env.AIS_TEST_FILTER || "").trim();
 const escapedFilter = rawFilter.replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&");
+const EXIT_TOKEN = ${JSON.stringify(`${marker}FORCED_EXIT:`)};
+const EXIT_PRELOAD = "data:text/javascript," + encodeURIComponent(
+  'import fs from "node:fs"; const _aisOrigExit = process.exit.bind(process); process.exit = function(code) { try { fs.writeSync(2, ' +
+    JSON.stringify(EXIT_TOKEN) +
+    ' + String(code ?? 0) + "\\\\n"); } catch {} return _aisOrigExit(code); };'
+);
 
 async function executeRun(pattern) {
   const localCases = [];
   const loadErrorItems = [];
   const matchedFiles = new Set();
   const pendingByFile = new Map();
-  const runOpts = pattern ? { files, testNamePatterns: [pattern] } : { files };
+  const childExecArgv = [...process.execArgv, "--import", EXIT_PRELOAD];
+  const runOpts = pattern
+    ? { files, testNamePatterns: [pattern], execArgv: childExecArgv }
+    : { files, execArgv: childExecArgv };
   const stream = run(runOpts);
   for await (const event of stream) {
-    if (event.type === "test:enqueue") {
+    if (event.type === "test:stderr" && typeof event.data?.message === "string") {
+      for (const line of event.data.message.split(/\\r?\\n/)) {
+        if (line.startsWith(EXIT_TOKEN)) {
+          const code = line.slice(EXIT_TOKEN.length).trim();
+          const fk = event.data.file || "";
+          const label = fk ? path.relative(process.cwd(), fk) : "test-file";
+          const msg = \`file:\${label}: process.exit(\${code}) called prematurely during test execution\`;
+          if (!loadErrorItems.some((item) => item.file === fk && item.message === msg)) {
+            loadErrorItems.push({ file: fk, message: msg });
+            console.log(\`[LOAD_ERROR] \${msg}\`);
+          }
+        }
+      }
+    } else if (event.type === "test:enqueue") {
       const isFileLevel =
         fileNameSet.has(event.data.name) || event.data.name === event.data.file;
       if (event.data.nesting === 0 && event.data.name && !isFileLevel) {
@@ -408,12 +430,14 @@ export function parseGoTestJsonOutput(stdout: string): {
   const startedTests = new Map<string, { pkg: string; test: string }>();
   const finishedTests = new Set<string>();
   const passedPackages = new Set<string>();
+  const pkgCleanExit1 = new Set<string>();
   const panicCandidatesByPkg = new Map<string, string>();
   const rawCases: Array<TestCaseResult & { _pkg: string }> = [];
   const loadErrorItems: Array<{ pkg: string; message: string }> = [];
   const prettyLines: string[] = [];
 
   const GO_PANIC_RE = /(?:^|\n)\s*(?:panic:|fatal error:)/;
+  const GO_CLEAN_EXIT1_RE = /(?:^|\n)\s*exit status 1\s*(?:\n|$)/;
 
   const pushLoadError = (pkg: string, message: string) => {
     if (!loadErrorItems.some((e) => e.pkg === pkg && e.message === message)) {
@@ -449,6 +473,9 @@ export function parseGoTestJsonOutput(stdout: string): {
         const arr = packageBuildOutput.get(pkgKey) ?? [];
         arr.push(evt.Output.trimEnd());
         packageBuildOutput.set(pkgKey, arr);
+        if (GO_CLEAN_EXIT1_RE.test(evt.Output)) {
+          pkgCleanExit1.add(pkgKey);
+        }
         if (GO_PANIC_RE.test(evt.Output) && !panicCandidatesByPkg.has(pkgKey)) {
           panicCandidatesByPkg.set(pkgKey, `panic:${pkgKey}: ${evt.Output.trim()}`);
         }
@@ -476,12 +503,6 @@ export function parseGoTestJsonOutput(stdout: string): {
         const arr = outputByTest.get(testKey) ?? [];
         arr.push(evt.Output.trimEnd());
         outputByTest.set(testKey, arr);
-        if (GO_PANIC_RE.test(evt.Output) && !panicCandidatesByPkg.has(pkgKey)) {
-          panicCandidatesByPkg.set(
-            pkgKey,
-            `panic:${pkgKey || "package"}: ${evt.Test} triggered unrecovered panic (${evt.Output.trim().slice(0, 160)})`
-          );
-        }
       } else if (evt.Test && evt.Action === "skip") {
         finishedTests.add(testKey);
       } else if (evt.Test && (evt.Action === "pass" || evt.Action === "fail")) {
@@ -499,6 +520,16 @@ export function parseGoTestJsonOutput(stdout: string): {
           failedTestsByPackage.set(pkgKey, (failedTestsByPackage.get(pkgKey) ?? 0) + 1);
         }
         const logs = outputByTest.get(testKey)?.join("\n");
+        // Only treat test-attributed panic/fatal diagnostics as panic candidates when THAT test
+        // itself failed (never when a passing test logged a recovered/handled panic string).
+        if (!passed && logs && GO_PANIC_RE.test(logs) && !panicCandidatesByPkg.has(pkgKey)) {
+          const panicLine =
+            logs.split(/\r?\n/).find((l) => GO_PANIC_RE.test(l))?.trim() ?? logs.trim();
+          panicCandidatesByPkg.set(
+            pkgKey,
+            `panic:${pkgKey || "package"}: ${evt.Test} triggered unrecovered panic (${panicLine.slice(0, 160)})`
+          );
+        }
         rawCases.push({
           _pkg: pkgKey,
           name: evt.Test,
@@ -514,10 +545,10 @@ export function parseGoTestJsonOutput(stdout: string): {
     }
   }
 
-  // Correlate panic/fatal diagnostics with unsuccessful package termination so ordinary
-  // diagnostic output in a passing Go package is never misclassified as an execution error.
+  // Correlate panic/fatal diagnostics with abnormal package termination (unrecovered panics
+  // exit with status 2; ordinary test failures exit with status 1 or pass cleanly).
   for (const [pkg, msg] of panicCandidatesByPkg.entries()) {
-    if (!passedPackages.has(pkg)) {
+    if (!passedPackages.has(pkg) && !pkgCleanExit1.has(pkg)) {
       pushLoadError(pkg, msg);
     }
   }

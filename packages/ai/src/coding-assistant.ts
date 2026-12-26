@@ -77,9 +77,12 @@ function compactHistoryIfNeeded(
   }
   const older = history.slice(0, -4);
   const keptTail = history.slice(-4);
-  const summaryLines = older.map(
-    (m, i) => `- Turn ${i + 1} (${m.role}): ${m.content.replace(/\s+/g, " ").slice(0, 180)}`
-  );
+  const summaryLines = older.map((m, i) => {
+    const clean = m.content.replace(/\s+/g, " ").trim();
+    const excerpt =
+      clean.length <= 400 ? clean : `${clean.slice(0, 240)} ... ${clean.slice(-160)}`;
+    return `- Turn ${i + 1} (${m.role}): ${excerpt}`;
+  });
   return {
     compacted: true,
     messages: [
@@ -268,6 +271,13 @@ export async function runCodingAssistant(
     abortSignal: AbortSignal.timeout(timeoutMs),
   });
 
+  if (!result.text.trim()) {
+    throw new Error("Upstream model returned an empty response.");
+  }
+  if (result.finishReason === "error" || result.finishReason === "unknown") {
+    throw new Error(`Upstream model terminated abnormally (finishReason=${result.finishReason}).`);
+  }
+
   const fullPromptText = prompt.system + "\n" + prompt.messages.map((m) => m.content).join("\n");
   const inputTokens = safeTokenCount(result.usage?.promptTokens, estimateTokensRough(fullPromptText));
   const outputTokens = safeTokenCount(result.usage?.completionTokens, estimateTokensRough(result.text));
@@ -324,22 +334,33 @@ export async function streamCodingAssistant(
   });
 
   // Read fullStream (NOT textStream) so upstream 401/429/5xx error parts reject immediately
-  // instead of silently hanging on `await stream.usage`.
+  // instead of silently hanging on `await stream.usage`, and verify usable non-empty terminal completion.
   let fullText = "";
   let promptTokensRaw: unknown = undefined;
   let completionTokensRaw: unknown = undefined;
+  let finishReason: string | undefined = undefined;
 
   for await (const part of stream.fullStream) {
     if (part.type === "text-delta") {
       fullText += part.textDelta;
       onDelta(part.textDelta);
     } else if (part.type === "finish") {
+      finishReason = part.finishReason;
       promptTokensRaw = part.usage?.promptTokens;
       completionTokensRaw = part.usage?.completionTokens;
     } else if (part.type === "error") {
       const err = part.error;
       throw err instanceof Error ? err : new Error(String(err ?? "Upstream AI stream error"));
     }
+  }
+
+  if (!fullText.trim()) {
+    throw new Error("Upstream model returned an empty response.");
+  }
+  if (!finishReason || finishReason === "error" || finishReason === "unknown") {
+    throw new Error(
+      `Upstream model stream terminated abnormally (finishReason=${finishReason ?? "missing"}).`
+    );
   }
 
   const fullPromptText = prompt.system + "\n" + prompt.messages.map((m) => m.content).join("\n");

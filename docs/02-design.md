@@ -251,7 +251,7 @@ Dependencies are strictly acyclic: `apps/web -> packages/{ai, sandbox, shared}` 
 ## 2.7 AI Orchestration, Dual-Track Budget & Context Governance
 - **Allowlisted Context Assembly**: `buildCodingPrompt()` excludes `hiddenTests`, unrevealed `hiddenPhases`, and `rubric` at both type and runtime levels, sending only published problem text, `assistantContext`, visible file tree, active file, selection, and latest visible test output (when enabled or error keywords appear).
 - **Dual-Track Capacity Separation**:
-  - **Context Window Compaction**: Independent single-turn window (default `16,000` tokens); once history exceeds 70%, older turns summarize while keeping the latest 4 messages verbatim.
+  - **Context Window Compaction**: Independent single-turn window (default `16,000` tokens); once full history exceeds 70%, older turns are condensed deterministically into bounded head/tail excerpts (no extra LLM call) while keeping the latest 4 messages verbatim.
   - **Cumulative Session Cap**: Uses frozen `codingModel` parameters, applies a `1.5x` conservative safety factor to rough input token estimation, rejects with `429` if remaining tokens after input `< 64`, and clamps `maxOutputTokens` to `min(frozenModel.maxOutputTokens, remainingAfterInput)`. `aiTurnsUsed` is incremented atomically inside the lease-guarded `ASSISTANT` completion transaction; upstream provider errors leave `aiTurnsUsed` unchanged and emit a redacted `INTERVIEWER_ONLY` `AI_ERROR` event, while abrupt pod termination releases the DB lease upon TTL expiry without deducting a turn.
 
 ## 2.8 Workspace Editing, Hunk Review, UX Ergonomics & Phase Merging

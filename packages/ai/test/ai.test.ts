@@ -552,4 +552,64 @@ describe("packages/ai — crypto, zero-leakage prompt, streaming errors, and gro
     expect(built.messages).toHaveLength(6);
     expect(built.messages[0].content).toContain("preserve the wire protocol");
   });
+
+  it("rejects empty HTTP 200 SSE streams and prematurely terminated streams (EOF without normal finishReason)", async () => {
+    let mode: "empty" | "eof" = "empty";
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (mode === "empty") {
+        res.end("");
+        return;
+      }
+      // Partial chunk followed by abrupt EOF (no finish_reason, no [DONE])
+      res.write(
+        `data: ${JSON.stringify({
+          id: "chatcmpl-eof",
+          object: "chat.completion.chunk",
+          created: 1700000000,
+          model: "test-model",
+          choices: [{ index: 0, delta: { content: "partial text..." }, finish_reason: null }],
+        })}\n\n`
+      );
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+
+    try {
+      const streamModel: RuntimeModelConfig = {
+        id: "eof-local",
+        name: "Flaky Stream Model",
+        provider: "OPENAI_COMPATIBLE",
+        modelId: "test-model",
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        encryptedApiKey: encryptSecret("dummy-key"),
+        temperature: 0,
+        maxOutputTokens: 128,
+        inputCostPer1k: 0,
+        outputCostPer1k: 0,
+      };
+      const basePrompt = {
+        problemTitle: "Test",
+        problemDescriptionMd: "Desc",
+        language: "python" as const,
+        systemPrompt: "Helpful",
+        history: [],
+        userMessage: "Hello",
+      };
+
+      mode = "empty";
+      await expect(streamCodingAssistant(streamModel, basePrompt, () => {})).rejects.toThrow(
+        /empty response/i
+      );
+
+      mode = "eof";
+      await expect(streamCodingAssistant(streamModel, basePrompt, () => {})).rejects.toThrow(
+        /terminated abnormally/i
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

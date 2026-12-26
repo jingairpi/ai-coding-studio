@@ -186,7 +186,7 @@ export async function GET(req: Request) {
         try {
           const deadline = Date.now() + 125_000;
           while (!closed && !req.signal.aborted && Date.now() < deadline) {
-            // Read ASSISTANT FIRST, then session counters SECOND inside RepeatableRead snapshot so
+            // Read ASSISTANT FIRST, then session counters SECOND inside Serializable snapshot so
             // finding newerAssistant guarantees post-commit budget counters even under READ COMMITTED.
             const { newerAssistant, curSess } = await prisma.$transaction(async (tx) => {
               const a = await tx.aiMessage.findFirst({
@@ -238,7 +238,7 @@ export async function GET(req: Request) {
                 curSess.activeChatTurnExpiresAt.getTime() > Date.now()
             );
             if (!stillLeased) {
-              // Final RepeatableRead snapshot reading ASSISTANT FIRST then counters SECOND
+              // Final Serializable snapshot reading ASSISTANT FIRST then counters SECOND
               const finalSnap = await prisma.$transaction(async (tx) => {
                 const a = await tx.aiMessage.findFirst({
                   where: {
