@@ -27,6 +27,7 @@ import {
   createCoalescedReconciler,
   evaluatePendingChatHydration,
   inspectTargetedTurnStatus,
+  resolveRetryClientRequestId,
   type CoalescedReconciler,
   type PendingChatTurnState,
 } from "@/lib/chat-recovery";
@@ -242,6 +243,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   const reconcilerRef = useRef<CoalescedReconciler | null>(null);
   const chatSendGuardRef = useRef(createAsyncSingleFlightGuard());
   const pendingChatTurnRef = useRef<PendingChatTurnState | null>(null);
+  const restoredRetryRef = useRef<{ text: string; clientRequestId: string } | null>(null);
 
   const hydrate = useCallback((dto: CandidateSessionDTO) => {
     setSession(dto);
@@ -513,10 +515,16 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             }
             if (streamRes.definitiveNotFound && !pendingChatTurnRef.current?.userAdmitted) {
               const draftToRestore = pendingChatTurnRef.current?.draftText;
+              const retryReqId = pendingChatTurnRef.current?.clientRequestId;
               pendingChatTurnRef.current = null;
               setPendingChatRecovery(false);
               setStreamingText(null);
-              if (draftToRestore) setChatInput((cur) => cur || draftToRestore);
+              if (draftToRestore) {
+                if (retryReqId) {
+                  restoredRetryRef.current = { text: draftToRestore, clientRequestId: retryReqId };
+                }
+                setChatInput((cur) => cur || draftToRestore);
+              }
               setChatError(
                 "Connection was lost before your message reached the AI assistant. Your prompt has been restored — please retry."
               );
@@ -572,10 +580,16 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             }
             if (decision.action === "RESOLVED_NOT_ADMITTED") {
               const draftToRestore = curPending.draftText;
+              const retryReqId = curPending.clientRequestId;
               pendingChatTurnRef.current = null;
               setPendingChatRecovery(false);
               setStreamingText(null);
-              if (draftToRestore) setChatInput((cur) => cur || draftToRestore);
+              if (draftToRestore) {
+                if (retryReqId) {
+                  restoredRetryRef.current = { text: draftToRestore, clientRequestId: retryReqId };
+                }
+                setChatInput((cur) => cur || draftToRestore);
+              }
               setChatError(
                 "Connection was lost before your message reached the AI assistant. Your prompt has been restored — please retry."
               );
@@ -1223,10 +1237,15 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         }
         setStreamingText("");
         const baselineSeq = (session?.aiMessages ?? []).reduce((m, x) => Math.max(m, x.seq), 0);
-        const clientRequestId =
-          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-            ? crypto.randomUUID()
-            : `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        const clientRequestId = resolveRetryClientRequestId(
+          restoredRetryRef.current,
+          msgText,
+          () =>
+            typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+              ? crypto.randomUUID()
+              : `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+        );
+        restoredRetryRef.current = null;
         setChatInput("");
         let sawAdmittedUser = false;
 
@@ -1236,6 +1255,9 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         ) => {
           if (rec.outcome === "RECOVERED") return;
           if (rec.outcome === "NOT_ADMITTED") {
+            // Preserve the original clientRequestId so retrying an unchanged prompt after a
+            // delayed pre-lease admission hits server-side idempotency instead of double-charging.
+            restoredRetryRef.current = { text: msgText, clientRequestId };
             setChatInput(msgText);
             setChatError(fallbackErr);
             setStreamingText(null);

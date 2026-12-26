@@ -1,6 +1,9 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 // @ts-expect-error Pure-Node ESM loader validated for strict parity with ExercisePackageSchema
-import { canonicalizeExerciseForHash as loaderCanonicalizeExerciseForHash, validateNormalizedExercise } from "../../../scripts/exercise-loader.mjs";
+import { canonicalizeExerciseForHash as loaderCanonicalizeExerciseForHash, loadExerciseFromFolder, loadRubricTemplates, validateNormalizedExercise } from "../../../scripts/exercise-loader.mjs";
 import {
   applyDiffHunk,
   assertCandidateCanWritePath,
@@ -564,5 +567,58 @@ describe("packages/shared — workspace diff", () => {
     expect(loaderCanonicalizeExerciseForHash(emptyRubricPhaseId)).not.toBe(
       loaderCanonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
     );
+
+    // Numeric rubric keys and non-boolean readOnly flags are rejected by BOTH validators
+    const numericKeyPkg = {
+      ...basePkg,
+      hiddenPhases: [],
+      rubric: [{ ...basePkg.rubric[0], key: 42 as unknown as string }],
+    };
+    expect(() => normalizeAndValidateExercise(numericKeyPkg)).toThrow();
+    expect(() => validateNormalizedExercise(numericKeyPkg)).toThrow(/invalid dimension key/i);
+
+    const stringReadOnlyPkg = {
+      ...basePkg,
+      hiddenPhases: [],
+      visibleTests: [{ path: "tests/test_vis.py", content: "pass", readOnly: "true" as unknown as boolean }],
+    };
+    expect(() => normalizeAndValidateExercise(stringReadOnlyPkg)).toThrow();
+    expect(() => validateNormalizedExercise(stringReadOnlyPkg)).toThrow(/Invalid readOnly/i);
+    expect(loaderCanonicalizeExerciseForHash(stringReadOnlyPkg)).not.toBe(
+      loaderCanonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
+    );
+
+    // Oversized packages (> 256 KiB total archive budget) are rejected by BOTH validators so
+    // Kubernetes 1 MiB ConfigMap limits can never be exceeded after candidate edits + phase reveals
+    const oversizedHiddenTestPkg = {
+      ...basePkg,
+      hiddenPhases: [],
+      starterFiles: [{ path: "app.py", content: "a".repeat(200_000), readOnly: false }],
+      hiddenTests: [{ path: "tests/test_hid.py", content: "b".repeat(100_000), readOnly: true }],
+    };
+    expect(() => normalizeAndValidateExercise(oversizedHiddenTestPkg)).toThrow(/256 KiB/);
+    expect(() => validateNormalizedExercise(oversizedHiddenTestPkg)).toThrow(/256 KiB/);
+  });
+
+  it("rejects falsy invalid hiddenTestPhases mappings (empty string, null, false) in folder loader", async () => {
+    const repoRoot = path.resolve(process.cwd(), "../..");
+    const exercisesDir = path.join(repoRoot, "exercises");
+    const templates = await loadRubricTemplates(exercisesDir);
+    const srcFixture = path.join(exercisesDir, "gpu-billing-engine");
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "ais-loader-parity-"));
+    try {
+      for (const badVal of ["", null, false]) {
+        const copyDir = path.join(tmpBase, `case-${String(badVal)}`);
+        await fs.cp(srcFixture, copyDir, { recursive: true });
+        const manifestPath = path.join(copyDir, "exercise.json");
+        const manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+        const firstKey = Object.keys(manifest.hiddenTestPhases)[0];
+        manifest.hiddenTestPhases[firstKey] = badVal;
+        await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
+        await expect(loadExerciseFromFolder(copyDir, templates)).rejects.toThrow(/Invalid phaseId/i);
+      }
+    } finally {
+      await fs.rm(tmpBase, { recursive: true, force: true });
+    }
   });
 });

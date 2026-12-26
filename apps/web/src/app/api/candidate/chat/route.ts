@@ -85,6 +85,21 @@ function toMessageDto(row: AiMessageRow, includeClientRequestId: boolean) {
   };
 }
 
+async function findUserMessageByClientRequestId(
+  tx: { aiMessage: typeof prisma.aiMessage },
+  sessionId: string,
+  clientRequestId: string
+): Promise<AiMessageRow | null> {
+  const allUsers = await tx.aiMessage.findMany({
+    where: { sessionId, role: "USER" },
+    orderBy: { seq: "desc" },
+  });
+  return (
+    allUsers.find((row) => extractClientRequestId(row.contextMetaJson) === clientRequestId) ??
+    null
+  );
+}
+
 /**
  * Finds the exact ASSISTANT reply paired to `userSeq` without ever crossing an intervening
  * USER message. If another USER message exists after `userSeq` with no ASSISTANT in between,
@@ -198,15 +213,7 @@ export async function GET(req: Request) {
     let reqA: AiMessageRow | null = null;
     let reqSup = false;
     if (requestedClientReqId) {
-      const recentUsers = await tx.aiMessage.findMany({
-        where: { sessionId: auth.session.id, role: "USER" },
-        orderBy: { seq: "desc" },
-        take: 30,
-      });
-      reqU =
-        recentUsers.find(
-          (row) => extractClientRequestId(row.contextMetaJson) === requestedClientReqId
-        ) ?? null;
+      reqU = await findUserMessageByClientRequestId(tx, auth.session.id, requestedClientReqId);
       if (reqU) {
         const paired = await findPairedAssistantForUser(tx, auth.session.id, reqU.seq);
         reqA = paired.assistant;
@@ -393,15 +400,11 @@ export async function GET(req: Request) {
               const snap = await prisma.$transaction(async (tx) => {
                 let u = trackedUser;
                 if (!u) {
-                  const recentUsers = await tx.aiMessage.findMany({
-                    where: { sessionId: auth.session.id, role: "USER" },
-                    orderBy: { seq: "desc" },
-                    take: 30,
-                  });
-                  u =
-                    recentUsers.find(
-                      (row) => extractClientRequestId(row.contextMetaJson) === requestedClientReqId
-                    ) ?? null;
+                  u = await findUserMessageByClientRequestId(
+                    tx,
+                    auth.session.id,
+                    requestedClientReqId
+                  );
                 }
                 const paired = u
                   ? await findPairedAssistantForUser(tx, auth.session.id, u.seq)
@@ -478,15 +481,11 @@ export async function GET(req: Request) {
                 const finalSnap = await prisma.$transaction(async (tx) => {
                   let u = trackedUser;
                   if (!u) {
-                    const recentUsers = await tx.aiMessage.findMany({
-                      where: { sessionId: auth.session.id, role: "USER" },
-                      orderBy: { seq: "desc" },
-                      take: 30,
-                    });
-                    u =
-                      recentUsers.find(
-                        (row) => extractClientRequestId(row.contextMetaJson) === requestedClientReqId
-                      ) ?? null;
+                    u = await findUserMessageByClientRequestId(
+                      tx,
+                      auth.session.id,
+                      requestedClientReqId
+                    );
                   }
                   const paired = u
                     ? await findPairedAssistantForUser(tx, auth.session.id, u.seq)
@@ -798,15 +797,11 @@ export async function POST(req: Request) {
   // exclusive cross-replica turn lease): retrying a previously admitted request never creates
   // a duplicate USER row or consumes a second AI turn/token charge.
   if (body.clientRequestId) {
-    const recentUsers = await prisma.aiMessage.findMany({
-      where: { sessionId: latest.id, role: "USER" },
-      orderBy: { seq: "desc" },
-      take: 30,
-    });
-    const existingReqUser =
-      recentUsers.find(
-        (row) => extractClientRequestId(row.contextMetaJson) === body.clientRequestId
-      ) ?? null;
+    const existingReqUser = await findUserMessageByClientRequestId(
+      prisma,
+      latest.id,
+      body.clientRequestId
+    );
     if (existingReqUser) {
       const paired = await findPairedAssistantForUser(prisma, latest.id, existingReqUser.seq);
       if (paired.assistant) {

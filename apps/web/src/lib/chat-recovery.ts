@@ -112,6 +112,22 @@ export function evaluatePendingChatHydration(
 }
 
 /**
+ * Reuses the original `clientRequestId` when the candidate retries an unchanged restored draft
+ * after an ambiguous failure/504/204 sequence so delayed server-side admission + retry can
+ * never double-charge the same prompt.
+ */
+export function resolveRetryClientRequestId(
+  restored: { text: string; clientRequestId: string } | null,
+  trimmedMessage: string,
+  generateId: () => string
+): string {
+  if (restored && restored.text === trimmedMessage) {
+    return restored.clientRequestId;
+  }
+  return generateId();
+}
+
+/**
  * Synchronous single-flight async guard.
  * Acquires the lock synchronously BEFORE any awaited work (such as flushing dirty files)
  * so rapid double-clicks or double-Enter presses can never start concurrent sends.

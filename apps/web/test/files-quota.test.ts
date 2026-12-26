@@ -130,7 +130,7 @@ describe("apps/web — PUT /api/candidate/files quota with revealed editable pha
     expect(resOverLimit.status).toBe(413);
   });
 
-  it("excludes unrevealed phase bytes before reveal, allows saves after reveal, and enforces K8s 920 KB ceiling", async () => {
+  it("excludes unrevealed phase bytes before reveal, allows saves after reveal, and guarantees K8s 1 MiB ConfigMap fit", async () => {
     const starter = [{ path: "app.py", content: "a".repeat(1000), readOnly: false }];
     const phase2Content = "p".repeat(100_000);
     state.problemSnapshotJson = JSON.stringify({
@@ -154,12 +154,12 @@ describe("apps/web — PUT /api/candidate/files quota with revealed editable pha
     state.revealedPhaseIdsJson = "[]";
     state.files = [{ path: "app.py", content: starter[0].content, readOnly: false, updatedAt: new Date() }];
 
-    // Before reveal: limit is 1 KB + 700 KB = 701 KB (does NOT include unrevealed 100 KB phase!)
+    // Before reveal: limit is 1 KB + 550 KB = 551 KB (does NOT include unrevealed 100 KB phase!)
     const c1 = await saveFilePUT(
       new Request("http://localhost/api/candidate/files", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: "cand1.py", content: "x".repeat(400_000) }),
+        body: JSON.stringify({ path: "cand1.py", content: "x".repeat(300_000) }),
       })
     );
     expect(c1.status).toBe(200);
@@ -168,24 +168,24 @@ describe("apps/web — PUT /api/candidate/files quota with revealed editable pha
       new Request("http://localhost/api/candidate/files", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: "cand2.py", content: "y".repeat(350_000) }),
+        body: JSON.stringify({ path: "cand2.py", content: "y".repeat(300_000) }),
       })
     );
     expect(c2TooBigBeforeReveal.status).toBe(413);
     const errBody = (await c2TooBigBeforeReveal.json()) as { error: string };
-    expect(errBody.error).toContain("701 KB");
+    expect(errBody.error).toContain("551 KB");
 
-    // Candidate stays within pre-reveal budget (400 KB + 290 KB + 1 KB = 691 KB <= 701 KB)
+    // Candidate stays within pre-reveal budget (300 KB + 240 KB + 1 KB = 541 KB <= 551 KB)
     const c2Ok = await saveFilePUT(
       new Request("http://localhost/api/candidate/files", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: "cand2.py", content: "y".repeat(290_000) }),
+        body: JSON.stringify({ path: "cand2.py", content: "y".repeat(240_000) }),
       })
     );
     expect(c2Ok.status).toBe(200);
 
-    // Interviewer reveals the 100 KB editable phase file -> workspace total is 791 KB <= 801 KB
+    // Interviewer reveals the 100 KB editable phase file -> workspace total is 641 KB <= 651 KB
     state.revealedPhaseIdsJson = JSON.stringify(["phase-2"]);
     state.files.push({
       path: "phase2.py",
@@ -213,7 +213,7 @@ describe("apps/web — PUT /api/candidate/files quota with revealed editable pha
     );
     expect(savePhaseAfter.status).toBe(200);
 
-    // K8s 920 KB ceiling blocks growth past 920 KB even with a large revealed baseline
+    // K8s 850 KB backstop blocks growth past 850 KB even for legacy oversized baselines
     state.problemSnapshotJson = JSON.stringify({
       title: "Huge Baseline Task",
       slug: "huge-baseline-task",
@@ -221,19 +221,19 @@ describe("apps/web — PUT /api/candidate/files quota with revealed editable pha
       language: "python",
       difficulty: "MEDIUM",
       version: 1,
-      starterFiles: [{ path: "app.py", content: "b".repeat(300_000), readOnly: false }],
+      starterFiles: [{ path: "app.py", content: "b".repeat(350_000), readOnly: false }],
       visibleTests: [{ path: "tests/test_vis.py", content: "pass", readOnly: true }],
       hiddenTests: [{ path: "tests/test_hid.py", content: "pass", readOnly: true }],
       hiddenPhases: [],
     });
     state.revealedPhaseIdsJson = "[]";
-    state.files = [{ path: "app.py", content: "b".repeat(300_000), readOnly: false, updatedAt: new Date() }];
+    state.files = [{ path: "app.py", content: "b".repeat(350_000), readOnly: false, updatedAt: new Date() }];
 
     const big1 = await saveFilePUT(
       new Request("http://localhost/api/candidate/files", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: "big1.py", content: "z".repeat(350_000) }),
+        body: JSON.stringify({ path: "big1.py", content: "z".repeat(300_000) }),
       })
     );
     expect(big1.status).toBe(200);
@@ -242,7 +242,7 @@ describe("apps/web — PUT /api/candidate/files quota with revealed editable pha
       new Request("http://localhost/api/candidate/files", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: "big2.py", content: "z".repeat(350_000) }),
+        body: JSON.stringify({ path: "big2.py", content: "z".repeat(250_000) }),
       })
     );
     expect(overK8sCap.status).toBe(413);

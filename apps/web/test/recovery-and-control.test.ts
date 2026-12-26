@@ -4,6 +4,7 @@ import {
   createCoalescedReconciler,
   evaluatePendingChatHydration,
   inspectTargetedTurnStatus,
+  resolveRetryClientRequestId,
 } from "../src/lib/chat-recovery.ts";
 import { finishActiveTurn, startActiveTurn } from "../src/lib/turn-store.ts";
 
@@ -352,6 +353,18 @@ describe("apps/web — targeted turn pairing and coalesced reconciliation", () =
     ).rejects.toThrow("flush failed");
     expect(guard.isActive()).toBe(false);
   });
+
+  it("reuses the original clientRequestId when retrying an unchanged restored draft after delayed admission", () => {
+    const restored = { text: "Explain the deadlock", clientRequestId: "req-orig-42" };
+    // Unchanged retry reuses req-orig-42 so delayed pre-lease admission + retry hits server idempotency
+    expect(
+      resolveRetryClientRequestId(restored, "Explain the deadlock", () => "req-fresh-99")
+    ).toBe("req-orig-42");
+    // Edited prompt gets a brand new clientRequestId
+    expect(
+      resolveRetryClientRequestId(restored, "Explain the race condition", () => "req-fresh-99")
+    ).toBe("req-fresh-99");
+  });
 });
 
 describe("apps/web — GET /api/candidate/chat?replay=1 route behavior", () => {
@@ -509,5 +522,46 @@ describe("apps/web — GET /api/candidate/chat?replay=1 route behavior", () => {
     expect((events[0].data.userMessage as { clientRequestId?: string }).clientRequestId).toBe(
       "req-idem-1"
     );
+  });
+
+  it("resolves clientRequestId across the entire session (> 30 turns) for both GET replay and POST idempotency", async () => {
+    mockState.session!.aiTurnsUsed = 35;
+    mockState.session!.aiPolicySnapshotJson = JSON.stringify({
+      systemPrompt: "Help candidate.",
+      maxTurns: 40,
+      maxTokens: 200_000,
+      allowFileContext: true,
+    });
+    mockState.messages = [];
+    for (let i = 1; i <= 35; i += 1) {
+      mockState.messages.push(makeMsg(i * 2 - 1, "USER", `Prompt #${i}`, `req-turn-${i}`));
+      mockState.messages.push(makeMsg(i * 2, "ASSISTANT", `Answer #${i}`));
+    }
+
+    // Turn #1 is older than the last 30 USER rows; both GET replay and POST must still resolve it
+    const replayRes = await chatReplayGET(
+      new Request("http://localhost/api/candidate/chat?replay=1&afterSeq=0&clientRequestId=req-turn-1")
+    );
+    expect(replayRes.status).toBe(200);
+    const replayEvents = await readSseEvents(replayRes);
+    expect(replayEvents).toHaveLength(1);
+    expect(replayEvents[0].event).toBe("done");
+    expect((replayEvents[0].data.assistantMessage as { content: string }).content).toBe("Answer #1");
+
+    const postRes = await chatPOST(
+      new Request("http://localhost/api/candidate/chat?stream=1", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        body: JSON.stringify({
+          message: "Prompt #1",
+          clientRequestId: "req-turn-1",
+        }),
+      })
+    );
+    expect(postRes.status).toBe(200);
+    const postEvents = await readSseEvents(postRes);
+    expect(postEvents).toHaveLength(1);
+    expect(postEvents[0].event).toBe("done");
+    expect((postEvents[0].data.assistantMessage as { content: string }).content).toBe("Answer #1");
   });
 });

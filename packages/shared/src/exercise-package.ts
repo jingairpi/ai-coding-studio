@@ -248,6 +248,24 @@ export function normalizeAndValidateExercise(raw: unknown): NormalizedExercise {
     throw new Error('Go exercises must include a "go.mod" file in starterFiles');
   }
 
+  // Enforce total package sandbox archive budget (256 KiB including 2048 B PAX tar overhead/file)
+  // so starter + all visible/hidden tests + all hidden phases + candidate edits (<= 550 KB across
+  // <= 50 files) + runner script are guaranteed to stay safely below Kubernetes' 1 MiB ConfigMap limit.
+  const MAX_EXERCISE_PACKAGE_TAR_BYTES = 262_144;
+  const TAR_FILE_OVERHEAD_BYTES = 2048;
+  const utf8Len = (s: string) => new TextEncoder().encode(s).length;
+  const packageTarBytes = [
+    ...starterFiles,
+    ...visibleTests,
+    ...hiddenTests,
+    ...hiddenPhases.flatMap((ph) => ph.files),
+  ].reduce((sum, f) => sum + utf8Len(f.content) + TAR_FILE_OVERHEAD_BYTES, 0);
+  if (packageTarBytes > MAX_EXERCISE_PACKAGE_TAR_BYTES) {
+    throw new Error(
+      `Exercise package archive size (${Math.ceil(packageTarBytes / 1024)} KiB estimated) exceeds ${MAX_EXERCISE_PACKAGE_TAR_BYTES / 1024} KiB Kubernetes sandbox budget`
+    );
+  }
+
   return {
     slug: parsed.slug,
     title: parsed.title,

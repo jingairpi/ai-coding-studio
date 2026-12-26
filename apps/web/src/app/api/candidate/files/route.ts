@@ -13,9 +13,12 @@ import {
   requireCandidateSession,
 } from "@/lib/session-service";
 
+// Candidate-authored workspace limits paired with the 256 KiB ExercisePackage archive cap:
+// 256 KiB (all official starter/phases/tests + tar headers) + 550 KB candidate additions +
+// 50 candidate files * 2 KiB tar overhead + 24 KiB runner <= 938 KiB < 1 MiB K8s ConfigMap limit.
 const MAX_WORKSPACE_FILES = 50;
-const MAX_WORKSPACE_TOTAL_BYTES = 700_000;
-const MAX_K8S_SAFE_WORKSPACE_BYTES = 920_000;
+const MAX_WORKSPACE_TOTAL_BYTES = 550_000;
+const MAX_K8S_SAFE_WORKSPACE_BYTES = 850_000;
 
 const SaveFileSchema = z.object({
   path: z.string().min(1).max(200),

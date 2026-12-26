@@ -93,7 +93,7 @@ export function validateRubricDimensions(dims, label = "rubric") {
     if (!d || typeof d !== "object") {
       throw new Error(`${label}: invalid dimension entry`);
     }
-    if (!/^[a-z0-9_]+$/.test(String(d.key || "")) || String(d.key).length > 64) {
+    if (typeof d.key !== "string" || !/^[a-z0-9_]+$/.test(d.key) || d.key.length < 1 || d.key.length > 64) {
       throw new Error(`${label}: invalid dimension key "${d.key}"`);
     }
     if (keys.has(d.key)) {
@@ -281,6 +281,12 @@ export function validateNormalizedExercise(ex) {
   if (!Array.isArray(ex.visibleTests) || ex.visibleTests.length === 0) {
     throw new Error(`Exercise "${ex.slug}" must have at least one visible test file`);
   }
+  if (!Array.isArray(ex.hiddenTests)) {
+    throw new Error(`Exercise "${ex.slug}" hiddenTests must be an array`);
+  }
+  if (!Array.isArray(ex.hiddenPhases)) {
+    throw new Error(`Exercise "${ex.slug}" hiddenPhases must be an array`);
+  }
 
   if (ex.tags !== undefined) {
     if (!Array.isArray(ex.tags) || ex.tags.length > 12) {
@@ -303,9 +309,15 @@ export function validateNormalizedExercise(ex) {
       if (!f || typeof f !== "object") {
         throw new Error(`Invalid file entry in ${groupLabel}`);
       }
+      if (typeof f.path !== "string") {
+        throw new Error(`Invalid file path in ${groupLabel}`);
+      }
       sanitizeWorkspacePath(f.path);
       if (typeof f.content !== "string") {
         throw new Error(`Invalid file content for "${f.path}" in ${groupLabel}`);
+      }
+      if (f.readOnly !== undefined && typeof f.readOnly !== "boolean") {
+        throw new Error(`Invalid readOnly flag for "${f.path}" in ${groupLabel} (must be boolean)`);
       }
       if (f.phaseId !== undefined) {
         if (typeof f.phaseId !== "string" || f.phaseId.length < 1 || f.phaseId.length > 64) {
@@ -429,6 +441,21 @@ export function validateNormalizedExercise(ex) {
     throw new Error(`Go exercise "${ex.slug}" must include go.mod in starter/`);
   }
 
+  // Enforce the exact same 256 KiB total sandbox archive budget as packages/shared/src/exercise-package.ts
+  const MAX_EXERCISE_PACKAGE_TAR_BYTES = 262_144;
+  const TAR_FILE_OVERHEAD_BYTES = 2048;
+  const packageTarBytes = [
+    ...ex.starterFiles,
+    ...ex.visibleTests,
+    ...ex.hiddenTests,
+    ...ex.hiddenPhases.flatMap((ph) => ph.files),
+  ].reduce((sum, f) => sum + Buffer.byteLength(f.content, "utf8") + TAR_FILE_OVERHEAD_BYTES, 0);
+  if (packageTarBytes > MAX_EXERCISE_PACKAGE_TAR_BYTES) {
+    throw new Error(
+      `Exercise "${ex.slug}" archive size (${Math.ceil(packageTarBytes / 1024)} KiB estimated) exceeds ${MAX_EXERCISE_PACKAGE_TAR_BYTES / 1024} KiB Kubernetes sandbox budget`
+    );
+  }
+
   validateRubricDimensions(ex.rubric, `${ex.slug}:rubric`);
   return ex;
 }
@@ -439,7 +466,7 @@ export function canonicalizeExerciseForHash(ex) {
       .map((f) => ({
         path: f.path,
         content: f.content,
-        readOnly: Boolean(f.readOnly),
+        readOnly: f.readOnly === undefined ? false : f.readOnly,
         ...(f.phaseId !== undefined ? { phaseId: f.phaseId } : {}),
       }))
       .sort((a, b) => a.path.localeCompare(b.path));
@@ -543,11 +570,14 @@ export async function loadExerciseFromFolder(folder, templates) {
   const matchedHiddenPhaseKeys = new Set();
   const hiddenTests = hiddenRaw.map((f) => {
     const mappedPath = mapTestPath(f.rel, manifest.language, manifest.testPathPrefix);
+    let hasPhaseMapping = false;
     let phaseId;
     if (Object.prototype.hasOwnProperty.call(hiddenTestPhases, f.rel)) {
+      hasPhaseMapping = true;
       phaseId = hiddenTestPhases[f.rel];
       matchedHiddenPhaseKeys.add(f.rel);
     } else if (Object.prototype.hasOwnProperty.call(hiddenTestPhases, mappedPath)) {
+      hasPhaseMapping = true;
       phaseId = hiddenTestPhases[mappedPath];
       matchedHiddenPhaseKeys.add(mappedPath);
     }
@@ -555,7 +585,7 @@ export async function loadExerciseFromFolder(folder, templates) {
       path: mappedPath,
       content: f.content,
       readOnly: true,
-      ...(phaseId ? { phaseId } : {}),
+      ...(hasPhaseMapping ? { phaseId } : {}),
     };
   });
 
@@ -573,7 +603,12 @@ export async function loadExerciseFromFolder(folder, templates) {
     for (const fileEntry of ph.files || []) {
       const relSource = typeof fileEntry === "string" ? fileEntry : fileEntry.source;
       const targetPath = typeof fileEntry === "string" ? fileEntry : fileEntry.path || fileEntry.source;
-      const readOnly = typeof fileEntry === "string" ? true : fileEntry.readOnly !== false;
+      const readOnly =
+        typeof fileEntry === "string"
+          ? true
+          : fileEntry.readOnly === undefined
+            ? true
+            : fileEntry.readOnly;
       const content = await fs.readFile(path.join(folder, relSource), "utf8");
       files.push({
         path: sanitizeWorkspacePath(targetPath),
