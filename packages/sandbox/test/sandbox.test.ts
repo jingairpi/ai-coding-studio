@@ -1037,5 +1037,54 @@ describe("packages/sandbox — execution & security isolation", () => {
     });
     expect(unknownFile.status).toBe("ERROR");
     expect(unknownFile.totalCount).toBe(0);
+
+    // Empty qualified test name ("tests/a.test.ts::") must return zero-match ERROR, never unfiltered PASS
+    const emptyQualified = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/a.test.ts::",
+      workspaceFiles,
+      testFiles,
+    });
+    expect(emptyQualified.status).toBe("ERROR");
+    expect(emptyQualified.totalCount).toBe(0);
+
+    // Same-file nested duplicate name: top-level test("works") vs describe("group", () => it("works", throw))
+    const nestedFiles = [
+      {
+        path: "tests/nested.test.ts",
+        content: [
+          'import test, { describe, it } from "node:test";',
+          'test("works", () => {});',
+          'describe("group", () => {',
+          '  it("works", () => { throw new Error("should not run"); });',
+          "});",
+        ].join("\n"),
+        readOnly: true,
+      },
+    ];
+    const nestedTopOnly = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/nested.test.ts::works",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: nestedFiles,
+    });
+    expect(nestedTopOnly.status).toBe("PASSED");
+    expect(nestedTopOnly.passedCount).toBe(1);
+    expect(nestedTopOnly.totalCount).toBe(1);
+    expect(nestedTopOnly.testCases.map((c) => c.name)).toEqual(["tests/nested.test.ts::works"]);
+
+    const nestedGroupOnly = await executeInSandbox({
+      language: "typescript",
+      mode: "local-fallback",
+      testNameFilter: "tests/nested.test.ts::group",
+      workspaceFiles: [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }],
+      testFiles: nestedFiles,
+    });
+    expect(nestedGroupOnly.status).toBe("FAILED");
+    expect(nestedGroupOnly.passedCount).toBe(0);
+    expect(nestedGroupOnly.totalCount).toBe(1);
+    expect(nestedGroupOnly.testCases.map((c) => c.name)).toEqual(["tests/nested.test.ts::group"]);
   });
 });

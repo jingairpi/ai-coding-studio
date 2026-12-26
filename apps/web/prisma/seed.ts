@@ -180,23 +180,28 @@ async function main() {
       continue;
     }
 
-    const existingHash = computeExerciseHash({
-      slug: existing.slug,
-      title: existing.title,
-      descriptionMd: existing.descriptionMd,
-      assistantContext: existing.assistantContext,
-      language: existing.language,
-      difficulty: existing.difficulty,
-      defaultDurationMin: existing.defaultDurationMin,
-      starterFiles: JSON.parse(existing.starterFilesJson),
-      visibleTests: JSON.parse(existing.visibleTestsJson),
-      hiddenTests: JSON.parse(existing.hiddenTestsJson),
-      hiddenPhases: JSON.parse(existing.hiddenPhasesJson || "[]"),
-      rubric: JSON.parse(existing.rubricJson),
-      defaultSystemPrompt: existing.defaultSystemPrompt,
-      defaultMaxAiTurns: existing.defaultMaxAiTurns,
-      defaultMaxAiTokens: existing.defaultMaxAiTokens,
-    });
+    let existingHash: string | null = null;
+    try {
+      existingHash = computeExerciseHash({
+        slug: existing.slug,
+        title: existing.title,
+        descriptionMd: existing.descriptionMd,
+        assistantContext: existing.assistantContext,
+        language: existing.language,
+        difficulty: existing.difficulty,
+        defaultDurationMin: existing.defaultDurationMin,
+        starterFiles: JSON.parse(existing.starterFilesJson),
+        visibleTests: JSON.parse(existing.visibleTestsJson),
+        hiddenTests: JSON.parse(existing.hiddenTestsJson),
+        hiddenPhases: JSON.parse(existing.hiddenPhasesJson),
+        rubric: JSON.parse(existing.rubricJson),
+        defaultSystemPrompt: existing.defaultSystemPrompt,
+        defaultMaxAiTurns: existing.defaultMaxAiTurns,
+        defaultMaxAiTokens: existing.defaultMaxAiTokens,
+      });
+    } catch {
+      existingHash = null;
+    }
     if (existingHash !== incomingHash) {
       await prisma.problem.update({
         where: { slug: ex.slug },
