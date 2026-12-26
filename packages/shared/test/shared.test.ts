@@ -2,8 +2,12 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-// @ts-expect-error Pure-Node ESM loader validated for strict parity with ExercisePackageSchema
-import { canonicalizeExerciseForHash as loaderCanonicalizeExerciseForHash, loadExerciseFromFolder, loadRubricTemplates, sanitizeWorkspacePath as loaderSanitizeWorkspacePath, validateNormalizedExercise } from "../../../scripts/exercise-loader.mjs";
+import {
+  computeExerciseHash,
+  hashExistingDbProblem,
+  loadExerciseFromFolder,
+  loadRubricTemplates,
+} from "../../../scripts/exercise-loader.ts";
 import {
   applyDiffHunk,
   assertCandidateCanWritePath,
@@ -24,8 +28,10 @@ import {
   resolveRubricFromTemplate,
   revertDiffHunk,
   RubricSchema,
+  RubricTemplateSchema,
   sanitizeTestNameFilter,
   sanitizeWorkspacePath,
+  StrictRubricSchema,
   SubmitDecisionSchema,
   validateLogoUrl,
 } from "../src/index.ts";
@@ -215,7 +221,6 @@ describe("packages/shared — security path sanitization", () => {
     expect(() => sanitizeWorkspacePath("_ais_runner.py")).toThrow();
     expect(() => sanitizeWorkspacePath("tests/_ais_runner.mjs")).toThrow();
     expect(() => sanitizeWorkspacePath("tests/a.test.ts::b.test.ts")).toThrow(/::/);
-    expect(() => loaderSanitizeWorkspacePath("tests/a.test.ts::b.test.ts")).toThrow(/::/);
   });
 
   it("blocks writing to read-only files and hidden test paths", () => {
@@ -497,7 +502,6 @@ describe("packages/shared — workspace diff", () => {
     // Compatible editable overlap across Phase 2 and Phase 3 is accepted by BOTH shared and sync loader
     const validOverlap = { ...basePkg, hiddenPhases: phases };
     expect(() => normalizeAndValidateExercise(validOverlap)).not.toThrow();
-    expect(() => validateNormalizedExercise(validOverlap)).not.toThrow();
 
     // Conflicting readOnly vs editable across Phase 2 and Phase 3 is rejected by BOTH validators
     const editableToReadOnlyPhases = {
@@ -512,9 +516,6 @@ describe("packages/shared — workspace diff", () => {
       ],
     };
     expect(() => normalizeAndValidateExercise(editableToReadOnlyPhases)).toThrow(
-      /conflicts with hiddenPhases\[phase-2\] readOnly setting/
-    );
-    expect(() => validateNormalizedExercise(editableToReadOnlyPhases)).toThrow(
       /conflicts with hiddenPhases\[phase-2\] readOnly setting/
     );
 
@@ -536,11 +537,8 @@ describe("packages/shared — workspace diff", () => {
     expect(() => normalizeAndValidateExercise(readOnlyToEditablePhases)).toThrow(
       /conflicts with hiddenPhases\[phase-2\] readOnly setting/
     );
-    expect(() => validateNormalizedExercise(readOnlyToEditablePhases)).toThrow(
-      /conflicts with hiddenPhases\[phase-2\] readOnly setting/
-    );
 
-    // Turning an editable starter file read-only in a hidden phase is rejected by BOTH validators
+    // Turning an editable starter file read-only in a hidden phase is rejected
     const editableStarterToReadOnly = {
       ...basePkg,
       hiddenPhases: [
@@ -554,18 +552,14 @@ describe("packages/shared — workspace diff", () => {
     expect(() => normalizeAndValidateExercise(editableStarterToReadOnly)).toThrow(
       /cannot turn editable starter file read-only/
     );
-    expect(() => validateNormalizedExercise(editableStarterToReadOnly)).toThrow(
-      /cannot turn editable starter file read-only/
-    );
 
-    // Empty phaseId on rubric dimension or hidden test is rejected by BOTH validators
+    // Empty phaseId on rubric dimension or hidden test is rejected
     const emptyRubricPhaseId = {
       ...basePkg,
       hiddenPhases: [],
       rubric: [{ ...basePkg.rubric[0], phaseId: "" }],
     };
     expect(() => normalizeAndValidateExercise(emptyRubricPhaseId)).toThrow();
-    expect(() => validateNormalizedExercise(emptyRubricPhaseId)).toThrow(/invalid phaseId/i);
 
     const emptyHiddenTestPhaseId = {
       ...basePkg,
@@ -573,21 +567,19 @@ describe("packages/shared — workspace diff", () => {
       hiddenTests: [{ path: "tests/test_hid.py", content: "pass", readOnly: true, phaseId: "" }],
     };
     expect(() => normalizeAndValidateExercise(emptyHiddenTestPhaseId)).toThrow();
-    expect(() => validateNormalizedExercise(emptyHiddenTestPhaseId)).toThrow(/invalid phaseId/i);
 
-    // Canonical hash in sync loader distinguishes explicit empty phaseId from omitted phaseId
-    expect(loaderCanonicalizeExerciseForHash(emptyRubricPhaseId)).not.toBe(
-      loaderCanonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
+    // Canonical hash distinguishes explicit empty phaseId from omitted phaseId
+    expect(canonicalizeExerciseForHash(emptyRubricPhaseId)).not.toBe(
+      canonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
     );
 
-    // Numeric rubric keys and non-boolean readOnly flags are rejected by BOTH validators
+    // Numeric rubric keys and non-boolean readOnly flags are rejected
     const numericKeyPkg = {
       ...basePkg,
       hiddenPhases: [],
       rubric: [{ ...basePkg.rubric[0], key: 42 as unknown as string }],
     };
     expect(() => normalizeAndValidateExercise(numericKeyPkg)).toThrow();
-    expect(() => validateNormalizedExercise(numericKeyPkg)).toThrow(/invalid dimension key/i);
 
     const stringReadOnlyPkg = {
       ...basePkg,
@@ -595,12 +587,11 @@ describe("packages/shared — workspace diff", () => {
       visibleTests: [{ path: "tests/test_vis.py", content: "pass", readOnly: "true" as unknown as boolean }],
     };
     expect(() => normalizeAndValidateExercise(stringReadOnlyPkg)).toThrow();
-    expect(() => validateNormalizedExercise(stringReadOnlyPkg)).toThrow(/Invalid readOnly/i);
-    expect(loaderCanonicalizeExerciseForHash(stringReadOnlyPkg)).not.toBe(
-      loaderCanonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
+    expect(canonicalizeExerciseForHash(stringReadOnlyPkg)).not.toBe(
+      canonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
     );
 
-    // Oversized packages (> 256 KiB total archive budget) are rejected by BOTH validators so
+    // Oversized packages (> 256 KiB total archive budget) are rejected so
     // Kubernetes 1 MiB ConfigMap limits can never be exceeded after candidate edits + phase reveals
     const oversizedHiddenTestPkg = {
       ...basePkg,
@@ -609,9 +600,8 @@ describe("packages/shared — workspace diff", () => {
       hiddenTests: [{ path: "tests/test_hid.py", content: "b".repeat(100_000), readOnly: true }],
     };
     expect(() => normalizeAndValidateExercise(oversizedHiddenTestPkg)).toThrow(/256 KiB/);
-    expect(() => validateNormalizedExercise(oversizedHiddenTestPkg)).toThrow(/256 KiB/);
 
-    // Array rubric anchors are rejected by BOTH validators and never hash equal to plain object anchors
+    // Array rubric anchors are rejected and never hash equal to plain object anchors
     const arrayAnchorsPkg = {
       ...basePkg,
       hiddenPhases: [],
@@ -628,16 +618,12 @@ describe("packages/shared — workspace diff", () => {
       ],
     };
     expect(() => normalizeAndValidateExercise(arrayAnchorsPkg)).toThrow();
-    expect(() => validateNormalizedExercise(arrayAnchorsPkg)).toThrow(/anchors must be a plain object/i);
     expect(canonicalizeExerciseForHash(arrayAnchorsPkg)).not.toBe(
       canonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
     );
-    expect(loaderCanonicalizeExerciseForHash(arrayAnchorsPkg)).not.toBe(
-      loaderCanonicalizeExerciseForHash({ ...basePkg, hiddenPhases: [] })
-    );
 
     // 122 multibyte long-path visible tests (PAX multi-block + embedded runner test paths)
-    // exceed the 256 KiB exact tar archive budget and are rejected by BOTH validators
+    // exceed the 256 KiB exact tar archive budget and are rejected
     const longMultibyteTests = Array.from({ length: 122 }, (_, i) => ({
       path: `tests/${"é".repeat(40)}/${"α".repeat(40)}/test_${String(i).padStart(3, "0")}.py`,
       content: "pass\n",
@@ -649,9 +635,8 @@ describe("packages/shared — workspace diff", () => {
       visibleTests: longMultibyteTests,
     };
     expect(() => normalizeAndValidateExercise(manyMultibyteTestsPkg)).toThrow(/256 KiB/);
-    expect(() => validateNormalizedExercise(manyMultibyteTestsPkg)).toThrow(/256 KiB/);
 
-    // 240 short Unicode starter files incur PAX overhead per file -> rejected by BOTH validators
+    // 240 short Unicode starter files incur PAX overhead per file -> rejected
     const shortUnicodeStarterPkg = {
       ...basePkg,
       hiddenPhases: [],
@@ -662,7 +647,6 @@ describe("packages/shared — workspace diff", () => {
       })),
     };
     expect(() => normalizeAndValidateExercise(shortUnicodeStarterPkg)).toThrow(/256 KiB/);
-    expect(() => validateNormalizedExercise(shortUnicodeStarterPkg)).toThrow(/256 KiB/);
 
     // 480 empty editable ASCII starter files reserve +512 B worst-case block growth each -> rejected
     const manyEmptyEditablePkg = {
@@ -675,7 +659,6 @@ describe("packages/shared — workspace diff", () => {
       })),
     };
     expect(() => normalizeAndValidateExercise(manyEmptyEditablePkg)).toThrow(/256 KiB/);
-    expect(() => validateNormalizedExercise(manyEmptyEditablePkg)).toThrow(/256 KiB/);
   });
 
   it("rejects falsy invalid hiddenTestPhases mappings (empty string, null, false) in folder loader", async () => {
@@ -698,5 +681,118 @@ describe("packages/shared — workspace diff", () => {
     } finally {
       await fs.rm(tmpBase, { recursive: true, force: true });
     }
+  });
+
+  it("rejects whitespace-only rubric text on authoring schemas while preserving stored-snapshot compatibility", () => {
+    const validDim = {
+      key: "correctness",
+      name: "Correctness",
+      description: "Passes tests",
+      weight: 100,
+      anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+    };
+    const legacyBlankAnchorDim = {
+      ...validDim,
+      anchors: { ...validDim.anchors, "2": "  " },
+    };
+
+    // Authoring schemas strictly reject blank rubric fields
+    expect(() => StrictRubricSchema.parse([validDim])).not.toThrow();
+    expect(() => StrictRubricSchema.parse([{ ...validDim, name: "   " }])).toThrow();
+    expect(() => StrictRubricSchema.parse([{ ...validDim, description: "\t\n " }])).toThrow();
+    expect(() => StrictRubricSchema.parse([legacyBlankAnchorDim])).toThrow();
+    expect(() =>
+      RubricTemplateSchema.parse({
+        id: "blank-anchor-tpl",
+        name: "Template",
+        description: "Valid template description",
+        dimensions: [{ ...validDim, anchors: { ...validDim.anchors, "4": "   " } }],
+      })
+    ).toThrow();
+
+    // Stored-snapshot RubricSchema stays backward-compatible so existing sessions
+    // can still be evaluated, manually decided, and exported after upgrade
+    expect(() => RubricSchema.parse([legacyBlankAnchorDim])).not.toThrow();
+    expect(() =>
+      RubricSchema.parse([{ ...validDim, name: " ", description: " " }])
+    ).not.toThrow();
+  });
+
+  it("rejects non-string manifest slug/language and detects non-canonical persisted DB drift", async () => {
+    const repoRoot = path.resolve(process.cwd(), "../..");
+    const exercisesDir = path.join(repoRoot, "exercises");
+    const templates = await loadRubricTemplates(exercisesDir);
+    const srcFixture = path.join(exercisesDir, "gpu-billing-engine");
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "ais-loader-strict-"));
+    try {
+      for (const mutation of [
+        { label: "num-slug", patch: { slug: 42 } },
+        { label: "bool-slug", patch: { slug: true } },
+        { label: "arr-slug", patch: { slug: ["gpu-billing-engine"] } },
+        { label: "arr-lang", patch: { language: ["typescript"] } },
+      ]) {
+        const copyDir = path.join(tmpBase, mutation.label);
+        await fs.cp(srcFixture, copyDir, { recursive: true });
+        const manifestPath = path.join(copyDir, "exercise.json");
+        const manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+        Object.assign(manifest, mutation.patch);
+        await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
+        await expect(loadExerciseFromFolder(copyDir, templates)).rejects.toThrow();
+      }
+    } finally {
+      await fs.rm(tmpBase, { recursive: true, force: true });
+    }
+
+    // Verify hashExistingDbProblem hashes actual stored payload (not auto-normalized copy)
+    const canonical = await loadExerciseFromFolder(srcFixture, templates);
+    const canonicalHash = computeExerciseHash(canonical);
+    const baseRow = {
+      slug: canonical.slug,
+      title: canonical.title,
+      descriptionMd: canonical.descriptionMd,
+      assistantContext: canonical.assistantContext,
+      language: canonical.language,
+      difficulty: canonical.difficulty,
+      defaultDurationMin: canonical.defaultDurationMin,
+      starterFilesJson: JSON.stringify(canonical.starterFiles),
+      visibleTestsJson: JSON.stringify(canonical.visibleTests),
+      hiddenTestsJson: JSON.stringify(canonical.hiddenTests),
+      hiddenPhasesJson: JSON.stringify(canonical.hiddenPhases),
+      rubricJson: JSON.stringify(canonical.rubric),
+      defaultSystemPrompt: canonical.defaultSystemPrompt,
+      defaultMaxAiTurns: canonical.defaultMaxAiTurns,
+      defaultMaxAiTokens: canonical.defaultMaxAiTokens,
+    };
+    expect(hashExistingDbProblem(baseRow)).toBe(canonicalHash);
+
+    // 1. Starter path with trailing whitespace must NOT hash equal to canonical
+    const driftedStarter = canonical.starterFiles.map((f, i) =>
+      i === 0 ? { ...f, path: `${f.path} ` } : f
+    );
+    expect(
+      hashExistingDbProblem({ ...baseRow, starterFilesJson: JSON.stringify(driftedStarter) })
+    ).not.toBe(canonicalHash);
+
+    // 2. Visible test with readOnly: false must NOT hash equal to canonical
+    const driftedVisibleReadOnly = canonical.visibleTests.map((f, i) =>
+      i === 0 ? { ...f, readOnly: false } : f
+    );
+    expect(
+      hashExistingDbProblem({
+        ...baseRow,
+        visibleTestsJson: JSON.stringify(driftedVisibleReadOnly),
+      })
+    ).not.toBe(canonicalHash);
+
+    // 3. Visible test with unexpected phaseId must NOT hash equal to canonical
+    const driftedVisiblePhase = canonical.visibleTests.map((f, i) =>
+      i === 0 ? { ...f, phaseId: "phase-2" } : f
+    );
+    expect(
+      hashExistingDbProblem({
+        ...baseRow,
+        visibleTestsJson: JSON.stringify(driftedVisiblePhase),
+      })
+    ).not.toBe(canonicalHash);
   });
 });

@@ -80,6 +80,12 @@ export const CodeFileSchema = z.object({
 });
 export type CodeFile = z.infer<typeof CodeFileSchema>;
 
+const nonBlank = (value: string) => value.trim().length > 0;
+
+/**
+ * Backward-compatible schema for persisted `rubricSnapshotJson` on existing sessions
+ * (evaluation, manual decision, and export must never fail on legacy whitespace-only fields).
+ */
 export const RubricDimensionSchema = z.object({
   key: z.string().min(1).max(64).regex(/^[a-z0-9_]+$/),
   name: z.string().min(1).max(120),
@@ -95,25 +101,49 @@ export const RubricDimensionSchema = z.object({
 });
 export type RubricDimension = z.infer<typeof RubricDimensionSchema>;
 
-export const RubricSchema = z
-  .array(RubricDimensionSchema)
-  .min(1)
-  .refine(
-    (dims) => {
-      const sum = dims.reduce((acc, d) => acc + d.weight, 0);
-      return Math.abs(sum - 100) < 0.01;
-    },
-    { message: "Rubric dimension weights must sum to 100" }
-  )
-  .refine(
-    (dims) => new Set(dims.map((d) => d.key)).size === dims.length,
-    { message: "Rubric dimension keys must be unique" }
-  )
-  .refine(
-    (dims) => dims.some((d) => !d.phaseId),
-    { message: "Rubric must include at least one base dimension without phaseId" }
-  );
+function withRubricInvariants<T extends z.ZodType<RubricDimension>>(dimSchema: T) {
+  return z
+    .array(dimSchema)
+    .min(1)
+    .refine(
+      (dims) => {
+        const sum = dims.reduce((acc, d) => acc + d.weight, 0);
+        return Math.abs(sum - 100) < 0.01;
+      },
+      { message: "Rubric dimension weights must sum to 100" }
+    )
+    .refine(
+      (dims) => new Set(dims.map((d) => d.key)).size === dims.length,
+      { message: "Rubric dimension keys must be unique" }
+    )
+    .refine(
+      (dims) => dims.some((d) => !d.phaseId),
+      { message: "Rubric must include at least one base dimension without phaseId" }
+    );
+}
+
+export const RubricSchema = withRubricInvariants(RubricDimensionSchema);
 export type Rubric = z.infer<typeof RubricSchema>;
+
+/**
+ * Strict authoring schema for new exercises, JSON imports, folder sync, and rubric templates.
+ */
+export const StrictRubricDimensionSchema = RubricDimensionSchema.extend({
+  name: z.string().min(1).max(120).refine(nonBlank, "Rubric dimension name must not be blank"),
+  description: z
+    .string()
+    .min(1)
+    .max(500)
+    .refine(nonBlank, "Rubric dimension description must not be blank"),
+  anchors: z.object({
+    "1": z.string().min(1).refine(nonBlank, "Rubric anchor 1 must not be blank"),
+    "2": z.string().min(1).refine(nonBlank, "Rubric anchor 2 must not be blank"),
+    "3": z.string().min(1).refine(nonBlank, "Rubric anchor 3 must not be blank"),
+    "4": z.string().min(1).refine(nonBlank, "Rubric anchor 4 must not be blank"),
+  }),
+});
+
+export const StrictRubricSchema = withRubricInvariants(StrictRubricDimensionSchema);
 
 export const FrozenModelConfigSchema = z.object({
   id: z.string(),

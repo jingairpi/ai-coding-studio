@@ -19,8 +19,7 @@ import {
   RubricTemplateSchema,
   type CodeFile,
 } from "@ais/shared";
-// @ts-expect-error Pure-Node ESM helper without declaration file
-import { loadAllExercises } from "./exercise-loader.mjs";
+import { loadAllExercises } from "./exercise-loader.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");

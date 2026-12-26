@@ -20,9 +20,11 @@ COPY apps/web apps/web
 COPY exercises exercises
 COPY scripts scripts
 
-# Switch Prisma datasource for container target (default: postgresql) and build standalone server
+# Switch Prisma datasource for container target (default: postgresql), build standalone server,
+# and bundle single-source sync-exercises.ts -> sync-exercises.mjs (zero tsx needed in runner)
 RUN node scripts/prisma-prepare.mjs && \
-    npm run build -w @ais/web
+    npm run build -w @ais/web && \
+    npx --no-install esbuild scripts/sync-exercises.ts --bundle --platform=node --format=esm --external:@prisma/client --outfile=scripts/sync-exercises.mjs
 
 # Install self-contained Prisma CLI with full transitive dependencies for db-init / migrations
 RUN mkdir -p /opt/prisma-cli && \
@@ -44,7 +46,6 @@ COPY --from=builder /app/apps/web/.next/static ./apps/web/.next/static
 COPY --from=builder /app/apps/web/prisma ./apps/web/prisma
 COPY --from=builder /app/exercises ./exercises
 COPY --from=builder /app/scripts/bootstrap-db.mjs ./scripts/bootstrap-db.mjs
-COPY --from=builder /app/scripts/exercise-loader.mjs ./scripts/exercise-loader.mjs
 COPY --from=builder /app/scripts/sync-exercises.mjs ./scripts/sync-exercises.mjs
 COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
 COPY --from=builder /app/node_modules/@prisma ./node_modules/@prisma
