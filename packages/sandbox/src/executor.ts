@@ -10,11 +10,16 @@ import {
   preserveHeadAndTailOutput,
 } from "./k8s-executor.ts";
 import {
+  buildGoExactTestRegex,
   buildNodeRunnerScript,
   buildPythonRunnerScript,
+  matchesGoTestFilter,
+  parseGoTestFilter,
   parseGoTestJsonOutput,
   parseMarkerOutput,
 } from "./runners.ts";
+
+export { buildGoExactTestRegex, matchesGoTestFilter, parseGoTestFilter };
 import type {
   ResolvedSandboxMode,
   SandboxExecutionRequest,
@@ -31,13 +36,6 @@ const DEFAULT_TIMEOUT_MS = 12_000;
  */
 export function isDockerInfraFailure(exitCode: number): boolean {
   return exitCode === 125 || exitCode === 126 || exitCode === 127;
-}
-
-export function buildGoExactTestRegex(filter: string): string {
-  return filter
-    .split("/")
-    .map((seg) => `^${seg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`)
-    .join("/");
 }
 
 const DOCKER_IMAGES: Record<Language, string> = {
@@ -307,13 +305,14 @@ export async function executeInSandbox(
     } else if (request.language === "typescript") {
       layered.set("_ais_runner.mjs", buildNodeRunnerScript(resultMarker, authoritativeTestPaths));
     }
-    const goRegex = safeFilter ? buildGoExactTestRegex(safeFilter) : undefined;
+    const goFilter = safeFilter ? parseGoTestFilter(safeFilter) : undefined;
     return executeInK8sPod({
       language: request.language,
       files: Array.from(layered.entries()).map(([p, content]) => ({ path: p, content })),
       resultMarker,
       safeFilter,
-      goRegex,
+      goRegex: goFilter?.regex,
+      goPkgTarget: goFilter?.pkgTarget,
       timeoutMs,
     });
   }
@@ -356,14 +355,14 @@ export async function executeInSandbox(
 
     if (sandboxMode === "DOCKER") {
       const image = DOCKER_IMAGES[request.language];
-      const goRegex = safeFilter ? buildGoExactTestRegex(safeFilter) : "";
+      const goFilter = safeFilter ? parseGoTestFilter(safeFilter) : null;
       const innerCmd =
         request.language === "python"
           ? ["python3", "-I", "_ais_runner.py"]
           : request.language === "typescript"
             ? ["node", "--experimental-strip-types", "_ais_runner.mjs"]
-            : safeFilter
-              ? ["go", "test", "-json", "-run", goRegex, "./..."]
+            : goFilter
+              ? ["go", "test", "-json", "-run", goFilter.regex, goFilter.pkgTarget]
               : ["go", "test", "-json", "./..."];
 
       const uidGidFlags =
@@ -453,9 +452,9 @@ export async function executeInSandbox(
           };
         }
         command = "go";
-        const goRegex = safeFilter ? buildGoExactTestRegex(safeFilter) : "";
-        args = safeFilter
-          ? ["test", "-json", "-run", goRegex, "./..."]
+        const goFilter = safeFilter ? parseGoTestFilter(safeFilter) : null;
+        args = goFilter
+          ? ["test", "-json", "-run", goFilter.regex, goFilter.pkgTarget]
           : ["test", "-json", "./..."];
       }
     }
@@ -536,7 +535,8 @@ export async function executeInSandbox(
 
     if (request.language === "go") {
       const parsed = parseGoTestJsonOutput(runResult.stdout);
-      const exactGoHit = !safeFilter || parsed.cases.some((c) => c.name === safeFilter);
+      const exactGoHit =
+        !safeFilter || parsed.cases.some((c) => matchesGoTestFilter(c.name, safeFilter));
       const matchedGoPkgs = new Set(safeFilter ? parsed.casePackages[safeFilter] ?? [] : []);
       const effectiveGoLoadErrors =
         safeFilter && parsed.total > 0 && exactGoHit

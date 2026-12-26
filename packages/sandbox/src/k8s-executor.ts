@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import type { Language } from "@ais/shared";
-import { parseGoTestJsonOutput, parseMarkerOutput } from "./runners.ts";
+import { matchesGoTestFilter, parseGoTestJsonOutput, parseMarkerOutput } from "./runners.ts";
 import type { SandboxExecutionResult } from "./types.ts";
 
 const SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token";
@@ -293,6 +293,7 @@ export async function executeInK8sPod(params: {
   resultMarker: string;
   safeFilter?: string;
   goRegex?: string;
+  goPkgTarget?: string;
   timeoutMs: number;
   startupTimeoutMs?: number;
 }): Promise<SandboxExecutionResult> {
@@ -330,7 +331,7 @@ export async function executeInK8sPod(params: {
       : params.language === "typescript"
         ? "mkdir -p /work/.tmp && tar -xf /bundle/workspace.tar -C /work && cd /work && exec node --experimental-strip-types _ais_runner.mjs"
         : params.safeFilter
-          ? 'mkdir -p /work/.tmp && tar -xf /bundle/workspace.tar -C /work && cd /work && exec go test -json -run "$AIS_GO_RUN_REGEX" ./...'
+          ? 'mkdir -p /work/.tmp && tar -xf /bundle/workspace.tar -C /work && cd /work && exec go test -json -run "$AIS_GO_RUN_REGEX" "$AIS_GO_PKG"'
           : "mkdir -p /work/.tmp && tar -xf /bundle/workspace.tar -C /work && cd /work && exec go test -json ./...";
 
   const envVars: Array<{ name: string; value: string }> = [
@@ -346,6 +347,9 @@ export async function executeInK8sPod(params: {
   }
   if (params.goRegex) {
     envVars.push({ name: "AIS_GO_RUN_REGEX", value: params.goRegex });
+  }
+  if (params.safeFilter && params.language === "go") {
+    envVars.push({ name: "AIS_GO_PKG", value: params.goPkgTarget || "./..." });
   }
 
   // Give Go enough ephemeral storage/memory/CPU for compilation without breaking isolation
@@ -672,7 +676,8 @@ export async function executeInK8sPod(params: {
 
     if (params.language === "go") {
       const parsed = parseGoTestJsonOutput(rawLogs);
-      const exactGoHit = !params.safeFilter || parsed.cases.some((c) => c.name === params.safeFilter);
+      const exactGoHit =
+        !params.safeFilter || parsed.cases.some((c) => matchesGoTestFilter(c.name, params.safeFilter!));
       const matchedGoPkgs = new Set(
         params.safeFilter ? parsed.casePackages[params.safeFilter] ?? [] : []
       );

@@ -159,5 +159,12 @@ describe("apps/web — Admin problem export/import round-trip & validation", () 
       { params: Promise.resolve({ id: "prob-1" }) }
     );
     expect(invalidJsonRes.status).toBe(422);
+
+    dbState.row = makeValidProblemRow({ hiddenPhasesJson: "" });
+    const emptyPhasesJsonRes = await exportProblemGET(
+      new Request("http://localhost/api/admin/problems/prob-1/export"),
+      { params: Promise.resolve({ id: "prob-1" }) }
+    );
+    expect(emptyPhasesJsonRes.status).toBe(422);
   });
 });

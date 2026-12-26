@@ -415,6 +415,62 @@ export function parseMarkerOutput(
  * Parses `go test -json` output and normalizes to leaf test cases so parent tests
  * with subtests (`TestParent` + `TestParent/SubA`) are not double-counted.
  */
+const GO_PKG_TARGET_RE = /^[A-Za-z0-9_.\-/]+$/;
+
+export function buildGoExactTestRegex(filter: string): string {
+  return filter
+    .split("/")
+    .map((seg) => `^${seg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`)
+    .join("/");
+}
+
+/**
+ * Parses a Go test filter which may be package-qualified (`example/a::TestOK` or
+ * `example/a::TestParent/sub`) or bare (`TestOK`). Preserving package identity ensures
+ * single-test execution targets ONLY the selected package when duplicate test names
+ * exist across packages.
+ */
+export function parseGoTestFilter(filter: string): {
+  pkgTarget: string;
+  testName: string;
+  regex: string;
+  packageName: string | null;
+} {
+  const sepIdx = filter.indexOf("::");
+  if (sepIdx > 0) {
+    const pkg = filter.slice(0, sepIdx).trim();
+    const testName = filter.slice(sepIdx + 2).trim();
+    if (
+      pkg &&
+      testName &&
+      !pkg.startsWith("-") &&
+      !pkg.includes("..") &&
+      GO_PKG_TARGET_RE.test(pkg)
+    ) {
+      return {
+        pkgTarget: pkg,
+        testName,
+        regex: buildGoExactTestRegex(testName),
+        packageName: pkg,
+      };
+    }
+  }
+  return {
+    pkgTarget: "./...",
+    testName: filter,
+    regex: buildGoExactTestRegex(filter),
+    packageName: null,
+  };
+}
+
+export function matchesGoTestFilter(caseName: string, filter: string): boolean {
+  const parsed = parseGoTestFilter(filter);
+  if (parsed.packageName) {
+    return caseName === `${parsed.packageName}::${parsed.testName}`;
+  }
+  return caseName === parsed.testName || caseName.endsWith(`::${parsed.testName}`);
+}
+
 export function parseGoTestJsonOutput(stdout: string): {
   passed: number;
   total: number;
@@ -509,12 +565,14 @@ export function parseGoTestJsonOutput(stdout: string): {
         }
         startedTests.set(testKey, { pkg: pkgKey, test: evt.Test });
         if (pkgKey) {
-          let pkgs = casePackagesSet.get(evt.Test);
-          if (!pkgs) {
-            pkgs = new Set();
-            casePackagesSet.set(evt.Test, pkgs);
+          for (const keyName of [evt.Test, `${pkgKey}::${evt.Test}`]) {
+            let pkgs = casePackagesSet.get(keyName);
+            if (!pkgs) {
+              pkgs = new Set();
+              casePackagesSet.set(keyName, pkgs);
+            }
+            pkgs.add(pkgKey);
           }
-          pkgs.add(pkgKey);
         }
       } else if (evt.Test && evt.Action === "output" && evt.Output) {
         const arr = outputByTest.get(testKey) ?? [];
@@ -530,12 +588,14 @@ export function parseGoTestJsonOutput(stdout: string): {
         finishedTests.add(testKey);
         const passed = evt.Action === "pass";
         if (pkgKey) {
-          let pkgs = casePackagesSet.get(evt.Test);
-          if (!pkgs) {
-            pkgs = new Set();
-            casePackagesSet.set(evt.Test, pkgs);
+          for (const keyName of [evt.Test, `${pkgKey}::${evt.Test}`]) {
+            let pkgs = casePackagesSet.get(keyName);
+            if (!pkgs) {
+              pkgs = new Set();
+              casePackagesSet.set(keyName, pkgs);
+            }
+            pkgs.add(pkgKey);
           }
-          pkgs.add(pkgKey);
         }
         if (!passed && pkgKey) {
           failedTestsByPackage.set(pkgKey, (failedTestsByPackage.get(pkgKey) ?? 0) + 1);
@@ -558,7 +618,7 @@ export function parseGoTestJsonOutput(stdout: string): {
           durationMs: typeof evt.Elapsed === "number" ? Math.round(evt.Elapsed * 1000) : undefined,
           error: passed ? undefined : logs || "Test failed",
         });
-        prettyLines.push(`[${passed ? "PASS" : "FAIL"}] ${evt.Test}`);
+        prettyLines.push(`[${passed ? "PASS" : "FAIL"}] ${pkgKey ? `${pkgKey}::` : ""}${evt.Test}`);
         if (!passed && logs) prettyLines.push(logs);
       }
     } catch {
@@ -611,7 +671,10 @@ export function parseGoTestJsonOutput(stdout: string): {
       }
       return false;
     })
-    .map(({ _pkg: _ignored, ...rest }) => rest);
+    .map(({ _pkg, ...rest }) => ({
+      ...rest,
+      name: _pkg ? `${_pkg}::${rest.name}` : rest.name,
+    }));
 
   const casePackages: Record<string, string[]> = {};
   for (const [testName, pkgs] of casePackagesSet.entries()) {

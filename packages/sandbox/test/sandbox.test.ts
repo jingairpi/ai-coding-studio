@@ -846,4 +846,67 @@ describe("packages/sandbox — execution & security isolation", () => {
     expect(prematureParsed.loadErrors.length).toBe(1);
     expect(prematureParsed.loadErrors[0]).toContain('test "Test2" started but did not complete');
   });
+
+  it("preserves package-qualified Go test identity so single-test execution isolates duplicate test names across packages", async () => {
+    const workspaceFiles = [
+      { path: "go.mod", content: "module example\n\ngo 1.22\n", readOnly: true },
+      { path: "a/a.go", content: "package a\nfunc OK() bool { return true }\n", readOnly: false },
+      { path: "b/b.go", content: "package b\nfunc OK() bool { return false }\n", readOnly: false },
+    ];
+    const testFiles = [
+      {
+        path: "a/a_test.go",
+        content:
+          'package a\nimport "testing"\nfunc TestOK(t *testing.T) { if !OK() { t.Fatal("fail") } }\n',
+        readOnly: true,
+      },
+      {
+        path: "b/b_test.go",
+        content:
+          'package b\nimport "testing"\nfunc TestOK(t *testing.T) { if !OK() { t.Fatal("fail") } }\n',
+        readOnly: true,
+      },
+    ];
+
+    const fullRun = await executeInSandbox({
+      language: "go",
+      mode: "local-fallback",
+      workspaceFiles,
+      testFiles,
+    });
+    if (fullRun.status === "UNAVAILABLE") return;
+    expect(fullRun.status).toBe("FAILED");
+    expect(fullRun.passedCount).toBe(1);
+    expect(fullRun.totalCount).toBe(2);
+    expect(fullRun.testCases.map((c) => `${c.name}:${c.passed}`).sort()).toEqual([
+      "example/a::TestOK:true",
+      "example/b::TestOK:false",
+    ]);
+
+    // Selecting ONLY the passing test runs ONLY example/a -> PASSED 1/1
+    const singlePass = await executeInSandbox({
+      language: "go",
+      mode: "local-fallback",
+      testNameFilter: "example/a::TestOK",
+      workspaceFiles,
+      testFiles,
+    });
+    expect(singlePass.status).toBe("PASSED");
+    expect(singlePass.passedCount).toBe(1);
+    expect(singlePass.totalCount).toBe(1);
+    expect(singlePass.testCases.map((c) => c.name)).toEqual(["example/a::TestOK"]);
+
+    // Selecting ONLY the failing test runs ONLY example/b -> FAILED 0/1
+    const singleFail = await executeInSandbox({
+      language: "go",
+      mode: "local-fallback",
+      testNameFilter: "example/b::TestOK",
+      workspaceFiles,
+      testFiles,
+    });
+    expect(singleFail.status).toBe("FAILED");
+    expect(singleFail.passedCount).toBe(0);
+    expect(singleFail.totalCount).toBe(1);
+    expect(singleFail.testCases.map((c) => c.name)).toEqual(["example/b::TestOK"]);
+  }, 20_000);
 });

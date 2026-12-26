@@ -27,7 +27,7 @@ export async function GET(
       starterFiles: JSON.parse(p.starterFilesJson),
       visibleTests: JSON.parse(p.visibleTestsJson),
       hiddenTests: JSON.parse(p.hiddenTestsJson),
-      hiddenPhases: JSON.parse(p.hiddenPhasesJson || "[]"),
+      hiddenPhases: JSON.parse(p.hiddenPhasesJson),
       rubric: JSON.parse(p.rubricJson),
       defaultSystemPrompt: p.defaultSystemPrompt,
       defaultMaxAiTurns: p.defaultMaxAiTurns,

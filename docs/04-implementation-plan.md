@@ -46,7 +46,7 @@ Each workstream contains only essential deliverables, upstream dependencies, and
 - **Automated Pre-Merge Gates (Currently Green)**:
   1. `npm run check:docs` — 4/4 automated hygiene checks pass (`ZERO_CJK`, `ZERO_VENDOR_BRANDING`, `ZERO_VERSION_TAGS`, `PRD_ZERO_TECH_LEAKS`).
   2. `npm run typecheck` — 0 TypeScript errors across all 4 packages.
-  3. `npm test` — 88/88 unit & adversarial tests pass (`@ais/shared`, `@ais/sandbox`, `@ais/ai`, `@ais/web`).
+  3. `npm test` — 90/90 unit & adversarial tests pass (`@ais/shared`, `@ais/sandbox`, `@ais/ai`, `@ais/web`).
   4. `npm run exercises:validate` — 4/4 standardized exercises pass schema + starter-fail + base-only & phase-revealed reference-solution validation (Python, TypeScript, Go).
   5. `npm run build` — Prisma Client generation and Next.js optimized build across all 43 application routes.
   6. `npm run test:e2e` — 4/4 Playwright Computer-Use E2E suites pass (including standardized rubric templates, JSON import/export, multi-user concurrent multi-session isolation, and `/api/health`).

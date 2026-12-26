@@ -679,4 +679,58 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       expect(tarBuf.length, runnerPath).toBeLessThan(1_048_576);
     }
   });
+
+  it("targets only the selected Go package in K8s Pod execution when testNameFilter is package-qualified", async () => {
+    const mock = await startMockK8sServer({
+      onPodGet: () => ({
+        body: {
+          status: {
+            phase: "Succeeded",
+            containerStatuses: [{ state: { terminated: { exitCode: 0 } } }],
+          },
+        },
+      }),
+      onPodLogs: () => ({
+        body: [
+          '{"Action":"run","Package":"example/a","Test":"TestOK"}',
+          '{"Action":"pass","Package":"example/a","Test":"TestOK","Elapsed":0.01}',
+          '{"Action":"pass","Package":"example/a","Elapsed":0.02}',
+        ].join("\n"),
+      }),
+    });
+
+    try {
+      process.env.K8S_API_URL = mock.apiUrl;
+      const res = await executeInSandbox({
+        language: "go",
+        mode: "k8s",
+        testNameFilter: "example/a::TestOK",
+        workspaceFiles: [
+          { path: "go.mod", content: "module example\n\ngo 1.22\n", readOnly: true },
+          { path: "a/a.go", content: "package a\n", readOnly: false },
+          { path: "b/b.go", content: "package b\n", readOnly: false },
+        ],
+        testFiles: [
+          { path: "a/a_test.go", content: "package a\n", readOnly: true },
+          { path: "b/b_test.go", content: "package b\n", readOnly: true },
+        ],
+      });
+      expect(res.status).toBe("PASSED");
+      expect(res.passedCount).toBe(1);
+      expect(res.totalCount).toBe(1);
+      expect(res.testCases.map((c) => c.name)).toEqual(["example/a::TestOK"]);
+
+      const container = (
+        mock.createdPods[0].spec.containers as Array<{
+          command: string[];
+          env: Array<{ name: string; value: string }>;
+        }>
+      )[0];
+      expect(container.command.join(" ")).toContain('"$AIS_GO_RUN_REGEX" "$AIS_GO_PKG"');
+      expect(container.env).toContainEqual({ name: "AIS_GO_RUN_REGEX", value: "^TestOK$" });
+      expect(container.env).toContainEqual({ name: "AIS_GO_PKG", value: "example/a" });
+    } finally {
+      await mock.close();
+    }
+  });
 });
