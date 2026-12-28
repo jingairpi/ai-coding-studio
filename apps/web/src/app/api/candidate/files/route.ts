@@ -26,6 +26,7 @@ const SaveFileSchema = z.object({
   content: z.string().max(500_000),
   createSnapshot: z.boolean().optional(),
   createOnly: z.boolean().optional(),
+  source: z.enum(["MANUAL", "AI_APPLY", "AI_UNDO"]).optional(),
 });
 
 export async function PUT(req: Request) {
@@ -181,6 +182,7 @@ export async function PUT(req: Request) {
           reason: `Workspace editable content cannot exceed ${Math.round(effectiveTotalByteLimit / 1000)} KB.`,
         };
       }
+      const changed = !existingFile || existingFile.content !== body.content;
       const row = await tx.workspaceFile.upsert({
         where: { sessionId_path: { sessionId: latest.id, path: safePath } },
         update: { content: body.content },
@@ -191,7 +193,7 @@ export async function PUT(req: Request) {
           readOnly: false,
         },
       });
-      return { kind: "SAVED" as const, row };
+      return { kind: "SAVED" as const, row, changed };
     });
 
     if (saved.kind === "NOT_ACTIVE") {
@@ -216,13 +218,19 @@ export async function PUT(req: Request) {
       return Response.json({ error: saved.reason }, { status: 413 });
     }
 
-    await appendTimelineEvent({
-      sessionId: latest.id,
-      type: "FILE_SAVED",
-      actorRole: "CANDIDATE",
-      visibility: "INTERVIEWER_ONLY",
-      payload: { path: safePath, bytes: body.content.length },
-    });
+    if (saved.changed) {
+      await appendTimelineEvent({
+        sessionId: latest.id,
+        type: "FILE_SAVED",
+        actorRole: "CANDIDATE",
+        visibility: "INTERVIEWER_ONLY",
+        payload: {
+          path: safePath,
+          bytes: body.content.length,
+          ...(body.source ? { source: body.source } : {}),
+        },
+      });
+    }
 
     if (body.createSnapshot) {
       await createWorkspaceSnapshot(latest.id, "PERIODIC");

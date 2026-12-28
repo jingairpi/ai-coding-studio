@@ -22,6 +22,7 @@ import {
   Undo2,
   XCircle,
 } from "lucide-react";
+import { formatDisplayTestName } from "@ais/shared";
 import {
   createAsyncSingleFlightGuard,
   createCoalescedReconciler,
@@ -818,6 +819,11 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   const activeFile = filesMap[activePath] ?? null;
   const knownFilePaths = useMemo(() => Object.keys(filesMap).sort(), [filesMap]);
 
+  // Clear stale code selection whenever candidate switches files
+  useEffect(() => {
+    setSelectedCode("");
+  }, [activePath]);
+
   const markDirty = useCallback((path: string, content: string): number => {
     const rev = (fileRevisionRef.current.get(path) ?? 0) + 1;
     fileRevisionRef.current.set(path, rev);
@@ -826,7 +832,13 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   }, []);
 
   const persistFile = useCallback(
-    (path: string, content: string, createSnapshot = false, expectedRev?: number): Promise<boolean> => {
+    (
+      path: string,
+      content: string,
+      createSnapshot = false,
+      expectedRev?: number,
+      source: "MANUAL" | "AI_APPLY" | "AI_UNDO" = "MANUAL"
+    ): Promise<boolean> => {
       const targetRev = expectedRev ?? fileRevisionRef.current.get(path) ?? 0;
       const prevChain = saveChainsRef.current.get(path) ?? Promise.resolve(true);
       const nextChain = prevChain.then(async () => {
@@ -835,7 +847,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           const res = await fetch("/api/candidate/files", {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ path, content, createSnapshot }),
+            body: JSON.stringify({ path, content, createSnapshot, source }),
           });
           if (res.ok) {
             if (dirtyContentsRef.current.get(path)?.rev === targetRev) {
@@ -885,11 +897,36 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     return results.every(Boolean);
   }, [persistFile]);
 
+  function applyProgrammaticFileUpdate(
+    targetPath: string,
+    newContent: string,
+    source: "AI_APPLY" | "AI_UNDO"
+  ) {
+    setFilesMap((prev) => ({
+      ...prev,
+      [targetPath]: { ...prev[targetPath], content: newContent },
+    }));
+    const existingTimer = saveTimersRef.current.get(targetPath);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      saveTimersRef.current.delete(targetPath);
+    }
+    const rev = markDirty(targetPath, newContent);
+    setSaveState("dirty");
+    void persistFile(targetPath, newContent, false, rev, source);
+  }
+
   function handleCodeChange(newContent: string) {
     if (!activeFile || activeFile.readOnly || submitting) return;
     const targetPath = activeFile.path;
-    // Invalidate whole-file Undo Apply if the candidate manually edits that file
+    // End any active AI diff review / whole-file undo on manual edits so Undo All can never erase manual candidate work
     setUndoApply((prev) => (prev && prev.path === targetPath ? null : prev));
+    setDiffBaselines((prev) => {
+      if (!prev[targetPath]) return prev;
+      const next = { ...prev };
+      delete next[targetPath];
+      return next;
+    });
     setFilesMap((prev) => ({
       ...prev,
       [targetPath]: { ...prev[targetPath], content: newContent },
@@ -905,7 +942,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         const now = Date.now();
         const shouldSnapshot = now - lastPeriodicSnapshotAtRef.current >= 60_000;
         if (shouldSnapshot) lastPeriodicSnapshotAtRef.current = now;
-        void persistFile(targetPath, newContent, shouldSnapshot, rev);
+        void persistFile(targetPath, newContent, shouldSnapshot, rev, "MANUAL");
       }, 500)
     );
   }
@@ -919,12 +956,14 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ consentAccepted: true }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setError(data.error || "Failed to start interview");
         return;
       }
       hydrate(data.session);
+    } catch {
+      setError("Network error while starting interview. Please retry.");
     } finally {
       setStarting(false);
     }
@@ -939,13 +978,14 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     }
     setRunning(true);
     setRunningFilter(testNameFilter ?? null);
+    setError(null);
     try {
       const res = await fetch("/api/candidate/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(testNameFilter ? { testNameFilter } : {}),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok && data.run) {
         setSession((prev) =>
           prev ? { ...prev, visibleRuns: [data.run, ...prev.visibleRuns] } : prev
@@ -953,6 +993,8 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       } else {
         setError(data.error || "Failed to execute tests");
       }
+    } catch {
+      setError("Network error while executing tests. Please retry.");
     } finally {
       setRunning(false);
       setRunningFilter(null);
@@ -1377,7 +1419,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     }));
     setUndoApply({ path: target.path, previousContent });
 
-    const ok = await persistFile(target.path, code, false, rev);
+    const ok = await persistFile(target.path, code, false, rev, "AI_APPLY");
     if (!ok) {
       setChatError(`Could not save applied code to "${target.path}".`);
       return;
@@ -1524,6 +1566,10 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   }
 
   const latestRun = useMemo(() => session?.visibleRuns[0] ?? null, [session]);
+  const latestFullRun = useMemo(
+    () => session?.visibleRuns.find((r) => !r.testNameFilter) ?? null,
+    [session]
+  );
   const activeDiffEntry = activeFile ? diffBaselines[activeFile.path] ?? null : null;
 
   if (loading) {
@@ -1598,13 +1644,23 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
               <li>
                 Code snapshots, test executions, AI prompts/replies, diff review choices, and basic
                 window/paste activity are recorded for automated evaluation and interviewer review.
-                Your code and prompts are sent to the configured AI model provider ({session.aiBudget.modelDisplayName}).
+                Your code, test outputs, and prompts are processed by the configured coding (
+                {session.aiBudget.modelDisplayName}) and evaluation AI model providers.
               </li>
               <li>
                 Your workspace auto-saves continuously; reloading this tab resumes your session.
               </li>
             </ul>
           </div>
+
+          {error && (
+            <div
+              data-testid="lobby-error"
+              className="rounded-xl bg-rose-950/60 border border-rose-800 px-3.5 py-2.5 text-xs text-rose-200"
+            >
+              {error}
+            </div>
+          )}
 
           <label className="flex items-start gap-3 cursor-pointer text-sm text-slate-300">
             <input
@@ -2039,13 +2095,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                 onUndoHunk={(nextContent) => {
                   if (submitting) return;
                   setUndoApply((prev) => (prev && prev.path === activeFile.path ? null : prev));
-                  handleCodeChange(nextContent);
-                  const t = saveTimersRef.current.get(activeFile.path);
-                  if (t) {
-                    clearTimeout(t);
-                    saveTimersRef.current.delete(activeFile.path);
-                  }
-                  void persistFile(activeFile.path, nextContent, false);
+                  applyProgrammaticFileUpdate(activeFile.path, nextContent, "AI_UNDO");
                   if (activeDiffEntry) {
                     void logHunkReview(activeFile.path, activeDiffEntry.messageId, "UNDO", 1);
                     if (nextContent === activeDiffEntry.baseline) {
@@ -2070,13 +2120,8 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                 }}
                 onUndoAllHunks={(restored, count) => {
                   if (submitting) return;
-                  handleCodeChange(restored);
-                  const t = saveTimersRef.current.get(activeFile.path);
-                  if (t) {
-                    clearTimeout(t);
-                    saveTimersRef.current.delete(activeFile.path);
-                  }
-                  void persistFile(activeFile.path, restored, false);
+                  setUndoApply((prev) => (prev && prev.path === activeFile.path ? null : prev));
+                  applyProgrammaticFileUpdate(activeFile.path, restored, "AI_UNDO");
                   if (activeDiffEntry) {
                     void logHunkReview(activeFile.path, activeDiffEntry.messageId, "UNDO", count);
                   }
@@ -2119,8 +2164,11 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                 <Terminal className="h-3.5 w-3.5 text-emerald-400" />
                 Visible Test Runner
                 {latestRun?.testNameFilter && (
-                  <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 font-mono text-[10px]">
-                    filter: {latestRun.testNameFilter}
+                  <span
+                    className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 font-mono text-[10px]"
+                    title={latestRun.testNameFilter}
+                  >
+                    single test: {formatDisplayTestName(latestRun.testNameFilter).label}
                   </span>
                 )}
               </span>
@@ -2159,6 +2207,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                   {latestRun.testCases.length > 0 && (
                     <div className="grid grid-cols-1 gap-1">
                       {latestRun.testCases.map((tc, idx) => {
+                        const display = formatDisplayTestName(tc.name);
                         return (
                           <div
                             key={idx}
@@ -2171,7 +2220,14 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                                 <XCircle className="h-3.5 w-3.5 text-rose-400 mt-0.5 shrink-0" />
                               )}
                               <div className="min-w-0">
-                                <div className="text-slate-200 truncate">{tc.name}</div>
+                                <div className="text-slate-200 truncate" title={tc.name}>
+                                  {display.label}
+                                  {display.context && (
+                                    <span className="ml-2 text-[10px] text-slate-500">
+                                      {display.context}
+                                    </span>
+                                  )}
+                                </div>
                                 {tc.error && (
                                   <pre className="text-[11px] text-rose-300 whitespace-pre-wrap mt-1">
                                     {tc.error}
@@ -2197,6 +2253,14 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                         );
                       })}
                     </div>
+                  )}
+                  {latestRun.stdout && (
+                    <pre
+                      data-testid="test-run-stdout"
+                      className="text-slate-300 whitespace-pre-wrap bg-slate-900/80 p-2 rounded border border-slate-800 max-h-40 overflow-y-auto"
+                    >
+                      {latestRun.stdout}
+                    </pre>
                   )}
                   {latestRun.stderr && (
                     <pre className="text-rose-300 whitespace-pre-wrap bg-rose-950/30 p-2 rounded border border-rose-900/50">
@@ -2433,15 +2497,17 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                 </span>
               </div>
               <div className="flex items-center justify-between">
-                <span className="text-slate-400">Latest Visible Tests</span>
+                <span className="text-slate-400">Latest Full Visible Suite</span>
                 <span
                   className={`font-mono ${
-                    latestRun?.status === "PASSED" ? "text-emerald-400" : "text-amber-300"
+                    latestFullRun?.status === "PASSED" ? "text-emerald-400" : "text-amber-300"
                   }`}
                 >
-                  {latestRun
-                    ? `${latestRun.status} (${latestRun.passedCount}/${latestRun.totalCount})`
-                    : "Not run yet"}
+                  {latestFullRun
+                    ? `${latestFullRun.status} (${latestFullRun.passedCount}/${latestFullRun.totalCount})`
+                    : latestRun
+                      ? "Single-test run only (full suite not run yet)"
+                      : "Not run yet"}
                 </span>
               </div>
             </div>

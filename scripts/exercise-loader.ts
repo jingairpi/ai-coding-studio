@@ -26,7 +26,6 @@ const DEFAULT_SYSTEM_PROMPT =
   "You are an AI pair-programming assistant in a technical coding interview. Help the candidate reason through invariants, edge cases, and trade-offs concisely.";
 
 export { canonicalizeExerciseForHash, sanitizeWorkspacePath };
-export const validateNormalizedExercise = normalizeAndValidateExercise;
 
 export function computeExerciseHash(
   ex: Parameters<typeof canonicalizeExerciseForHash>[0]
@@ -99,11 +98,12 @@ async function readFilesRecursive(
 
   const out: Array<{ rel: string; content: string }> = [];
   for (const entry of entries) {
-    if (entry.name.startsWith(".")) continue;
+    if (entry.name.startsWith(".") || entry.name === "__pycache__") continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       out.push(...(await readFilesRecursive(full, { optional: false }, rootDir)));
     } else if (entry.isFile()) {
+      if (entry.name.endsWith(".pyc") || entry.name.endsWith(".pyo")) continue;
       const rel = path.relative(rootDir, full).replace(/\\/g, "/");
       const content = await fs.readFile(full, "utf8");
       out.push({ rel, content });

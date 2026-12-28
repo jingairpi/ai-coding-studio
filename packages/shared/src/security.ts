@@ -10,7 +10,7 @@ const RESERVED_FILENAMES = new Set([
 const RESERVED_TOP_SEGMENTS = new Set([".tmp", ".gocache", ".gopath"]);
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
-const TEST_FILTER_RE = /^[^\x00-\x1f\x7f;|&`$]{1,1024}$/;
+const TEST_FILTER_RE = /^[^\x00-\x1f\x7f;|&`]{1,1024}$/;
 const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
 const MAX_LOGO_DATA_URI_BYTES = 262_144;
 
@@ -127,10 +127,38 @@ export function sanitizeTestNameFilter(rawFilter: string | null | undefined): st
     throw new Error("Test name filter exceeds maximum length");
   }
   if (!rawFilter.trim()) return undefined;
-  if (!TEST_FILTER_RE.test(rawFilter)) {
+  if (!TEST_FILTER_RE.test(rawFilter) || rawFilter.includes("$(")) {
     throw new Error("Invalid test name filter characters");
   }
   return rawFilter;
+}
+
+/**
+ * Formats an internal machine-stable test identifier (e.g. Python `_ais_test_0_...`,
+ * Node `tests/a.test.ts::case`, Go `pkg::TestFoo`) into a concise human-readable label
+ * while keeping the exact raw identifier intact for single-test reruns.
+ */
+export function formatDisplayTestName(rawName: string): { label: string; context?: string } {
+  const qualifiedIdx = rawName.indexOf("::");
+  if (qualifiedIdx > 0) {
+    return {
+      label: rawName.slice(qualifiedIdx + 2),
+      context: rawName.slice(0, qualifiedIdx),
+    };
+  }
+  const pyMatch = /^_ais_test_\d+_([^.]+)\.(.+)$/.exec(rawName);
+  if (pyMatch) {
+    const rest = pyMatch[2];
+    const lastDot = rest.lastIndexOf(".");
+    if (lastDot > 0) {
+      return {
+        label: rest.slice(lastDot + 1),
+        context: rest.slice(0, lastDot),
+      };
+    }
+    return { label: rest };
+  }
+  return { label: rawName };
 }
 
 export function validateHexColor(raw: string): string {

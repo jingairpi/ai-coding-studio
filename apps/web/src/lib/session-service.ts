@@ -16,6 +16,7 @@ import {
 } from "@ais/shared";
 import { executeInSandbox } from "@ais/sandbox";
 import {
+  detectCandidateTamperSignals,
   evaluateInterviewWithRubric,
   redactDiagnosticSecrets,
   sha256Hex,
@@ -42,7 +43,11 @@ export function serializeModelProfile(model: ModelProfile) {
     roleScope: model.roleScope,
     baseUrl: model.baseUrl,
     apiKeyEnvVar: model.apiKeyEnvVar,
-    hasApiKey: Boolean(model.encryptedApiKey || model.apiKeyEnvVar || model.provider === "MOCK"),
+    hasApiKey: Boolean(
+      model.encryptedApiKey ||
+        (model.apiKeyEnvVar && process.env[model.apiKeyEnvVar]?.trim()) ||
+        model.provider === "MOCK"
+    ),
     maskedKeyHint: model.maskedKeyHint,
     temperature: model.temperature,
     maxOutputTokens: model.maxOutputTokens,
@@ -208,6 +213,7 @@ export function toCandidateSessionDTO(
         durationMs: r.durationMs,
         stdout: r.stdout,
         stderr: r.stderr,
+        testNameFilter: r.testNameFilter ?? null,
         testCases: JSON.parse(r.testCasesJson || "[]"),
         createdAt: r.createdAt.toISOString(),
       })),
@@ -991,7 +997,14 @@ export async function runEvaluationPipeline(
           // ignore
         }
       } else if (evt.type === "FILE_SAVED" && evt.seq > firstApplySeq) {
-        postApplyEditCount += 1;
+        try {
+          const p = JSON.parse(evt.payloadJson) as { source?: string };
+          if (p.source !== "AI_APPLY" && p.source !== "AI_UNDO") {
+            postApplyEditCount += 1;
+          }
+        } catch {
+          postApplyEditCount += 1;
+        }
       } else if (evt.type === "INTEGRITY_SIGNAL") {
         try {
           const p = JSON.parse(evt.payloadJson) as { signal?: string };
@@ -1064,6 +1077,19 @@ export async function runEvaluationPipeline(
       passedCount: r.passedCount,
       totalCount: r.totalCount,
     }));
+
+    const tamperWarnings = detectCandidateTamperSignals(
+      frozenFiles.filter((f) => !f.readOnly).map((f) => ({ path: f.path, content: f.content }))
+    );
+    for (const warning of tamperWarnings) {
+      await appendTimelineEvent({
+        sessionId,
+        type: "INTEGRITY_SIGNAL",
+        actorRole: "SYSTEM",
+        visibility: "INTERVIEWER_ONLY",
+        payload: { signal: "RUNNER_TAMPER", detail: warning },
+      });
+    }
 
     const aiPolicy = parseJsonWithSchema(session.aiPolicySnapshotJson, AiPolicySnapshotSchema);
     const evalRes = await evaluateInterviewWithRubric(

@@ -8,7 +8,7 @@ export const CANDIDATE_COOKIE_NAME = "ais_candidate_session";
 
 const DEV_SESSION_SECRET = "dev-session-secret-change-in-production-32bytes";
 const STAFF_TTL_SEC = 60 * 60 * 12; // 12 hours
-const CANDIDATE_TTL_SEC = 60 * 60 * 8; // 8 hours
+const CANDIDATE_TTL_SEC = 60 * 60 * 72; // 72 hours (supports opening invite links in advance)
 
 function getSessionSecret(): string {
   const raw = process.env.SESSION_SECRET;

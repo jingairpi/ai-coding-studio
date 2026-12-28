@@ -13,12 +13,17 @@ import { decryptSecret, encryptSecret, sha256Hex } from "@ais/ai";
 import { requireStaff } from "@/lib/auth";
 import { appendTimelineEvent } from "@/lib/event-bus";
 import { ensureDbReady, prisma } from "@/lib/prisma";
-import { checkAndEnforceTimeout, createWorkspaceSnapshot } from "@/lib/session-service";
+import {
+  checkAndEnforceTimeout,
+  createWorkspaceSnapshot,
+  recoverInterruptedSessionsOnce,
+} from "@/lib/session-service";
 
 export async function GET(req: Request) {
   await ensureDbReady();
   const auth = await requireStaff(["ADMIN", "INTERVIEWER"]);
   if ("error" in auth) return auth.error;
+  void recoverInterruptedSessionsOnce().catch(() => undefined);
 
   const url = new URL(req.url);
   const status = url.searchParams.get("status") || undefined;
@@ -93,7 +98,13 @@ export async function GET(req: Request) {
       counts: s._count,
       inviteToken:
         s.status === "SCHEDULED" || s.status === "LOBBY" || s.status === "ACTIVE"
-          ? decryptSecret(s.inviteTokenEncrypted)
+          ? (() => {
+              try {
+                return decryptSecret(s.inviteTokenEncrypted);
+              } catch {
+                return null;
+              }
+            })()
           : null,
       startedAt: s.startedAt?.toISOString() ?? null,
       expiresAt: s.expiresAt?.toISOString() ?? null,

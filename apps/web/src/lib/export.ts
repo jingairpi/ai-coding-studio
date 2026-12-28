@@ -87,10 +87,19 @@ export async function buildSessionExportPacket(
         aiRisks: JSON.parse(currentEval.aiRisksJson || "[]") as string[],
         openQuestionsForDebrief: JSON.parse(currentEval.openQuestionsJson || "[]") as string[],
         interviewerSummary: currentEval.interviewerSummary,
-        metrics:
-          currentEval.status === "COMPLETED"
-            ? parseJsonWithSchema(currentEval.deterministicMetricsJson, DeterministicMetricsSchema)
-            : null,
+        metrics: (() => {
+          if (!currentEval.deterministicMetricsJson || currentEval.deterministicMetricsJson === "{}") {
+            return null;
+          }
+          try {
+            return parseJsonWithSchema(
+              currentEval.deterministicMetricsJson,
+              DeterministicMetricsSchema
+            );
+          } catch {
+            return null;
+          }
+        })(),
         aiDimensions:
           currentEval.status === "COMPLETED"
             ? parseJsonWithSchema(currentEval.aiDimensionScoresJson, z.array(AiDimensionScoreSchema))
@@ -109,6 +118,7 @@ export async function buildSessionExportPacket(
     session: {
       id: session.id,
       status: session.status,
+      evaluationEpoch: session.evaluationEpoch,
       candidateName: session.candidateName,
       candidateEmail: session.candidateEmail,
       interviewer: session.interviewer,
@@ -140,11 +150,13 @@ export async function buildSessionExportPacket(
       })),
     runs: session.runs.map((r) => ({
       id: r.id,
+      evaluationEpoch: r.evaluationEpoch,
       kind: r.kind,
       status: r.status,
       passedCount: r.passedCount,
       totalCount: r.totalCount,
       durationMs: r.durationMs,
+      testNameFilter: r.testNameFilter ?? null,
       createdAt: r.createdAt.toISOString(),
     })),
     aiTranscript: session.aiMessages.map((m) => ({
@@ -274,16 +286,22 @@ export function formatPacketAsMarkdown(packet: SessionExportPacket): string {
 
   lines.push("## Execution Runs", "");
   for (const run of packet.runs) {
+    const scope = run.testNameFilter ? ` [filter: ${run.testNameFilter}]` : "";
+    const epochTag =
+      run.kind !== "VISIBLE" && typeof run.evaluationEpoch === "number"
+        ? ` [attempt #${run.evaluationEpoch}]`
+        : "";
     lines.push(
-      `- \`${run.id}\` [${run.kind}] **${run.status}** (${run.passedCount}/${run.totalCount}, ${run.durationMs}ms)`
+      `- \`${run.id}\` [${run.kind}]${epochTag}${scope} **${run.status}** (${run.passedCount}/${run.totalCount}, ${run.durationMs}ms)`
     );
   }
   lines.push("");
 
   lines.push("## AI Collaboration Transcript", "");
   for (const msg of packet.aiTranscript) {
+    const planTag = msg.planMode ? ", planMode=true" : "";
     lines.push(
-      `### ${msg.role} (\`${msg.id}\`, applied=${msg.appliedCount}, kept=${msg.hunksKept}, undone=${msg.hunksUndone})`
+      `### ${msg.role} (\`${msg.id}\`, applied=${msg.appliedCount}, kept=${msg.hunksKept}, undone=${msg.hunksUndone}${planTag})`
     );
     lines.push(msg.content, "");
   }

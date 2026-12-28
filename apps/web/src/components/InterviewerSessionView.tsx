@@ -242,7 +242,10 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
   const [noteText, setNoteText] = useState("");
   const [noteDim, setNoteDim] = useState("");
   const [followUpText, setFollowUpText] = useState("");
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [liveRemainingSec, setLiveRemainingSec] = useState<number>(0);
   const [controlFeedback, setControlFeedback] = useState<string | null>(null);
+  const [controlFeedbackIsError, setControlFeedbackIsError] = useState(false);
 
   const [overrides, setOverrides] = useState<Record<string, { score?: number; note: string }>>({});
   const lastEvalKeyRef = useRef<string | null>(null);
@@ -252,34 +255,57 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
   const [submittingDecision, setSubmittingDecision] = useState(false);
 
   const fetchSession = useCallback(async () => {
-    const res = await fetch(`/api/sessions/${sessionId}`);
-    if (!res.ok) return;
-    const data = await res.json();
-    const s: SessionDetail = data.session;
-    setSession(s);
-    setSelectedFilePath((prev) => {
-      if (prev && s.files.some((f) => f.path === prev)) return prev;
-      return s.files.find((f) => !f.readOnly)?.path ?? s.files[0]?.path ?? "";
-    });
-    if (!s.evaluation) {
-      lastEvalKeyRef.current = null;
-      setOverrides({});
-    } else {
-      const evalKey = `${s.evaluation.id}:${s.evaluation.evaluationEpoch ?? 0}:${s.evaluation.status}:${s.evaluation.decidedAt ?? ""}`;
-      if (lastEvalKeyRef.current !== evalKey) {
-        lastEvalKeyRef.current = evalKey;
-        const init: Record<string, { score?: number; note: string }> = {};
-        for (const ov of s.evaluation.interviewerOverrides) {
-          init[ov.dimensionKey] = { score: ov.score, note: ov.note ?? "" };
-        }
-        setOverrides(init);
+    try {
+      const res = await fetch(`/api/sessions/${sessionId}`);
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        setLoadError(errBody.error || `Unable to load interview session (HTTP ${res.status}).`);
+        setLoading(false);
+        return;
       }
-      if (s.evaluation.interviewerSummary) setInterviewerSummary(s.evaluation.interviewerSummary);
-      if (s.evaluation.decision) setDecision(s.evaluation.decision);
-      if (s.evaluation.decisionRationale) setDecisionRationale(s.evaluation.decisionRationale);
+      const data = await res.json();
+      const s: SessionDetail = data.session;
+      setLoadError(null);
+      setSession(s);
+      setLiveRemainingSec(s.remainingSec);
+      setSelectedFilePath((prev) => {
+        if (prev && s.files.some((f) => f.path === prev)) return prev;
+        return s.files.find((f) => !f.readOnly)?.path ?? s.files[0]?.path ?? "";
+      });
+      if (!s.evaluation) {
+        lastEvalKeyRef.current = null;
+        setOverrides({});
+        setInterviewerSummary("");
+        setDecision("HIRE");
+        setDecisionRationale("");
+      } else {
+        const evalKey = `${s.evaluation.id}:${s.evaluation.evaluationEpoch ?? 0}:${s.evaluation.status}:${s.evaluation.decidedAt ?? ""}`;
+        if (lastEvalKeyRef.current !== evalKey) {
+          lastEvalKeyRef.current = evalKey;
+          const init: Record<string, { score?: number; note: string }> = {};
+          for (const ov of s.evaluation.interviewerOverrides) {
+            init[ov.dimensionKey] = { score: ov.score, note: ov.note ?? "" };
+          }
+          setOverrides(init);
+          setInterviewerSummary(s.evaluation.interviewerSummary ?? "");
+          setDecision(s.evaluation.decision ?? "HIRE");
+          setDecisionRationale(s.evaluation.decisionRationale ?? "");
+        }
+      }
+      setLoading(false);
+    } catch {
+      setLoadError("Network error while loading interview session.");
+      setLoading(false);
     }
-    setLoading(false);
   }, [sessionId]);
+
+  useEffect(() => {
+    if (session?.status !== "ACTIVE") return;
+    const t = setInterval(() => {
+      setLiveRemainingSec((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => clearInterval(t);
+  }, [session?.status]);
 
   useEffect(() => {
     void fetchSession();
@@ -393,11 +419,13 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
         Array.isArray(data.skippedFiles) && data.skippedFiles.length > 0
           ? ` (preserved candidate edits: ${data.skippedFiles.join(", ")})`
           : "";
+      setControlFeedbackIsError(false);
       setControlFeedback(`${message}${skipped}`);
       setTimeout(() => setControlFeedback(null), 4500);
       await fetchSession();
       return true;
     }
+    setControlFeedbackIsError(true);
     setControlFeedback(`Action failed: ${data.error || `HTTP ${res.status}`}`);
     setTimeout(() => setControlFeedback(null), 5000);
     return false;
@@ -444,11 +472,26 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
         await fetchSession();
       } else {
         const errBody = await res.json().catch(() => ({}));
+        setControlFeedbackIsError(true);
         setControlFeedback(errBody.error || "Failed to persist final decision.");
       }
     } finally {
       setSubmittingDecision(false);
     }
+  }
+
+  if (loadError && !session) {
+    return (
+      <div className="py-16 max-w-md mx-auto text-center space-y-3">
+        <ShieldAlert className="h-8 w-8 text-rose-500 mx-auto" />
+        <p className="text-sm font-medium text-slate-900" data-testid="console-load-error">
+          {loadError}
+        </p>
+        <Link href="/interviewer" className="text-xs text-indigo-600 hover:underline">
+          Back to Interviewer Sessions
+        </Link>
+      </div>
+    );
   }
 
   if (loading || !session) {
@@ -550,6 +593,20 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                 <Radio className={`h-3 w-3 ${liveConnected ? "text-emerald-500" : "text-slate-400"}`} />
                 {liveConnected ? "SSE Live" : "Connecting..."}
               </span>
+              {session.status === "ACTIVE" && (
+                <span
+                  data-testid="console-timer"
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold border tabular-nums ${
+                    liveRemainingSec <= 300
+                      ? "bg-rose-50 text-rose-700 border-rose-200"
+                      : "bg-slate-50 text-slate-700 border-slate-200"
+                  }`}
+                >
+                  <Clock className="h-3 w-3" />
+                  {String(Math.floor(liveRemainingSec / 60)).padStart(2, "0")}:
+                  {String(liveRemainingSec % 60).padStart(2, "0")}
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-500">
               {session.candidateEmail} • <strong>{session.problemSnapshot.title}</strong> (v{session.problemVersion},{" "}
@@ -762,7 +819,13 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
           )}
 
           {controlFeedback && (
-            <span className="text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg">
+            <span
+              className={`text-xs font-medium px-2.5 py-1 rounded-lg border ${
+                controlFeedbackIsError
+                  ? "text-rose-700 bg-rose-50 border-rose-200"
+                  : "text-emerald-700 bg-emerald-50 border-emerald-200"
+              }`}
+            >
               {controlFeedback}
             </span>
           )}
@@ -917,8 +980,9 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                               Undid {m.hunksUndone}
                             </span>
                           )}
-                          {m.inputTokens + m.outputTokens > 0 &&
-                            `${m.inputTokens + m.outputTokens} tok`}
+                          {m.inputTokens + m.outputTokens > 0 && (
+                            <span>{m.inputTokens + m.outputTokens} tok</span>
+                          )}
                         </span>
                       </div>
                       <div className="whitespace-pre-wrap text-slate-800 max-h-32 overflow-y-auto">
@@ -1088,7 +1152,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
             </div>
           ) : (
             <div className="space-y-4">
-              {session.evaluation.status === "FAILED" && (
+              {session.evaluation.status === "FAILED" && session.status !== "DECIDED" && (
                 <div className="bg-rose-50 rounded-xl border border-rose-200 p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-800">
                   <div>
                     <div className="font-semibold flex items-center gap-1.5">
@@ -1180,11 +1244,9 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                       (d) => d.dimensionKey === dim.key
                     );
                     const hasGroundedAi = Boolean(aiDim && !aiDim.insufficientEvidence);
-                    const overrideEntry = overrides[dim.key] as
-                      | { score: number; note: string }
-                      | undefined;
+                    const overrideEntry = overrides[dim.key];
                     const currentVal: number | "" =
-                      overrideEntry !== undefined
+                      overrideEntry?.score !== undefined
                         ? overrideEntry.score
                         : hasGroundedAi
                           ? aiDim!.score

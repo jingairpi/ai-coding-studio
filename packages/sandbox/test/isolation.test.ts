@@ -116,6 +116,8 @@ describe("packages/sandbox — isolation, capture & fail-closed security", () =>
       expect(isDockerInfraFailure(125)).toBe(true);
       expect(isDockerInfraFailure(126)).toBe(true);
       expect(isDockerInfraFailure(127)).toBe(true);
+      expect(isDockerInfraFailure(127, "")).toBe(false);
+      expect(isDockerInfraFailure(127, "docker: Error response from daemon: image not found")).toBe(true);
       expect(isDockerInfraFailure(1)).toBe(false);
       expect(buildGoExactTestRegex("TestAdd/case")).toBe("^TestAdd$/^case$");
     } finally {

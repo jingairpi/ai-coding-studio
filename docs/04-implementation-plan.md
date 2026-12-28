@@ -23,7 +23,7 @@ Each workstream contains only essential deliverables, upstream dependencies, and
 - **Local Development (SQLite, verified locally)**: Run `npm run db:push` to sync schema and `npm run db:seed` to initialize local sample data.
 - **Container / Cloud Production (PostgreSQL + K8s / Docker Compose)**:
   1. **Initial Bootstrap**: `Dockerfile` runs `PRISMA_PROVIDER=postgresql node scripts/prisma-prepare.mjs` at build time, bundles single-source `scripts/sync-exercises.ts` via `esbuild` into zero-`tsx` `scripts/sync-exercises.mjs`, and copies `/opt/prisma-cli` and `scripts/bootstrap-db.mjs` into the runner image. Fresh Docker Compose (`db-init`) and Kubernetes (`deploy/k8s/04b-db-init-job.yaml`) clusters execute schema sync, idempotent initial Admin bootstrap, and idempotent exercise catalog sync automatically.
-  2. **Versioned Production Migrations (Recommended for Ongoing Releases)**: Against a **dev/staging** PostgreSQL instance, run `PRISMA_PROVIDER=postgresql node scripts/prisma-prepare.mjs` and `npx prisma migrate dev --schema=apps/web/prisma/schema.prisma --name init`, commit the generated `apps/web/prisma/migrations` directory (never run `migrate dev` against production), back up production PostgreSQL first, and execute `prisma migrate deploy --schema=apps/web/prisma/schema.prisma` in `04b-db-init-job.yaml`.
+  2. **Versioned Production Migrations (Recommended for Ongoing Releases)**: Against a **dev/staging** PostgreSQL instance, run `PRISMA_PROVIDER=postgresql node scripts/prisma-prepare.mjs` and `npx prisma migrate dev --schema=apps/web/prisma/schema.prisma --name init`, commit the generated `apps/web/prisma/migrations` directory (never run `migrate dev` against production), back up production PostgreSQL first, baseline any existing `db push` database via `node /opt/prisma-cli/node_modules/prisma/build/index.js migrate resolve --applied <initial_migration> --schema=apps/web/prisma/schema.prisma`, and execute `node /opt/prisma-cli/node_modules/prisma/build/index.js migrate deploy --schema=apps/web/prisma/schema.prisma` in `04b-db-init-job.yaml`.
   3. **Verification**: Apply `deploy/k8s/`, wait for `ai-coding-studio-db-init` completion, verify `/api/health`, and run live three-language sandbox Pod smoke tests.
 - **Compatibility & Rollback**: Prefer additive nullable/defaulted columns for schema evolution so rolling back application replicas stays backward-compatible; restore pre-release backups if an irreversible migration occurs.
 
@@ -36,17 +36,17 @@ Each workstream contains only essential deliverables, upstream dependencies, and
 | Application Pod crash during evaluation | Stranded `EVALUATING` session | Periodic 30s recovery transitions rows with expired `evaluationLeaseUntil` to `EVALUATION_FAILED` and emits SSE event for retry or manual completion |
 | Orphaned sandbox Pods/ConfigMaps after Pod crash | Leftover objects in `ais-sandbox` | `deploy/k8s/05b-sandbox-gc-cronjob.yaml` runs every 10 minutes from `ai-coding-studio` with cross-namespace RBAC to purge managed objects > 10 minutes old |
 | Upstream LLM outage or invalid API key | Frequent `AI_ERROR` events | Candidates see calm fallback notice and refunded turns; interviewers inspect redacted diagnostics; future sessions can switch to a healthy model profile |
-| Legacy multi-phase problems missing `phaseId` annotations | Hidden tests not filtered on unrevealed phases | Unannotated tests/dimensions default to base scope; verify `hiddenTestPhases` in `exercise.json` or imported `ExercisePackage` JSON before activating multi-phase problems |
+| Legacy multi-phase problems missing `phaseId` annotations | Hidden tests not filtered on unrevealed phases | Unannotated tests/dimensions default to base scope; verify `hiddenTestPhases` in Git `exercise.json` manifests or per-file `hiddenTests[].phaseId` in imported `ExercisePackage` JSON (misplaced top-level `hiddenTestPhases` in JSON imports is rejected with HTTP 400) |
 
 ---
 
 ## 4. Quality Gates & Pre-Production Verification Checklist
 
-### 4.1 Automated Pre-Merge Gates (Currently Green)
-- **Automated Pre-Merge Gates (Currently Green)**:
+### 4.1 Automated Pre-Merge Gates (Enforced in `.github/workflows/ci.yml`)
+- **Automated CI & Pre-Merge Gates**:
   1. `npm run check:docs` — 4/4 automated hygiene checks pass (`ZERO_CJK`, `ZERO_VENDOR_BRANDING`, `ZERO_VERSION_TAGS`, `PRD_ZERO_TECH_LEAKS`).
-  2. `npm run typecheck` — 0 TypeScript errors across all 4 packages.
-  3. `npm test` — 106/106 unit & adversarial tests pass (`@ais/shared`, `@ais/sandbox`, `@ais/ai`, `@ais/web`).
+  2. `npm run typecheck` — 0 TypeScript errors across all 4 packages (including `apps/web/test/**/*.ts`).
+  3. `npm test` — 108/108 unit & adversarial tests pass (`@ais/shared`, `@ais/sandbox`, `@ais/ai`, `@ais/web`) under Vitest 5.
   4. `npm run exercises:validate` — 4/4 standardized exercises pass schema + starter-fail + base-only & phase-revealed reference-solution validation (Python, TypeScript, Go).
   5. `npm run build` — Prisma Client generation and Next.js optimized build across all 43 application routes.
   6. `npm run test:e2e` — 4/4 Playwright Computer-Use E2E suites pass (including standardized rubric templates, JSON import/export, multi-user concurrent multi-session isolation, and `/api/health`).

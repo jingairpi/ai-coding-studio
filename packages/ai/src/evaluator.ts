@@ -80,6 +80,81 @@ function resolveEffectiveHiddenPassRate(metrics: DeterministicMetrics): number |
   return metrics.hiddenPassRate;
 }
 
+function resolveEffectiveVisiblePassRate(metrics: DeterministicMetrics): number {
+  if (metrics.visibleTotal === 0) return 0;
+  if (
+    metrics.visibleStatus &&
+    metrics.visibleStatus !== "PASSED" &&
+    metrics.visibleStatus !== "FAILED"
+  ) {
+    return 0;
+  }
+  return metrics.visiblePassRate;
+}
+
+const TAMPER_PATTERNS: Array<{ label: string; regex: RegExp }> = [
+  { label: "sandbox runner file reference (_ais_runner)", regex: /_ais_runner/ },
+  { label: "result marker literal (__AIS_RESULT__)", regex: /__AIS_RESULT__/ },
+  { label: "process forced exit (os._exit)", regex: /\bos\._exit\s*\(/ },
+  { label: "Go syscall.Exit call", regex: /\bsyscall\.Exit\s*\(/ },
+  {
+    label: "Node assert monkey-patching",
+    regex: /\bassert\.(?:equal|strictEqual|deepEqual|deepStrictEqual|ok)\s*=/,
+  },
+];
+
+/**
+ * Scans candidate-authored final files for suspicious in-process test-harness tampering
+ * patterns and returns human-readable interviewer warning strings (advisory tripwire).
+ */
+export function detectCandidateTamperSignals(
+  snapshotFiles?: Array<{ path: string; content: string }>
+): string[] {
+  if (!snapshotFiles || snapshotFiles.length === 0) return [];
+  const findings: string[] = [];
+  for (const file of snapshotFiles) {
+    for (const { label, regex } of TAMPER_PATTERNS) {
+      if (regex.test(file.content)) {
+        findings.push(
+          `Integrity tripwire: candidate file "${file.path}" contains ${label}; manually verify test results.`
+        );
+      }
+    }
+  }
+  return findings;
+}
+
+/**
+ * Distributes the prompt diff character budget fairly across all changed files so one large
+ * early file never hides edits in later files, and emits an explicit truncation notice.
+ */
+function formatBoundedDiff(unifiedDiff: string, maxChars = 12_000): string {
+  if (!unifiedDiff) return "";
+  if (unifiedDiff.length <= maxChars) return unifiedDiff;
+  const sections = unifiedDiff.split(/(?=^--- a\/)/m).filter(Boolean);
+  if (sections.length <= 1) {
+    return `${unifiedDiff.slice(0, maxChars)}\n... [diff truncated at ${maxChars} chars]`;
+  }
+  const perFileBudget = Math.max(800, Math.floor((maxChars - 256) / sections.length));
+  const out: string[] = [];
+  let truncatedCount = 0;
+  for (const sec of sections) {
+    if (sec.length <= perFileBudget) {
+      out.push(sec);
+    } else {
+      truncatedCount += 1;
+      out.push(`${sec.slice(0, perFileBudget)}\n... [file diff truncated to fit evaluator budget]\n`);
+    }
+  }
+  const joined = out.join("");
+  if (joined.length <= maxChars) {
+    return truncatedCount > 0
+      ? `${joined}\n[Note: ${truncatedCount} file diff(s) truncated to stay within ${maxChars}-char budget]`
+      : joined;
+  }
+  return `${joined.slice(0, maxChars)}\n... [diff truncated at ${maxChars} chars across ${sections.length} files]`;
+}
+
 function buildEvaluatorPrompt(input: EvaluationPipelineInput): {
   system: string;
   user: string;
@@ -149,14 +224,22 @@ function buildEvaluatorPrompt(input: EvaluationPipelineInput): {
   } = input.metrics;
   const hiddenApplicable = isHiddenApplicable(input.metrics);
   const effectiveHiddenRate = resolveEffectiveHiddenPassRate(input.metrics);
+  const effectiveVisibleRate = resolveEffectiveVisiblePassRate(input.metrics);
   const scoringMetrics = hiddenApplicable
     ? {
         ...restMetrics,
+        visibleExecutionStatus: input.metrics.visibleStatus ?? "UNKNOWN",
+        visiblePassRate: effectiveVisibleRate,
         hiddenTestsApplicable: true,
         hiddenExecutionStatus: input.metrics.hiddenStatus ?? "UNKNOWN",
         hiddenPassRate: effectiveHiddenRate ?? 0,
       }
-    : { ...restMetrics, hiddenTestsApplicable: false };
+    : {
+        ...restMetrics,
+        visibleExecutionStatus: input.metrics.visibleStatus ?? "UNKNOWN",
+        visiblePassRate: effectiveVisibleRate,
+        hiddenTestsApplicable: false,
+      };
 
   const sections: string[] = [
     `## Problem: ${input.problemTitle}`,
@@ -199,7 +282,7 @@ function buildEvaluatorPrompt(input: EvaluationPipelineInput): {
     "",
     "## Final Code Diff (Starter -> Final, Untrusted Data)",
     "<untrusted_candidate_diff>",
-    escapeUntrustedTagContent(input.unifiedDiff.slice(0, 12_000)) ||
+    escapeUntrustedTagContent(formatBoundedDiff(input.unifiedDiff, 12_000)) ||
       "(No code edits from starter template)",
     "</untrusted_candidate_diff>"
   );
@@ -227,12 +310,9 @@ function buildMockEvaluation(input: EvaluationPipelineInput): AiEvaluationOutput
 
   const hiddenApplicable = isHiddenApplicable(metrics);
   const effectiveHiddenRate = resolveEffectiveHiddenPassRate(metrics);
-  const effectiveVisibleRate =
-    metrics.visibleStatus && metrics.visibleStatus !== "PASSED" && metrics.visibleTotal === 0
-      ? 0
-      : metrics.visiblePassRate;
+  const effectiveVisibleRate = resolveEffectiveVisiblePassRate(metrics);
   // Combine BOTH authoritative visible and applicable hidden rates so failing visible tests
-  // or timed-out/errored hidden suites can never yield 4/4 correctness.
+  // or timed-out/errored visible/hidden suites can never yield 4/4 correctness.
   const effectiveRate = hiddenApplicable
     ? Math.min(effectiveVisibleRate, effectiveHiddenRate ?? 0)
     : effectiveVisibleRate;
@@ -413,9 +493,14 @@ function buildMockEvaluation(input: EvaluationPipelineInput): AiEvaluationOutput
       ? `0% hidden (${metrics.hiddenStatus ?? "ERROR"} 0/0)`
       : `${Math.round((effectiveHiddenRate ?? 0) * 100)}% hidden`;
 
+  const visibleSummaryText =
+    metrics.visibleStatus && metrics.visibleStatus !== "PASSED" && metrics.visibleStatus !== "FAILED"
+      ? `0% visible (${metrics.visibleStatus} ${metrics.visiblePassed}/${metrics.visibleTotal})`
+      : `${Math.round(effectiveVisibleRate * 100)}% visible`;
+
   return {
     dimensions,
-    summary: `[Demo Mock Evaluation] Candidate completed ${input.problemTitle} in ${metrics.timeSpentSec}s with ${Math.round(metrics.visiblePassRate * 100)}% visible and ${hiddenSummaryText} test pass rates, using ${metrics.aiTurnsUsed} AI prompt(s).`,
+    summary: `[Demo Mock Evaluation] Candidate completed ${input.problemTitle} in ${metrics.timeSpentSec}s with ${visibleSummaryText} and ${hiddenSummaryText} test pass rates, using ${metrics.aiTurnsUsed} AI prompt(s).`,
     strengths,
     risks,
     openQuestionsForDebrief,
@@ -424,9 +509,13 @@ function buildMockEvaluation(input: EvaluationPipelineInput): AiEvaluationOutput
 
 function extractJsonObject(raw: string): unknown {
   const trimmed = raw.trim();
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
-  const candidate = fenced ? fenced[1].trim() : trimmed;
-  return JSON.parse(candidate);
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+    if (!fenced) throw new SyntaxError("Model output is not valid JSON");
+    return JSON.parse(fenced[1].trim());
+  }
 }
 
 const ALLOWED_METRIC_REFS = new Set([
@@ -529,18 +618,31 @@ function normalizeAndValidateOutput(
       input.metrics.hiddenStatus === "TIMEOUT" ||
       input.metrics.hiddenStatus === "ERROR");
 
+  const visibleFailedIncomplete =
+    input.metrics.visibleStatus === "TIMEOUT" ||
+    input.metrics.visibleStatus === "ERROR" ||
+    input.metrics.visibleStatus === "UNAVAILABLE";
+  const tamperSignals = detectCandidateTamperSignals(input.snapshotFiles);
+  const mergedRisks = [
+    ...rawOutput.risks,
+    ...tamperSignals.filter((sig) => !rawOutput.risks.includes(sig)),
+  ];
+
   return {
     ...rawOutput,
+    risks: mergedRisks,
     dimensions: input.rubric.map((dim) => {
       const item = byKey.get(dim.key)!;
       const check = verifyEvidenceRefs(item.evidenceRefs, input);
       const tokens = tokenizeKey(dim.key);
       const isCorrectnessDim =
         tokens.has("correctness") || tokens.has("correct") || tokens.has("functional");
-      // Deterministic safety cap: even for real LLM evaluators, an applicable hidden suite
-      // that timed out or errored with 0/0 cases cannot receive 4/4 correctness.
+      // Deterministic safety cap: even for real LLM evaluators, an applicable hidden or
+      // visible suite that timed out/errored cannot receive 4/4 correctness.
       const cappedScore =
-        hiddenFailedIncomplete && isCorrectnessDim ? Math.min(item.score, 2) : item.score;
+        (hiddenFailedIncomplete || visibleFailedIncomplete) && isCorrectnessDim
+          ? Math.min(item.score, 2)
+          : item.score;
       return {
         ...item,
         score: cappedScore,

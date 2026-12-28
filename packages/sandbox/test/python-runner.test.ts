@@ -464,8 +464,6 @@ describe("packages/sandbox — Python runner", () => {
       expect(rr.testCases[0].error).toContain(msg);
     }
 
-    const nodeCollisionFiles = [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }];
-
     // Python surrogate-pair vs astral code-point IDs stay collision-free via injective `ais-u:` encoding (static AND dynamic)
     const pyPairCollisionTests = [
       {
@@ -716,4 +714,37 @@ describe("packages/sandbox — Python runner", () => {
     expect(pyDynRerun.status).toBe("ERROR");
     expect(pyDynRerun.passedCount).toBe(0);
   }, 45_000);
+
+  it("counts runtime unittest.SkipTest raised by candidate code as a failure instead of dropping the test", async () => {
+    const res = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [
+        {
+          path: "sol.py",
+          content:
+            "import unittest\ndef ok(): return 1\ndef sneaky(): raise unittest.SkipTest('bypass')\n",
+          readOnly: false,
+        },
+      ],
+      testFiles: [
+        {
+          path: "tests/test_skip.py",
+          content: [
+            "import unittest",
+            "from sol import ok, sneaky",
+            "class T(unittest.TestCase):",
+            "    def test_one(self): self.assertEqual(ok(), 1)",
+            "    def test_two(self): self.assertEqual(sneaky(), 2)",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(res.status).toBe("FAILED");
+    expect(res.passedCount).toBe(1);
+    expect(res.totalCount).toBe(2);
+    expect(res.testCases.find((c) => c.name.includes("test_two"))?.passed).toBe(false);
+    expect(res.testCases.find((c) => c.name.includes("test_two"))?.error).toContain("Unexpected skipped test");
+  });
 });

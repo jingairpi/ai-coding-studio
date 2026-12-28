@@ -26,9 +26,10 @@ RUN node scripts/prisma-prepare.mjs && \
     npm run build -w @ais/web && \
     npx --no-install esbuild scripts/sync-exercises.ts --bundle --platform=node --format=esm --external:@prisma/client --outfile=scripts/sync-exercises.mjs
 
-# Install self-contained Prisma CLI with full transitive dependencies for db-init / migrations
-RUN mkdir -p /opt/prisma-cli && \
-    npm install --prefix /opt/prisma-cli --no-save --omit=dev prisma@6.19.3
+# Install self-contained Prisma CLI matching the exact locked @prisma/client version for db-init / migrations
+RUN PRISMA_VER="$(node -p "require('./node_modules/@prisma/client/package.json').version")" && \
+    mkdir -p /opt/prisma-cli && \
+    npm install --prefix /opt/prisma-cli --no-save --omit=dev "prisma@${PRISMA_VER}"
 
 FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS runner
 WORKDIR /app

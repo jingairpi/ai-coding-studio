@@ -123,6 +123,17 @@ class AisTestResult(unittest.TestResult):
             "error": "Unexpected success",
         })
 
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        tid = test.id()
+        self._recorded.add(tid)
+        self.cases.append({
+            "name": _wire_id(tid),
+            "passed": False,
+            "durationMs": self._duration_ms(test),
+            "error": f"Unexpected skipped test: {reason}",
+        })
+
 def _flatten_tests(suite):
     for item in suite:
         if isinstance(item, unittest.TestSuite):
@@ -313,8 +324,6 @@ if __name__ == "__main__":
 `.trimStart();
 }
 
-export const PYTHON_RUNNER_SCRIPT = buildPythonRunnerScript(RESULT_MARKER);
-
 /**
  * Generates an isolated Node `node:test` runner that executes ONLY the explicitly
  * manifest-listed `testFilePaths` (preventing candidate-created test files from padding scores).
@@ -450,9 +459,19 @@ async function executeRun(exactTopTestName) {
       execArgv: childExecArgv,
     });
 
+    let forwardedStdoutBytes = 0;
+    const MAX_FORWARDED_STDOUT = 16384;
     for await (const event of stream) {
       const d = event.data;
-      if (event.type === "test:stderr" && typeof d?.message === "string") {
+      if (event.type === "test:stdout" && typeof d?.message === "string") {
+        const sanitized = d.message.split("${marker}").join("[MARKER]");
+        const remaining = MAX_FORWARDED_STDOUT - forwardedStdoutBytes;
+        if (remaining > 0) {
+          const chunk = sanitized.slice(0, remaining);
+          forwardedStdoutBytes += Buffer.byteLength(chunk, "utf8");
+          process.stdout.write(chunk);
+        }
+      } else if (event.type === "test:stderr" && typeof d?.message === "string") {
         for (const line of d.message.split(/\\r?\\n/)) {
           const idx = line.indexOf(EXIT_TOKEN);
           if (idx !== -1) {
@@ -613,8 +632,6 @@ console.log("${marker}" + fitPayload({ passed, total, cases, loadErrors: effecti
 process.exitCode = total > 0 && passed === total && effectiveLoadErrors.length === 0 ? 0 : 1;
 `.split("\n").map((l) => l.trim()).filter(Boolean).join("\n") + "\n";
 }
-
-export const NODE_RUNNER_SCRIPT = buildNodeRunnerScript(RESULT_MARKER);
 
 export function encodeFilterJson(filter: string): string {
   return JSON.stringify(filter).replace(

@@ -43,12 +43,22 @@ const MAX_OUTPUT_BYTES = 65_536;
 const DEFAULT_TIMEOUT_MS = 12_000;
 const DEFAULT_GO_TIMEOUT_MS = 30_000;
 
+const DOCKER_INFRA_STDERR_RE =
+  /(?:^|\n)\s*(?:docker:|Unable to find image|Cannot connect to the Docker daemon|Error response from daemon|OCI runtime|permission denied|exec format error|executable file not found|no such file or directory)/i;
+
 /**
  * Docker CLI returns 125 (daemon/run error), 126 (cannot invoke container command),
  * or 127 (command not found in image) on infrastructure failures rather than test failures.
+ * When `stderr` is provided, 126/127 require a Docker/runtime error signature so candidate
+ * code calling `os._exit(127)` inside a running container is graded as ERROR, not UNAVAILABLE.
  */
-export function isDockerInfraFailure(exitCode: number): boolean {
-  return exitCode === 125 || exitCode === 126 || exitCode === 127;
+export function isDockerInfraFailure(exitCode: number, stderr?: string): boolean {
+  if (exitCode !== 125 && exitCode !== 126 && exitCode !== 127) return false;
+  if (stderr === undefined) return true;
+  if (exitCode === 125) {
+    return stderr.trim().length === 0 || DOCKER_INFRA_STDERR_RE.test(stderr);
+  }
+  return DOCKER_INFRA_STDERR_RE.test(stderr);
 }
 
 export function resolveDefaultSandboxTimeoutMs(language: Language): number {
@@ -60,14 +70,25 @@ function commandExists(cmd: string): boolean {
   return res.status === 0;
 }
 
+const DOCKER_IMAGE_CACHE_TTL_MS = 30_000;
+const dockerImageAvailableCache = new Map<string, number>();
+
 function isDockerAvailableForImage(image: string): boolean {
-  const info = spawnSync("docker", ["info"], { stdio: "ignore", timeout: 2500 });
-  if (info.status !== 0) return false;
+  const cachedUntil = dockerImageAvailableCache.get(image);
+  if (cachedUntil !== undefined && Date.now() < cachedUntil) {
+    return true;
+  }
+  // `docker image inspect` verifies both Docker daemon reachability and local image presence in one call.
   const img = spawnSync("docker", ["image", "inspect", image], {
     stdio: "ignore",
-    timeout: 2500,
+    timeout: 5000,
   });
-  return img.status === 0;
+  if (img.status === 0) {
+    dockerImageAvailableCache.set(image, Date.now() + DOCKER_IMAGE_CACHE_TTL_MS);
+    return true;
+  }
+  dockerImageAvailableCache.delete(image);
+  return false;
 }
 
 function getNodeMajorVersion(): number {
@@ -567,7 +588,7 @@ export async function executeInSandbox(
       };
     }
 
-    if (sandboxMode === "DOCKER" && isDockerInfraFailure(runResult.exitCode)) {
+    if (sandboxMode === "DOCKER" && isDockerInfraFailure(runResult.exitCode, runResult.stderr)) {
       return {
         status: "UNAVAILABLE",
         sandboxMode,

@@ -110,9 +110,12 @@ export function InterviewerDashboard() {
         const d = await probRes.json();
         loadedProblems = d.problems || [];
         setProblems(loadedProblems);
-        if (loadedProblems.length > 0 && !problemId) {
-          setProblemId(loadedProblems[0].id);
-          setDurationMin(loadedProblems[0].defaultDurationMin);
+        if (loadedProblems.length > 0) {
+          setProblemId((prev) => {
+            if (prev) return prev;
+            setDurationMin(loadedProblems[0].defaultDurationMin);
+            return loadedProblems[0].id;
+          });
         }
       }
       if (modRes.ok) {
@@ -125,15 +128,15 @@ export function InterviewerDashboard() {
         const evalEligible = enabled.filter(
           (m: ModelOption) => m.roleScope === "EVALUATOR" || m.roleScope === "BOTH"
         );
-        if (codingEligible.length > 0 && !codingModelId) {
-          const initialProblem = loadedProblems.find((p) => p.id === (problemId || loadedProblems[0]?.id));
-          const preferredCoding = initialProblem?.defaultCodingModelId
-            ? codingEligible.find((m: ModelOption) => m.id === initialProblem.defaultCodingModelId)
+        if (codingEligible.length > 0) {
+          const preferredCoding = loadedProblems[0]?.defaultCodingModelId
+            ? codingEligible.find((m: ModelOption) => m.id === loadedProblems[0].defaultCodingModelId)
             : undefined;
-          setCodingModelId(preferredCoding?.id || codingEligible[0].id);
+          setCodingModelId((prev) => prev || preferredCoding?.id || codingEligible[0].id);
         }
-        if (evalEligible.length > 0 && !evaluatorModelId) {
-          setEvaluatorModelId(evalEligible[0].id);
+        if (evalEligible.length > 0) {
+          const preferredEval = evalEligible.find((m: ModelOption) => m.provider !== "MOCK") ?? evalEligible[0];
+          setEvaluatorModelId((prev) => prev || preferredEval.id);
         }
       }
     } catch (err) {
@@ -141,7 +144,7 @@ export function InterviewerDashboard() {
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
-  }, [statusFilter, search, problemId, codingModelId, evaluatorModelId]);
+  }, [statusFilter, search]);
 
   useEffect(() => {
     const ctrl = new AbortController();

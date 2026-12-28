@@ -12,8 +12,9 @@
  */
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { executeInSandbox } from "@ais/sandbox";
+import { executeInSandbox, resolveDefaultSandboxTimeoutMs } from "@ais/sandbox";
 import {
+  assertCandidateCanWritePath,
   filterApplicableByPhases,
   normalizeAndValidateExercise,
   RubricTemplateSchema,
@@ -89,9 +90,7 @@ async function main() {
       continue;
     }
 
-    const runTimeoutMs = Number(
-      process.env.SANDBOX_TIMEOUT_MS || (ex.language === "go" ? 30_000 : 15_000)
-    );
+    const runTimeoutMs = resolveDefaultSandboxTimeoutMs(ex.language);
 
     // 1. Starter code MUST execute and intentionally FAIL visible tests with positive case count
     const starterVisible = await executeInSandbox({
@@ -118,6 +117,24 @@ async function main() {
 
     if (!ex.referenceSolution || ex.referenceSolution.length === 0) {
       console.error(`  [FAIL] Missing reference-solution/ directory for "${ex.slug}"`);
+      failures += 1;
+      continue;
+    }
+
+    // Verify every reference-solution file obeys runtime candidate writeability rules
+    let refWriteError: string | null = null;
+    for (const refFile of ex.referenceSolution) {
+      try {
+        assertCandidateCanWritePath(refFile.path, ex.starterFiles, ex.hiddenTests, []);
+      } catch (err) {
+        refWriteError = err instanceof Error ? err.message : String(err);
+        break;
+      }
+    }
+    if (refWriteError) {
+      console.error(
+        `  [FAIL] Reference solution modifies a candidate-protected path: ${refWriteError}`
+      );
       failures += 1;
       continue;
     }
@@ -222,7 +239,11 @@ async function main() {
     console.error(`\nExercise validation failed with ${failures} error(s).`);
     process.exit(1);
   }
-  console.log(`\nAll ${targetExercises.length} exercise(s) passed full validation!`);
+  console.log(
+    schemaOnly
+      ? `\nAll ${targetExercises.length} exercise(s) passed schema validation!`
+      : `\nAll ${targetExercises.length} exercise(s) passed full validation!`
+  );
 }
 
 main().catch((err) => {

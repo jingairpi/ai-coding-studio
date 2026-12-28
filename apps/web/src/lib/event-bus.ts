@@ -31,6 +31,57 @@ export interface EphemeralSessionEvent {
   payload: Record<string, unknown>;
 }
 
+export interface TimelineTxClient {
+  interviewSession: Pick<typeof prisma.interviewSession, "update">;
+  timelineEvent: Pick<typeof prisma.timelineEvent, "create">;
+}
+
+/**
+ * Persists a monotonic per-session TimelineEvent inside an existing DB transaction.
+ * Callers MUST call `broadcastTimelineEvent(event)` ONLY AFTER the transaction commits.
+ */
+export async function appendTimelineEventInTx(
+  tx: TimelineTxClient,
+  params: {
+    sessionId: string;
+    type: TimelineEventType;
+    actorRole: ActorRole;
+    visibility?: "ALL" | "INTERVIEWER_ONLY";
+    payload?: Record<string, unknown>;
+  }
+): Promise<EmittedTimelineEvent> {
+  const visibility = params.visibility ?? "INTERVIEWER_ONLY";
+  const payload = params.payload ?? {};
+
+  const updated = await tx.interviewSession.update({
+    where: { id: params.sessionId },
+    data: { lastSeq: { increment: 1 } },
+    select: { lastSeq: true },
+  });
+
+  const record = await tx.timelineEvent.create({
+    data: {
+      sessionId: params.sessionId,
+      seq: updated.lastSeq,
+      type: params.type,
+      actorRole: params.actorRole,
+      visibility,
+      payloadJson: JSON.stringify(payload),
+    },
+  });
+
+  return {
+    id: record.id,
+    sessionId: record.sessionId,
+    seq: record.seq,
+    type: record.type as TimelineEventType,
+    actorRole: record.actorRole as ActorRole,
+    visibility: record.visibility as "ALL" | "INTERVIEWER_ONLY",
+    payload,
+    createdAt: record.createdAt.toISOString(),
+  };
+}
+
 /**
  * Atomically reserves a monotonic per-session `seq` and persists TimelineEvent
  * inside a single DB transaction so concurrent commits can never skip an event
@@ -44,39 +95,7 @@ export async function appendTimelineEvent(params: {
   payload?: Record<string, unknown>;
 }): Promise<EmittedTimelineEvent> {
   await ensureDbReady();
-  const visibility = params.visibility ?? "INTERVIEWER_ONLY";
-  const payload = params.payload ?? {};
-
-  const record = await prisma.$transaction(async (tx) => {
-    const updated = await tx.interviewSession.update({
-      where: { id: params.sessionId },
-      data: { lastSeq: { increment: 1 } },
-      select: { lastSeq: true },
-    });
-
-    return tx.timelineEvent.create({
-      data: {
-        sessionId: params.sessionId,
-        seq: updated.lastSeq,
-        type: params.type,
-        actorRole: params.actorRole,
-        visibility,
-        payloadJson: JSON.stringify(payload),
-      },
-    });
-  });
-
-  const event: EmittedTimelineEvent = {
-    id: record.id,
-    sessionId: record.sessionId,
-    seq: record.seq,
-    type: record.type as TimelineEventType,
-    actorRole: record.actorRole as ActorRole,
-    visibility: record.visibility as "ALL" | "INTERVIEWER_ONLY",
-    payload,
-    createdAt: record.createdAt.toISOString(),
-  };
-
+  const event = await prisma.$transaction((tx) => appendTimelineEventInTx(tx, params));
   getEventBus().emit(`session:${params.sessionId}`, event);
   return event;
 }

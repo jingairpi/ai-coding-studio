@@ -21,6 +21,7 @@ import {
   computeWeightedScore,
   computeWorkspaceDiff,
   filterApplicableByPhases,
+  formatDisplayTestName,
   getApplicableRubric,
   getProtectedUnrevealedPhaseFiles,
   isSessionExpired,
@@ -268,6 +269,18 @@ describe("packages/shared — workspace diff", () => {
       "tests/a.test.ts::doesn't crash? 50% <anonymous>"
     );
     expect(sanitizeTestNameFilter("tests/a.test.ts:: works")).toBe("tests/a.test.ts:: works");
+    expect(sanitizeTestNameFilter("tests/billing.test.ts::price is $5")).toBe(
+      "tests/billing.test.ts::price is $5"
+    );
+    expect(() => sanitizeTestNameFilter("test $(whoami)")).toThrow();
+    expect(formatDisplayTestName("_ais_test_0_tests_test_vis_py.TestSuite.test_case")).toEqual({
+      label: "test_case",
+      context: "TestSuite",
+    });
+    expect(formatDisplayTestName("tests/billing.test.ts::price is $5")).toEqual({
+      label: "price is $5",
+      context: "tests/billing.test.ts",
+    });
     const longValidFilter = `tests/${"a".repeat(64)}/test_many_names.py::${"b".repeat(250)}`;
     expect(longValidFilter.length).toBeGreaterThan(320);
     expect(sanitizeTestNameFilter(longValidFilter)).toBe(longValidFilter);

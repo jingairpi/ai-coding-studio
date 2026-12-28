@@ -110,6 +110,9 @@ describe("apps/web — zero-leakage security DTO projections", () => {
         aiTurnsUsed: 1,
         aiTokensUsed: 500,
         estimatedCodingCostUsd: 0.001,
+        totalEvaluatorInputTokens: 0,
+        totalEvaluatorOutputTokens: 0,
+        totalEvaluatorCostUsd: 0,
         lastSeq: 5,
         createdAt: now,
         updatedAt: now,
@@ -142,6 +145,7 @@ describe("apps/web — zero-leakage security DTO projections", () => {
           durationMs: 20,
           stdout: "SECRET_HIDDEN_STDOUT",
           stderr: "",
+          testNameFilter: null,
           testCasesJson: "[]",
           createdAt: now,
         },
@@ -177,6 +181,7 @@ describe("apps/web — zero-leakage security DTO projections", () => {
         session: {
           id: "s1",
           status: "DECIDED",
+          evaluationEpoch: 0,
           candidateName: '<script>alert("xss")</script>',
           candidateEmail: "a@b.com",
           interviewer: { id: "u1", name: "Staff", email: "s@b.com" },
@@ -316,6 +321,7 @@ describe("apps/web — zero-leakage security DTO projections", () => {
         session: {
           id: "sess-legacy-rubric",
           status: "DECIDED",
+          evaluationEpoch: 0,
           candidateName: "Legacy Candidate",
           candidateEmail: "legacy@example.com",
           interviewer: { id: "u1", name: "Staff", email: "s@b.com" },

@@ -515,11 +515,22 @@ export async function executeInK8sPod(params: {
         break;
       }
 
-      const statusRes = await k8sRequest(
-        cfg,
-        "GET",
-        `/api/v1/namespaces/${nsEncoded}/pods/${encodeURIComponent(runName)}`
-      );
+      let statusRes: { status: number; body: string };
+      try {
+        statusRes = await k8sRequest(
+          cfg,
+          "GET",
+          `/api/v1/namespaces/${nsEncoded}/pods/${encodeURIComponent(runName)}`
+        );
+      } catch (pollErr) {
+        consecutiveApiErrors++;
+        if (consecutiveApiErrors >= 3 || now >= (execDeadline ?? startupDeadline)) {
+          infraError = `Kubernetes API network error while polling sandbox Pod: ${pollErr instanceof Error ? pollErr.message : String(pollErr)}`;
+          break;
+        }
+        await sleep(Math.min(200, Math.max(25, (execDeadline ?? startupDeadline) - Date.now())));
+        continue;
+      }
 
       if (statusRes.status === 404) {
         infraError = "Sandbox Pod disappeared or was externally deleted during execution (HTTP 404).";
@@ -747,5 +758,3 @@ export async function executeInK8sPod(params: {
     }
   }
 }
-
-export { HALF_OUTPUT_BYTES };

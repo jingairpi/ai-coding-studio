@@ -169,7 +169,7 @@ export function AdminModelsView() {
               required
               value={modelId}
               onChange={(e) => setModelId(e.target.value)}
-              placeholder="gpt-4o / claude-3-7-sonnet-20250219 / gemini-2.5-pro"
+              placeholder="gpt-4.1 / claude-sonnet-4-6 / gemini-2.5-flash"
               className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono"
             />
           </div>

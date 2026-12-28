@@ -10,19 +10,19 @@ Recorded via Playwright Computer-Use across **Admin**, **Interviewer**, and **Ca
 
 ![AI Interview Studio — Multi-Role Walkthrough](./docs/demo/ai-interview-studio-demo.gif)
 
-> **High-Definition Video (1280x760, 24 fps)**: [docs/demo/ai-interview-studio-demo.mp4](./docs/demo/ai-interview-studio-demo.mp4)
+> **High-Definition Video (1280x720, 24 fps)**: [docs/demo/ai-interview-studio-demo.mp4](./docs/demo/ai-interview-studio-demo.mp4)
 
 | Role | Demonstrated Workflow |
 | :--- | :--- |
-| **Admin** | Configure custom organization branding (logo & color palette), manage multiple team accounts (`/admin/users`), configure multi-provider AI models (`Ollama Qwen2.5-Coder 14B`, OpenAI, Anthropic, Gemini, Mock), and manage standardized multi-file exercises & reusable rubric templates (`Python`, `TypeScript`, `Go`) via UI, JSON import/export, or Git sync. |
-| **Interviewer** | Create a session for *Ada Lovelace* (`GPU Node Health & Remediation Controller`), monitor real-time presence & **Follow Candidate** view via SSE, reveal hidden **Phase 2** requirements on demand, send follow-ups, and record private timestamped notes. |
-| **Candidate** | Accept Lobby consent -> read rich Markdown problem brief in resizable IDE split panes -> run visible tests (`FAILED`) -> stream contextual AI responses -> review **Inline Hunk Diffs (`Keep` / `Undo`)** -> implement multi-file fixes and pass visible tests (`3/3`) -> receive live Phase 2 brief -> confirm in Submit modal & submit. |
-| **Interviewer + Admin** | Inspect grounded auto-evaluation (`Hidden Tests: 7/7` including Phase 2, **clickable evidence deep-link jumps** straight to frozen code lines, **Recommended Debrief Questions**), calibrate override with rationale & lock `STRONG_HIRE`, export offline branded **`viewer.html`** / MD / JSON packets, and verify updated Admin Analytics. |
+| **Admin** | Preview configurable organization branding (logo & color presets), multi-user team management (`/admin/users`), AI model profiles (`/admin/models`), and standardized multi-file exercises & rubric templates (`/admin/problems`). |
+| **Interviewer** | Create a session for *Ada Lovelace* (`GPU Node Health & Remediation Controller`), open the live SSE console with live countdown timer, reveal hidden **Phase 2** requirements live while the candidate session is open, and record private timestamped notes. |
+| **Candidate** | Accept Lobby consent -> inspect problem brief in resizable IDE -> run visible tests (`FAILED`) -> stream contextual AI responses -> review **Inline Hunk Diffs (`Keep` / `Undo`)** -> apply base fixes in editor and pass visible tests (`3/3`) -> receive live **Phase 2** reveal via SSE -> implement Phase 2 fix -> confirm in Submit modal & submit. |
+| **Interviewer + Admin** | Inspect grounded auto-evaluation (`Hidden Tests: 7/7` including Phase 2, **clickable evidence deep-link jumps**, **Recommended Debrief Questions**), calibrate rubric override with rationale & lock `STRONG_HIRE`, and review updated Admin Analytics. |
 
 ---
 
 ## Key Capabilities
-- **Standardized Exercise Packages & Reusable Rubric Templates**: Author, validate, and inject coding problems cleanly through one canonical `ExercisePackage` schema — via **Git folders (`exercises/<slug>/` + `exercises/_rubrics/*.json`)**, **Admin JSON Import/Export (with dry-run validation preview)**, or the **Admin Problem & Rubric Builder**. Run `npm run exercises:validate` (verifies starter code fails visible tests and reference solutions pass visible + hidden tests) and pure-Node idempotent `npm run exercises:sync` (skips unchanged exercises without spurious version bumps).
+- **Standardized Exercise Packages & Reusable Rubric Templates**: Author, validate, and inject coding problems cleanly through one canonical `ExercisePackage` schema — via **Git folders (`exercises/<slug>/` + `exercises/_rubrics/*.json`)**, **Admin JSON Import/Export (with dry-run validation preview)**, or the **Admin Problem & Rubric Builder**. Run `npm run exercises:validate` (verifies starter code fails visible tests and reference solutions pass visible + hidden tests) and idempotent `npm run exercises:sync` (uses `tsx` locally and bundles via `esbuild` into zero-`tsx` `scripts/sync-exercises.mjs` inside production containers; skips unchanged exercises without spurious version bumps).
 - **Multi-User Team & Concurrent Multi-Session Support (`/admin/users`)**: Create and manage multiple `ADMIN` and `INTERVIEWER` accounts with strict object-level session isolation; multiple interviewers and candidates can run independent sessions concurrently across local or multi-replica Kubernetes deployments without cross-session interference.
 - **Configurable Branding & Logo (`/admin/branding`)**: Customize application name, tagline, custom logo (URL or PNG/JPEG/WebP upload), and color palette (curated presets + hex pickers), applied live across Login, Staff Console, Candidate Lobby & IDE Workspace, and exported offline `viewer.html` review packets.
 - **Configurable Coding & Evaluator AI Models (`/admin/models`)**: Supports OpenAI, Anthropic, Google Gemini, OpenAI-compatible endpoints (including local **Ollama**), and a deterministic `MOCK` provider (blocked as evaluator in strict production unless explicitly opted in). API keys are encrypted at rest (AES-256-GCM) and never returned raw; upstream provider errors are surfaced only to interviewers while candidates see a calm fallback notice.
@@ -32,6 +32,8 @@ Recorded via Playwright Computer-Use across **Admin**, **Interviewer**, and **Ca
 - **Grounded Evaluation, Clickable Evidence Jumps & Offline `viewer.html` Export**: Deterministic metrics (frozen to the `SUBMIT` snapshot boundary, persisting both `VISIBLE_EVAL` and `HIDDEN_EVAL` runs) + evidence-cited Rubric scoring (clicking `file:...` / `run:...` / `chat:...` badges jumps directly to the highlighted frozen code line, run, or chat message!) + **Recommended Debrief Questions**, interviewer score overrides with rationale and Human-AI delta tracking (plus manual scoring fallback when evaluation fails), and one-click export to offline **HTML (`viewer.html`)**, **Markdown**, or **JSON**.
 
 ## Quick Start
+
+> **Prerequisites**: `Node.js >= 22`, plus `Python 3` and `Go` (or Docker Engine) to run `npm run exercises:validate`. For Playwright E2E tests, install Chromium once via `npx playwright install chromium`.
 
 ```bash
 # 1. Install dependencies
@@ -45,7 +47,7 @@ npm run db:push
 npm run db:seed
 
 # 4. Validate all exercises against their reference solutions & sync catalog idempotently
-npm run exercises:validate
+AIS_ALLOW_TRUSTED_LOCAL_FALLBACK=true npm run exercises:validate
 npm run exercises:sync
 
 # 5. Run development server (http://localhost:3100)

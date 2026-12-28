@@ -21,27 +21,35 @@ Open `http://localhost:3100`.
 
 ## 2. Single-VM / Local Production-Like Stack (Docker Compose + PostgreSQL)
 
-> **Security Note**: Single-VM Docker Compose mounts `/var/run/docker.sock` so the container can spawn isolated sibling sandbox containers via `docker-cli`. Pre-pull the language images on the host (`python:3.12-alpine`, `node:22-alpine`, `golang:1.23-alpine`). For Kubernetes clusters, **never** mount `docker.sock` — use the native `deploy/k8s/` ephemeral Pod runner below.
+> **Security Note**: Single-VM Docker Compose mounts `/var/run/docker.sock` so the container can spawn isolated sibling sandbox containers via `docker-cli`. Pre-pull the language images on the host (`python:3.12-alpine`, `node:22-alpine`, `golang:1.23-alpine`). Production cookies are marked `Secure`, so expose Docker Compose behind a TLS reverse proxy (Caddy/Traefik/Cloud LB) whenever accessed over a non-localhost IP/hostname. For Kubernetes clusters, **never** mount `docker.sock` — use the native `deploy/k8s/` ephemeral Pod runner below.
 
 ```bash
-# Required strong secrets & initial Admin bootstrap credentials
-export POSTGRES_PASSWORD=$(openssl rand -hex 16)
-export SESSION_SECRET=$(openssl rand -hex 32)
-export APP_ENCRYPTION_KEY=$(openssl rand -hex 32)
-export BOOTSTRAP_ADMIN_EMAIL="admin@company.dev"
-export BOOTSTRAP_ADMIN_PASSWORD="ReplaceWithStrongAdminPassword!"
-export DOCKER_GID=$(stat -c '%g' /var/run/docker.sock 2>/dev/null || stat -f '%g' /var/run/docker.sock)
-export AIS_SANDBOX_TMPDIR="/tmp/ais-sandbox"
-mkdir -p "$AIS_SANDBOX_TMPDIR" && chmod 1777 "$AIS_SANDBOX_TMPDIR"
+# Generate strong secrets ONCE and persist them in .env.compose (do NOT regenerate on restarts,
+# or existing Postgres credentials and encrypted API keys / invite tokens will become unreadable)
+if [ ! -f .env.compose ]; then
+  cat > .env.compose <<EOF
+POSTGRES_PASSWORD=$(openssl rand -hex 16)
+SESSION_SECRET=$(openssl rand -hex 32)
+APP_ENCRYPTION_KEY=$(openssl rand -hex 32)
+BOOTSTRAP_ADMIN_EMAIL=admin@company.dev
+BOOTSTRAP_ADMIN_PASSWORD=ReplaceWithStrongAdminPassword!
+DOCKER_GID=$(stat -c '%g' /var/run/docker.sock 2>/dev/null || stat -f '%g' /var/run/docker.sock)
+AIS_SANDBOX_TMPDIR=/tmp/ais-sandbox
+EOF
+  chmod 600 .env.compose
+fi
+mkdir -p /tmp/ais-sandbox && chmod 1777 /tmp/ais-sandbox
 
 # Pre-pull pinned multi-arch sandbox images on the Docker host (matching packages/sandbox defaults)
 docker pull python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc
 docker pull node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
 docker pull golang:1.23-alpine@sha256:383395b794dffa5b53012a212365d40c8e37109a626ca30d6151c8348d380b5f
 
-# Start Postgres 16 + automatic schema push & initial Admin bootstrap (db-init) + App
-docker compose up --build -d
+# Start Postgres 16 + automatic schema push, Admin bootstrap & exercise sync (db-init) + App
+docker compose --env-file .env.compose up --build -d
 ```
+
+After initial sign-in as the bootstrapped Admin, configure an enabled real LLM model profile (`OPENAI`, `ANTHROPIC`, `GOOGLE`, or `OPENAI_COMPATIBLE`) in **Admin -> AI Models** before creating production sessions.
 
 ---
 
@@ -53,7 +61,7 @@ docker compose up --build -d
 - **Native Ephemeral Sandbox Pods (`ais-sandbox` Namespace)**: No `/var/run/docker.sock` or privileged DinD required. Each candidate test run spawns a locked-down ephemeral Pod (`runAsNonRoot`, `readOnlyRootFilesystem`, `drop: ["ALL"]`, `RuntimeDefault` seccomp, `automountServiceAccountToken: false`) inside `ais-sandbox`, enforced by a deny-all `NetworkPolicy`, Pod Security Standards `restricted`, and a 10-minute garbage-collection `CronJob` (`05b-sandbox-gc-cronjob.yaml`) that removes any orphaned sandbox Pods or ConfigMaps if a web Pod terminates mid-run.
 
 ### Deployment Steps
-1. **Build & push the container image** (automatically configures Prisma for PostgreSQL and bundles the Prisma CLI + `scripts/bootstrap-db.mjs`; use an immutable release tag or commit SHA rather than `:latest`):
+1. **Build & push the container image** (automatically configures Prisma for PostgreSQL, bundles `/opt/prisma-cli`, `scripts/bootstrap-db.mjs`, and `scripts/sync-exercises.mjs` compiled via `esbuild`; use an immutable release tag or commit SHA rather than `:latest`):
    ```bash
    docker build --build-arg PRISMA_PROVIDER=postgresql -t ghcr.io/<your-org>/ai-coding-studio:1.0.0 .
    docker push ghcr.io/<your-org>/ai-coding-studio:1.0.0
@@ -78,4 +86,4 @@ docker compose up --build -d
    # In a second terminal:
    curl http://127.0.0.1:3100/api/health
    ```
-   Confirm your CNI enforces `NetworkPolicy` (e.g., Calico, Cilium, GKE Dataplane, AWS VPC CNI) so `ais-sandbox/sandbox-deny-all` blocks all egress from candidate Pods. For production upgrades using versioned migrations instead of `db push`, generate and commit migrations against a staging PostgreSQL instance (`PRISMA_PROVIDER=postgresql node scripts/prisma-prepare.mjs && npx prisma migrate dev --schema=apps/web/prisma/schema.prisma --name init`) and run `prisma migrate deploy --schema=apps/web/prisma/schema.prisma` in `04b-db-init-job.yaml`.
+   Confirm your CNI enforces `NetworkPolicy` (e.g., Cilium, Calico, GKE Dataplane, AWS VPC CNI) so `ais-sandbox/sandbox-deny-all` blocks all egress from candidate Pods. Note that community Ingress NGINX maintenance ended in March 2026 — replace `deploy/k8s/06-ingress.yaml` with your cluster's maintained Ingress or Gateway API controller (preserving sticky session affinity and SSE streaming timeouts). For ongoing production releases using versioned migrations instead of `db push`, generate and commit migrations against a staging PostgreSQL instance (`PRISMA_PROVIDER=postgresql node scripts/prisma-prepare.mjs && npx prisma migrate dev --schema=apps/web/prisma/schema.prisma --name init`), baseline any database previously created with `db push` (`node /opt/prisma-cli/node_modules/prisma/build/index.js migrate resolve --applied <initial_migration> --schema=apps/web/prisma/schema.prisma`), and run `node /opt/prisma-cli/node_modules/prisma/build/index.js migrate deploy --schema=apps/web/prisma/schema.prisma` in `04b-db-init-job.yaml`.

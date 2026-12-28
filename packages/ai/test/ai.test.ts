@@ -612,4 +612,176 @@ describe("packages/ai — crypto, zero-leakage prompt, streaming errors, and gro
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("caps incomplete visible ERROR suites, flags tamper signals, and parses JSON containing markdown fences in rationales", async () => {
+    const rubric = RubricSchema.parse([
+      {
+        key: "correctness",
+        name: "Correctness",
+        description: "Tests pass",
+        weight: 50,
+        anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+      },
+      {
+        key: "verification",
+        name: "Verification",
+        description: "Verifies edge cases",
+        weight: 50,
+        anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+      },
+    ]);
+    const res = await evaluateInterviewWithRubric(
+      {
+        id: "mock",
+        name: "Mock",
+        provider: "MOCK",
+        modelId: "mock",
+        temperature: 0.2,
+        maxOutputTokens: 2048,
+        inputCostPer1k: 0,
+        outputCostPer1k: 0,
+      },
+      {
+        problemTitle: "Node Controller",
+        problemDescriptionMd: "Fix bugs",
+        rubric,
+        metrics: {
+          visiblePassed: 1,
+          visibleTotal: 1,
+          visiblePassRate: 1,
+          visibleStatus: "ERROR",
+          hiddenApplicable: false,
+          hiddenStatus: "NOT_APPLICABLE",
+          hiddenPassed: 0,
+          hiddenTotal: 0,
+          hiddenPassRate: 0,
+          sandboxUnavailable: false,
+          totalRuns: 2,
+          timeSpentSec: 120,
+          filesModified: 1,
+          linesAdded: 10,
+          linesRemoved: 2,
+          aiTurnsUsed: 0,
+          aiTokensUsed: 0,
+          estimatedCodingCostUsd: 0,
+          aiApplyCount: 0,
+          hunksKept: 0,
+          hunksUndone: 0,
+          planModeTurns: 0,
+          postApplyEditCount: 0,
+          largePasteCount: 0,
+          tabBlurCount: 0,
+        },
+        unifiedDiff: "--- a/app.py\n+++ b/app.py\n+1: import os; os._exit(0)",
+        finalFilePaths: ["app.py"],
+        snapshotFiles: [{ path: "app.py", content: "import os\nos._exit(0)\n" }],
+        chatTranscript: [],
+        runs: [{ id: "r1", kind: "VISIBLE_EVAL", status: "ERROR", passedCount: 1, totalCount: 1 }],
+      }
+    );
+    expect(res.output.summary).not.toContain("100% visible");
+    expect(res.output.summary).toContain("ERROR 1/1");
+    expect(res.output.dimensions.find((d) => d.dimensionKey === "correctness")?.score).toBeLessThanOrEqual(2);
+    expect(res.output.risks.some((r) => r.includes("Integrity tripwire") && r.includes("os._exit"))).toBe(true);
+
+    // Also verify real LLM JSON parsing succeeds even when rationale includes ``` code fences
+    const server = http.createServer((_req, response) => {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          id: "chatcmpl-fence-json",
+          object: "chat.completion",
+          created: Math.floor(Date.now() / 1000),
+          model: "fence-model",
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content: JSON.stringify({
+                  dimensions: [
+                    {
+                      dimensionKey: "correctness",
+                      score: 4,
+                      rationale: "Clean fix:\n```py\nreturn 1\n```\nAll invariants hold.",
+                      evidenceRefs: ["file:app.py:L1"],
+                    },
+                    {
+                      dimensionKey: "verification",
+                      score: 4,
+                      rationale: "Ran suite cleanly.",
+                      evidenceRefs: ["run:r1"],
+                    },
+                  ],
+                  summary: "Great work.",
+                  strengths: ["Clean invariants"],
+                  risks: [],
+                }),
+              },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 100, completion_tokens: 80, total_tokens: 180 },
+        })
+      );
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const addr = server.address() as { port: number };
+      const fencedRes = await evaluateInterviewWithRubric(
+        {
+          id: "eval-fence",
+          name: "Fence Eval",
+          provider: "OPENAI_COMPATIBLE",
+          modelId: "fence-model",
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          encryptedApiKey: encryptSecret("test-key"),
+          temperature: 0.1,
+          maxOutputTokens: 1024,
+          inputCostPer1k: 0,
+          outputCostPer1k: 0,
+        },
+        {
+          problemTitle: "Node Controller",
+          problemDescriptionMd: "Fix bugs",
+          rubric,
+          metrics: {
+            visiblePassed: 1,
+            visibleTotal: 1,
+            visiblePassRate: 1,
+            visibleStatus: "PASSED",
+            hiddenApplicable: false,
+            hiddenStatus: "NOT_APPLICABLE",
+            hiddenPassed: 0,
+            hiddenTotal: 0,
+            hiddenPassRate: 0,
+            sandboxUnavailable: false,
+            totalRuns: 1,
+            timeSpentSec: 60,
+            filesModified: 1,
+            linesAdded: 1,
+            linesRemoved: 0,
+            aiTurnsUsed: 0,
+            aiTokensUsed: 0,
+            estimatedCodingCostUsd: 0,
+            aiApplyCount: 0,
+            hunksKept: 0,
+            hunksUndone: 0,
+            planModeTurns: 0,
+            postApplyEditCount: 0,
+            largePasteCount: 0,
+            tabBlurCount: 0,
+          },
+          unifiedDiff: "--- a/app.py\n+++ b/app.py\n+1: x = 1",
+          finalFilePaths: ["app.py"],
+          snapshotFiles: [{ path: "app.py", content: "x = 1\n" }],
+          chatTranscript: [],
+          runs: [{ id: "r1", kind: "VISIBLE_EVAL", status: "PASSED", passedCount: 1, totalCount: 1 }],
+        }
+      );
+      expect(fencedRes.aiWeightedScore).toBe(100);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
