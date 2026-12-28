@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { executeInSandbox, isDockerInfraFailure } from "../src/index.ts";
+import {
+  classifyDockerExitFromInspect,
+  executeInSandbox,
+  invalidateDockerImageCache,
+  isDockerImageCached,
+  isDockerInfraFailure,
+  markDockerImageCachedForTest,
+  removeDockerContainerAsync,
+} from "../src/index.ts";
 import {
   buildGoExactTestRegex,
   createBoundedOutputCapture,
@@ -116,7 +124,68 @@ describe("packages/sandbox — isolation, capture & fail-closed security", () =>
       expect(isDockerInfraFailure(125)).toBe(true);
       expect(isDockerInfraFailure(126)).toBe(true);
       expect(isDockerInfraFailure(127)).toBe(true);
+      expect(isDockerInfraFailure(127, "")).toBe(false);
+      expect(isDockerInfraFailure(127, "docker: Error response from daemon: image not found")).toBe(true);
+      // Daemon-authoritative docker inspect classification:
+      // 1) inspect null (daemon unreachable / never created) -> UNAVAILABLE
+      expect(classifyDockerExitFromInspect(125, null)).toBe(true);
+      expect(isDockerInfraFailure(125, "", { inspectState: null })).toBe(true);
+      // 2) created but failed to start (zero StartedAt) -> UNAVAILABLE even with exit 125
+      expect(
+        classifyDockerExitFromInspect(125, {
+          startedAt: "0001-01-01T00:00:00Z",
+          stateError: "",
+          exitCode: 0,
+        })
+      ).toBe(true);
+      // 3) OCI/runtime start error (non-empty State.Error) -> UNAVAILABLE
+      expect(
+        classifyDockerExitFromInspect(127, {
+          startedAt: "0001-01-01T00:00:00Z",
+          stateError: 'exec: "nonexistent": executable file not found in $PATH',
+          exitCode: 127,
+        })
+      ).toBe(true);
+      // 4) Container started cleanly and exited 125 or 127 with spoofed stderr -> NOT infra (candidate ERROR)
+      expect(
+        isDockerInfraFailure(125, "docker: Error response from daemon: spoofed", {
+          inspectState: {
+            startedAt: "2026-12-28T19:51:18.726Z",
+            stateError: "",
+            exitCode: 125,
+          },
+        })
+      ).toBe(false);
+      expect(
+        isDockerInfraFailure(127, "docker: spoofed\n", {
+          inspectState: {
+            startedAt: "2026-12-28T19:51:19.039Z",
+            stateError: "",
+            exitCode: 127,
+          },
+        })
+      ).toBe(false);
       expect(isDockerInfraFailure(1)).toBe(false);
+      // Verify Docker image availability cache invalidation & async container removal retry
+      const testImg = "python:3.12-alpine@sha256:test-cache";
+      markDockerImageCachedForTest(testImg, 30_000);
+      expect(isDockerImageCached(testImg)).toBe(true);
+      invalidateDockerImageCache(testImg);
+      expect(isDockerImageCached(testImg)).toBe(false);
+
+      let rmAttempts = 0;
+      const rmOk = await removeDockerContainerAsync("ais-run-test-retry", async () => {
+        rmAttempts += 1;
+        if (rmAttempts === 1) throw new Error("transient daemon busy");
+        return { stdout: "", stderr: "" };
+      });
+      expect(rmOk).toBe(true);
+      expect(rmAttempts).toBe(2);
+
+      const rmAlreadyGone = await removeDockerContainerAsync("ais-run-gone", async () => {
+        throw new Error("Error response from daemon: No such container: ais-run-gone");
+      });
+      expect(rmAlreadyGone).toBe(true);
       expect(buildGoExactTestRegex("TestAdd/case")).toBe("^TestAdd$/^case$");
     } finally {
       if (prev === undefined) delete process.env.SANDBOX_REQUIRE_DOCKER;

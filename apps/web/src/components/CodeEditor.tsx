@@ -57,7 +57,6 @@ export function CodeEditor({
 }: CodeEditorProps) {
   const [monacoReady, setMonacoReady] = useState(false);
   const [plainMode, setPlainMode] = useState(false);
-  const [keptHunkIds, setKeptHunkIds] = useState<Set<string>>(new Set());
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const editorRef = useRef<any>(null);
@@ -67,11 +66,6 @@ export function CodeEditor({
   const highlightDecorationsRef = useRef<string[]>([]);
   const viewZonesRef = useRef<string[]>([]);
   const suppressChangeRef = useRef(false);
-
-  // Reset kept hunks when baseline changes (new AI Apply)
-  useEffect(() => {
-    setKeptHunkIds(new Set());
-  }, [diffBaseline]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -108,15 +102,10 @@ export function CodeEditor({
     }
   }, [value, readOnly, plainMode]);
 
-  const allHunks = useMemo<DiffHunk[]>(() => {
+  const activeHunks = useMemo<DiffHunk[]>(() => {
     if (diffBaseline === null || readOnly) return [];
     return computeLineDiffHunks(diffBaseline, value);
   }, [diffBaseline, value, readOnly]);
-
-  const activeHunks = useMemo(
-    () => allHunks.filter((h) => !keptHunkIds.has(h.id)),
-    [allHunks, keptHunkIds]
-  );
 
   // Apply green line highlights & red removed-line view zones inside Monaco
   useEffect(() => {
@@ -188,7 +177,7 @@ export function CodeEditor({
 
   function handleKeepSingle(hunk: DiffHunk) {
     if (diffBaseline === null) return;
-    const rawIndex = allHunks.findIndex((h) => h.id === hunk.id);
+    const rawIndex = activeHunks.findIndex((h) => h.id === hunk.id);
     if (rawIndex < 0) return;
     const nextBaseline = applyDiffHunk(diffBaseline, value, rawIndex);
     onKeepHunk?.(hunk.id, nextBaseline);
@@ -196,7 +185,7 @@ export function CodeEditor({
 
   function handleUndoSingle(hunk: DiffHunk) {
     if (diffBaseline === null) return;
-    const rawIndex = allHunks.findIndex((h) => h.id === hunk.id);
+    const rawIndex = activeHunks.findIndex((h) => h.id === hunk.id);
     if (rawIndex < 0) return;
     const nextContent = revertDiffHunk(diffBaseline, value, rawIndex);
     onUndoHunk?.(nextContent, hunk.id);

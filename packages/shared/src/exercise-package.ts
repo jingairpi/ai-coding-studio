@@ -275,7 +275,10 @@ export function normalizeAndValidateExercise(raw: unknown): NormalizedExercise {
       );
     }
   }
-  const seenPhaseFileModes = new Map<string, { phaseId: string; readOnly: boolean }>();
+  const seenPhaseFileModes = new Map<
+    string,
+    { phaseId: string; readOnly: boolean; content: string }
+  >();
   for (const ph of hiddenPhases) {
     for (const pf of ph.files) {
       if (officialTestPaths.has(pf.path)) {
@@ -299,8 +302,17 @@ export function normalizeAndValidateExercise(raw: unknown): NormalizedExercise {
           `hiddenPhases[${ph.id}] file "${pf.path}" conflicts with hiddenPhases[${prevPhase.phaseId}] readOnly setting`
         );
       }
+      if (prevPhase && prevPhase.content !== pf.content) {
+        throw new Error(
+          `hiddenPhases "${prevPhase.phaseId}" and "${ph.id}" define conflicting content for "${pf.path}" (ambiguous reveal order)`
+        );
+      }
       if (!prevPhase) {
-        seenPhaseFileModes.set(pf.path, { phaseId: ph.id, readOnly: Boolean(pf.readOnly) });
+        seenPhaseFileModes.set(pf.path, {
+          phaseId: ph.id,
+          readOnly: Boolean(pf.readOnly),
+          content: pf.content,
+        });
       }
     }
   }

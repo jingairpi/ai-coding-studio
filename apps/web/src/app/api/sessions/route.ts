@@ -9,16 +9,23 @@ import {
   RubricSchema,
   type CodeFile,
 } from "@ais/shared";
-import { decryptSecret, encryptSecret, sha256Hex } from "@ais/ai";
+import { decryptSecret, encryptSecret, hasUsableModelKey, sha256Hex } from "@ais/ai";
 import { requireStaff } from "@/lib/auth";
 import { appendTimelineEvent } from "@/lib/event-bus";
 import { ensureDbReady, prisma } from "@/lib/prisma";
-import { checkAndEnforceTimeout, createWorkspaceSnapshot } from "@/lib/session-service";
+import {
+  checkAndEnforceTimeout,
+  createWorkspaceSnapshot,
+  projectFrozenCodingModel,
+  recoverInterruptedSessionsOnce,
+  toRuntimeModelConfig,
+} from "@/lib/session-service";
 
 export async function GET(req: Request) {
   await ensureDbReady();
   const auth = await requireStaff(["ADMIN", "INTERVIEWER"]);
   if ("error" in auth) return auth.error;
+  void recoverInterruptedSessionsOnce().catch(() => undefined);
 
   const url = new URL(req.url);
   const status = url.searchParams.get("status") || undefined;
@@ -75,31 +82,40 @@ export async function GET(req: Request) {
     : statusFiltered;
 
   return Response.json({
-    sessions: filtered.map((s) => ({
-      id: s.id,
-      candidateName: s.candidateName,
-      candidateEmail: s.candidateEmail,
-      status: s.status,
-      problem: s.problem,
-      interviewer: s.interviewer,
-      codingModel: s.codingModel,
-      durationSec: s.durationSec,
-      extraTimeSec: s.extraTimeSec,
-      aiTurnsUsed: s.aiTurnsUsed,
-      aiTokensUsed: s.aiTokensUsed,
-      estimatedCodingCostUsd: s.estimatedCodingCostUsd,
-      evaluation:
-        s.evaluation && s.evaluation.evaluationEpoch === s.evaluationEpoch ? s.evaluation : null,
-      counts: s._count,
-      inviteToken:
-        s.status === "SCHEDULED" || s.status === "LOBBY" || s.status === "ACTIVE"
-          ? decryptSecret(s.inviteTokenEncrypted)
-          : null,
-      startedAt: s.startedAt?.toISOString() ?? null,
-      expiresAt: s.expiresAt?.toISOString() ?? null,
-      submittedAt: s.submittedAt?.toISOString() ?? null,
-      createdAt: s.createdAt.toISOString(),
-    })),
+    sessions: filtered.map((s) => {
+      const frozenCodingModel = projectFrozenCodingModel(s.aiPolicySnapshotJson, s.codingModel);
+      return {
+        id: s.id,
+        candidateName: s.candidateName,
+        candidateEmail: s.candidateEmail,
+        status: s.status,
+        problem: s.problem,
+        interviewer: s.interviewer,
+        codingModel: frozenCodingModel,
+        durationSec: s.durationSec,
+        extraTimeSec: s.extraTimeSec,
+        aiTurnsUsed: s.aiTurnsUsed,
+        aiTokensUsed: s.aiTokensUsed,
+        estimatedCodingCostUsd: s.estimatedCodingCostUsd,
+        evaluation:
+          s.evaluation && s.evaluation.evaluationEpoch === s.evaluationEpoch ? s.evaluation : null,
+        counts: s._count,
+        inviteToken:
+          s.status === "SCHEDULED" || s.status === "LOBBY" || s.status === "ACTIVE"
+            ? (() => {
+                try {
+                  return decryptSecret(s.inviteTokenEncrypted);
+                } catch {
+                  return null;
+                }
+              })()
+            : null,
+        startedAt: s.startedAt?.toISOString() ?? null,
+        expiresAt: s.expiresAt?.toISOString() ?? null,
+        submittedAt: s.submittedAt?.toISOString() ?? null,
+        createdAt: s.createdAt.toISOString(),
+      };
+    }),
   });
 }
 
@@ -127,12 +143,15 @@ export async function POST(req: Request) {
       process.env.NODE_ENV === "production" &&
       process.env.AIS_ALLOW_TRUSTED_LOCAL_FALLBACK !== "true";
 
+    const hasUsableKey = (m: (typeof enabledModels)[number]) =>
+      hasUsableModelKey(toRuntimeModelConfig(m));
+
     const pickDefault = (role: "CODING" | "EVALUATOR") => {
       const eligible = enabledModels.filter(
         (m) => m.roleScope === role || m.roleScope === "BOTH"
       );
-      const nonMock = eligible.find((m) => m.provider !== "MOCK");
-      return nonMock ?? eligible[0] ?? null;
+      const nonMockReady = eligible.find((m) => m.provider !== "MOCK" && hasUsableKey(m));
+      return nonMockReady ?? eligible.find((m) => m.provider === "MOCK") ?? eligible[0] ?? null;
     };
 
     const defaultCoding = pickDefault("CODING");

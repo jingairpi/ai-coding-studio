@@ -163,7 +163,10 @@ export async function POST(req: Request) {
     );
   }
 
-  const shouldAttachTestOutput = body.includeLastTestOutput || mentionsTestOutput(body.message);
+  const shouldAttachTestOutput =
+    body.includeLastTestOutput === false
+      ? false
+      : Boolean(body.includeLastTestOutput) || mentionsTestOutput(body.message);
 
   const [files, historyRecords, lastVisibleRun] = await Promise.all([
     prisma.workspaceFile.findMany({ where: { sessionId: latest.id }, orderBy: { path: "asc" } }),

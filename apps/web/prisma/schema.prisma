@@ -213,9 +213,10 @@ model ExecutionRun {
   totalCount    Int      @default(0)
   exitCode      Int      @default(0)
   durationMs    Int      @default(0)
-  stdout        String   @default("")
-  stderr        String   @default("")
-  testCasesJson String   @default("[]")
+  stdout         String   @default("")
+  stderr         String   @default("")
+  testNameFilter String?
+  testCasesJson  String   @default("[]")
   createdAt     DateTime @default(now())
 
   session InterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)

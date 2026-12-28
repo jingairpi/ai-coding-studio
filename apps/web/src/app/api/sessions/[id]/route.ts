@@ -1,8 +1,12 @@
-import { computeRemainingSec } from "@ais/shared";
+import { AiPolicySnapshotSchema, computeRemainingSec, parseJsonWithSchema } from "@ais/shared";
 import { decryptSecret } from "@ais/ai";
 import { requireStaff } from "@/lib/auth";
 import { ensureDbReady, prisma } from "@/lib/prisma";
-import { checkAndEnforceTimeout, recoverInterruptedSessionsOnce } from "@/lib/session-service";
+import {
+  checkAndEnforceTimeout,
+  extractLegacyRunFilterBySeq,
+  recoverInterruptedSessionsOnce,
+} from "@/lib/session-service";
 
 export async function GET(
   _req: Request,
@@ -47,6 +51,9 @@ export async function GET(
     );
   }
 
+  const aiPolicySnapshot = parseJsonWithSchema(session.aiPolicySnapshotJson, AiPolicySnapshotSchema);
+  const legacyRunFilterBySeq = extractLegacyRunFilterBySeq(session.timeline);
+
   return Response.json({
     session: {
       id: session.id,
@@ -54,15 +61,35 @@ export async function GET(
       candidateEmail: session.candidateEmail,
       status: session.status,
       evaluationEpoch: session.evaluationEpoch,
-      inviteToken: decryptSecret(session.inviteTokenEncrypted),
+      inviteToken: (() => {
+        try {
+          return decryptSecret(session.inviteTokenEncrypted);
+        } catch {
+          return null;
+        }
+      })(),
       hasCandidateBinding: Boolean(session.candidateBindingHash),
       interviewer: session.interviewer,
-      codingModel: session.codingModel,
-      evaluatorModel: session.evaluatorModel,
+      codingModel: aiPolicySnapshot.codingModel
+        ? {
+            id: aiPolicySnapshot.codingModel.id,
+            name: aiPolicySnapshot.codingModel.name,
+            provider: aiPolicySnapshot.codingModel.provider,
+            modelId: aiPolicySnapshot.codingModel.modelId,
+          }
+        : session.codingModel,
+      evaluatorModel: aiPolicySnapshot.evaluatorModel
+        ? {
+            id: aiPolicySnapshot.evaluatorModel.id,
+            name: aiPolicySnapshot.evaluatorModel.name,
+            provider: aiPolicySnapshot.evaluatorModel.provider,
+            modelId: aiPolicySnapshot.evaluatorModel.modelId,
+          }
+        : session.evaluatorModel,
       problemVersion: session.problemVersion,
       problemSnapshot: JSON.parse(session.problemSnapshotJson),
       rubricSnapshot: JSON.parse(session.rubricSnapshotJson),
-      aiPolicySnapshot: JSON.parse(session.aiPolicySnapshotJson),
+      aiPolicySnapshot,
       revealedPhaseIds: JSON.parse(session.revealedPhaseIdsJson || "[]"),
       followUpPrompts: JSON.parse(session.followUpPromptsJson || "[]"),
       candidateActiveFile: session.candidateActiveFile,
@@ -129,6 +156,7 @@ export async function GET(
         durationMs: r.durationMs,
         stdout: r.stdout,
         stderr: r.stderr,
+        testNameFilter: r.testNameFilter ?? legacyRunFilterBySeq.get(r.seq) ?? null,
         testCases: JSON.parse(r.testCasesJson || "[]"),
         createdAt: r.createdAt.toISOString(),
       })),

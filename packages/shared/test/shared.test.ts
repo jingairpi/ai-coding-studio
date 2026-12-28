@@ -13,6 +13,7 @@ import {
   assertCandidateCanWritePath,
   assertValidSessionTransition,
   BrandConfigSchema,
+  buildRevealedWorkspaceBaseline,
   canTransitionSessionStatus,
   canonicalizeExerciseForHash,
   computeAiWeightedScore,
@@ -21,6 +22,7 @@ import {
   computeWeightedScore,
   computeWorkspaceDiff,
   filterApplicableByPhases,
+  formatDisplayTestName,
   getApplicableRubric,
   getProtectedUnrevealedPhaseFiles,
   isSessionExpired,
@@ -268,6 +270,18 @@ describe("packages/shared — workspace diff", () => {
       "tests/a.test.ts::doesn't crash? 50% <anonymous>"
     );
     expect(sanitizeTestNameFilter("tests/a.test.ts:: works")).toBe("tests/a.test.ts:: works");
+    expect(sanitizeTestNameFilter("tests/billing.test.ts::price is $5")).toBe(
+      "tests/billing.test.ts::price is $5"
+    );
+    expect(() => sanitizeTestNameFilter("test $(whoami)")).toThrow();
+    expect(formatDisplayTestName("_ais_test_0_tests_test_vis_py.TestSuite.test_case")).toEqual({
+      label: "test_case",
+      context: "TestSuite",
+    });
+    expect(formatDisplayTestName("tests/billing.test.ts::price is $5")).toEqual({
+      label: "price is $5",
+      context: "tests/billing.test.ts",
+    });
     const longValidFilter = `tests/${"a".repeat(64)}/test_many_names.py::${"b".repeat(250)}`;
     expect(longValidFilter.length).toBeGreaterThan(320);
     expect(sanitizeTestNameFilter(longValidFilter)).toBe(longValidFilter);
@@ -457,7 +471,7 @@ describe("packages/shared — workspace diff", () => {
       {
         id: "phase-3",
         title: "Phase 3",
-        files: [{ path: "helper.py", content: "def h(): return 2\n", readOnly: false }],
+        files: [{ path: "helper.py", content: "def h(): return 1\n", readOnly: false }],
       },
     ];
 
@@ -794,5 +808,82 @@ describe("packages/shared — workspace diff", () => {
         visibleTestsJson: JSON.stringify(driftedVisiblePhase),
       })
     ).not.toBe(canonicalHash);
+  });
+
+  it("reconstructs reveal-order workspace baseline without inflating untouched editable phase diffs and rejects conflicting phase overlaps", () => {
+    const starter = [
+      { path: "app.py", content: "v = 0\n", readOnly: false },
+      { path: "README.md", content: "base\n", readOnly: true },
+    ];
+    const phases = [
+      {
+        id: "phase-a",
+        title: "Phase A",
+        files: [
+          { path: "app.py", content: "v = 1\n", readOnly: false },
+          { path: "phase_a_only.py", content: "HELPER = 1\n", readOnly: false },
+          { path: "spec.md", content: "spec-a\n", readOnly: true },
+        ],
+      },
+      {
+        id: "phase-b",
+        title: "Phase B",
+        files: [{ path: "spec.md", content: "spec-b\n", readOnly: true }],
+      },
+    ];
+    // Reverse reveal order B -> A preserves editable starter app.py and includes untouched editable phase_a_only.py
+    const baselineBA = buildRevealedWorkspaceBaseline(starter, phases, ["phase-b", "phase-a"]);
+    expect(baselineBA.find((f) => f.path === "app.py")?.content).toBe("v = 0\n");
+    expect(baselineBA.find((f) => f.path === "spec.md")?.content).toBe("spec-a\n");
+    expect(baselineBA.find((f) => f.path === "phase_a_only.py")?.content).toBe("HELPER = 1\n");
+    const untouchedDiff = computeWorkspaceDiff(baselineBA, baselineBA);
+    expect(untouchedDiff.summary.filesChanged).toBe(0);
+    expect(untouchedDiff.summary.linesAdded).toBe(0);
+
+    // normalizeAndValidateExercise rejects conflicting readOnly AND conflicting editable phase content across distinct phases
+    for (const [label, conflictPhases] of [
+      ["conflicting readOnly", phases],
+      [
+        "conflicting editable",
+        [
+          {
+            id: "phase-a",
+            title: "Phase A",
+            files: [{ path: "helper.py", content: "LIMIT = 1\n", readOnly: false }],
+          },
+          {
+            id: "phase-b",
+            title: "Phase B",
+            files: [{ path: "helper.py", content: "LIMIT = 2\n", readOnly: false }],
+          },
+        ],
+      ],
+    ] as const) {
+      expect(
+        () =>
+          normalizeAndValidateExercise({
+            slug: "conflict-phase",
+            title: "Conflict Phase",
+            language: "python",
+            difficulty: "MEDIUM",
+            defaultDurationMin: 30,
+            descriptionMd: "# Test\nCheck conflicting phases.",
+            starterFiles: starter,
+            visibleTests: [{ path: "tests/test_v.py", content: "pass\n", readOnly: true }],
+            hiddenTests: [],
+            hiddenPhases: [...conflictPhases],
+            rubric: [
+              {
+                key: "correctness",
+                name: "Correctness",
+                description: "Works",
+                weight: 100,
+                anchors: { "1": "a", "2": "b", "3": "c", "4": "d" },
+              },
+            ],
+          }),
+        label
+      ).toThrow(/conflicting content/);
+    }
   });
 });

@@ -1,7 +1,11 @@
 import { z } from "zod";
 import { appendTimelineEvent } from "@/lib/event-bus";
 import { prisma } from "@/lib/prisma";
-import { requireCandidateSession, toCandidateSessionDTO } from "@/lib/session-service";
+import {
+  loadLegacyRunFilterBySeq,
+  requireCandidateSession,
+  toCandidateSessionDTO,
+} from "@/lib/session-service";
 
 const StartSchema = z.object({
   consentAccepted: z.literal(true),
@@ -56,8 +60,15 @@ export async function POST(req: Request) {
       orderBy: { seq: "desc" },
     }),
   ]);
+  const legacyRunFilterBySeq = await loadLegacyRunFilterBySeq(prisma, session.id, visibleRuns);
 
   return Response.json({
-    session: toCandidateSessionDTO(refreshed, files, aiMessages, visibleRuns),
+    session: toCandidateSessionDTO(
+      refreshed,
+      files,
+      aiMessages,
+      visibleRuns,
+      legacyRunFilterBySeq
+    ),
   });
 }

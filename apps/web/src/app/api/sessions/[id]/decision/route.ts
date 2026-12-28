@@ -8,7 +8,7 @@ import {
 } from "@ais/shared";
 import { z } from "zod";
 import { requireStaff } from "@/lib/auth";
-import { appendTimelineEvent } from "@/lib/event-bus";
+import { appendTimelineEventInTx, broadcastTimelineEvent } from "@/lib/event-bus";
 import { ensureDbReady, prisma } from "@/lib/prisma";
 
 export async function POST(
@@ -69,7 +69,7 @@ export async function POST(
       );
     }
     const expectedEpoch = body.expectedEvaluationEpoch;
-    const updatedReport = await prisma.$transaction(async (tx) => {
+    const txResult = await prisma.$transaction(async (tx) => {
       const locked = await tx.interviewSession.updateMany({
         where: {
           id,
@@ -82,7 +82,7 @@ export async function POST(
         return null;
       }
 
-      return tx.evaluationReport.upsert({
+      const report = await tx.evaluationReport.upsert({
         where: { sessionId: id },
         update: {
           interviewerOverridesJson: JSON.stringify(body.overrides),
@@ -113,31 +113,35 @@ export async function POST(
           decidedAt: new Date(),
         },
       });
+
+      const evt = await appendTimelineEventInTx(tx, {
+        sessionId: id,
+        type: "DECISION_SUBMITTED",
+        actorRole: auth.staff.role,
+        visibility: "INTERVIEWER_ONLY",
+        payload: {
+          decision: body.decision,
+          aiWeightedScore: computed.aiWeightedScore,
+          finalWeightedScore: computed.finalWeightedScore,
+          humanAiDelta: computed.humanAiDelta,
+          decidedBy: auth.staff.name,
+        },
+      });
+
+      return { report, evt };
     });
 
-    if (!updatedReport) {
+    if (!txResult) {
       return Response.json(
         { error: "Session status changed concurrently; decision could not be locked" },
         { status: 409 }
       );
     }
 
-    await appendTimelineEvent({
-      sessionId: id,
-      type: "DECISION_SUBMITTED",
-      actorRole: auth.staff.role,
-      visibility: "INTERVIEWER_ONLY",
-      payload: {
-        decision: body.decision,
-        aiWeightedScore: computed.aiWeightedScore,
-        finalWeightedScore: computed.finalWeightedScore,
-        humanAiDelta: computed.humanAiDelta,
-        decidedBy: auth.staff.name,
-      },
-    });
+    broadcastTimelineEvent(txResult.evt);
 
     return Response.json({
-      decision: updatedReport.decision,
+      decision: txResult.report.decision,
       aiWeightedScore: computed.aiWeightedScore,
       finalWeightedScore: computed.finalWeightedScore,
       humanAiDelta: computed.humanAiDelta,

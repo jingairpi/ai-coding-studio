@@ -4,8 +4,12 @@ import { RubricSchema } from "@ais/shared";
 import {
   buildCodingPrompt,
   decryptSecret,
+  detectCandidateTamperSignals,
   encryptSecret,
   evaluateInterviewWithRubric,
+  extractJsonObject,
+  formatBoundedDiff,
+  hasUsableModelKey,
   redactDiagnosticSecrets,
   resolveApiKey,
   runCodingAssistant,
@@ -610,6 +614,438 @@ describe("packages/ai — crypto, zero-leakage prompt, streaming errors, and gro
       );
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("caps incomplete visible ERROR suites, flags tamper signals, and parses JSON containing markdown fences in rationales", async () => {
+    const rubric = RubricSchema.parse([
+      {
+        key: "correctness",
+        name: "Correctness",
+        description: "Tests pass",
+        weight: 50,
+        anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+      },
+      {
+        key: "verification",
+        name: "Verification",
+        description: "Verifies edge cases",
+        weight: 50,
+        anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+      },
+    ]);
+    const res = await evaluateInterviewWithRubric(
+      {
+        id: "mock",
+        name: "Mock",
+        provider: "MOCK",
+        modelId: "mock",
+        temperature: 0.2,
+        maxOutputTokens: 2048,
+        inputCostPer1k: 0,
+        outputCostPer1k: 0,
+      },
+      {
+        problemTitle: "Node Controller",
+        problemDescriptionMd: "Fix bugs",
+        rubric,
+        metrics: {
+          visiblePassed: 1,
+          visibleTotal: 1,
+          visiblePassRate: 1,
+          visibleStatus: "ERROR",
+          hiddenApplicable: false,
+          hiddenStatus: "NOT_APPLICABLE",
+          hiddenPassed: 0,
+          hiddenTotal: 0,
+          hiddenPassRate: 0,
+          sandboxUnavailable: false,
+          totalRuns: 2,
+          timeSpentSec: 120,
+          filesModified: 1,
+          linesAdded: 10,
+          linesRemoved: 2,
+          aiTurnsUsed: 0,
+          aiTokensUsed: 0,
+          estimatedCodingCostUsd: 0,
+          aiApplyCount: 0,
+          hunksKept: 0,
+          hunksUndone: 0,
+          planModeTurns: 0,
+          postApplyEditCount: 0,
+          largePasteCount: 0,
+          tabBlurCount: 0,
+        },
+        unifiedDiff: "--- a/app.py\n+++ b/app.py\n+1: import os; os._exit(0)",
+        finalFilePaths: ["app.py"],
+        snapshotFiles: [{ path: "app.py", content: "import os\nos._exit(0)\n" }],
+        chatTranscript: [],
+        runs: [{ id: "r1", kind: "VISIBLE_EVAL", status: "ERROR", passedCount: 1, totalCount: 1 }],
+      }
+    );
+    expect(res.output.summary).not.toContain("100% visible");
+    expect(res.output.summary).toContain("ERROR 1/1");
+    expect(res.output.dimensions.find((d) => d.dimensionKey === "correctness")?.score).toBeLessThanOrEqual(2);
+    expect(res.output.risks.some((r) => r.includes("Integrity tripwire") && r.includes("os._exit"))).toBe(true);
+
+    // Also verify real LLM JSON parsing succeeds even when rationale includes ``` code fences
+    const server = http.createServer((_req, response) => {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          id: "chatcmpl-fence-json",
+          object: "chat.completion",
+          created: Math.floor(Date.now() / 1000),
+          model: "fence-model",
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content: JSON.stringify({
+                  dimensions: [
+                    {
+                      dimensionKey: "correctness",
+                      score: 4,
+                      rationale: "Clean fix:\n```py\nreturn 1\n```\nAll invariants hold.",
+                      evidenceRefs: ["file:app.py:L1"],
+                    },
+                    {
+                      dimensionKey: "verification",
+                      score: 4,
+                      rationale: "Ran suite cleanly.",
+                      evidenceRefs: ["run:r1"],
+                    },
+                  ],
+                  summary: "Great work.",
+                  strengths: ["Clean invariants"],
+                  risks: [],
+                }),
+              },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 100, completion_tokens: 80, total_tokens: 180 },
+        })
+      );
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const addr = server.address() as { port: number };
+      const fencedRes = await evaluateInterviewWithRubric(
+        {
+          id: "eval-fence",
+          name: "Fence Eval",
+          provider: "OPENAI_COMPATIBLE",
+          modelId: "fence-model",
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          encryptedApiKey: encryptSecret("test-key"),
+          temperature: 0.1,
+          maxOutputTokens: 1024,
+          inputCostPer1k: 0,
+          outputCostPer1k: 0,
+        },
+        {
+          problemTitle: "Node Controller",
+          problemDescriptionMd: "Fix bugs",
+          rubric,
+          metrics: {
+            visiblePassed: 1,
+            visibleTotal: 1,
+            visiblePassRate: 1,
+            visibleStatus: "PASSED",
+            hiddenApplicable: false,
+            hiddenStatus: "NOT_APPLICABLE",
+            hiddenPassed: 0,
+            hiddenTotal: 0,
+            hiddenPassRate: 0,
+            sandboxUnavailable: false,
+            totalRuns: 1,
+            timeSpentSec: 60,
+            filesModified: 1,
+            linesAdded: 1,
+            linesRemoved: 0,
+            aiTurnsUsed: 0,
+            aiTokensUsed: 0,
+            estimatedCodingCostUsd: 0,
+            aiApplyCount: 0,
+            hunksKept: 0,
+            hunksUndone: 0,
+            planModeTurns: 0,
+            postApplyEditCount: 0,
+            largePasteCount: 0,
+            tabBlurCount: 0,
+          },
+          unifiedDiff: "--- a/app.py\n+++ b/app.py\n+1: x = 1",
+          finalFilePaths: ["app.py"],
+          snapshotFiles: [{ path: "app.py", content: "x = 1\n" }],
+          chatTranscript: [],
+          runs: [{ id: "r1", kind: "VISIBLE_EVAL", status: "PASSED", passedCount: 1, totalCount: 1 }],
+        }
+      );
+      expect(fencedRes.aiWeightedScore).toBe(100);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("extracts outer-fenced JSON with inner code fences, bounds multi-file diffs fairly, caps reliability/invariants on visible ERROR, and ignores read-only README tamper strings", async () => {
+    // 1. Outer ```json fence wrapping JSON whose rationale contains inner ```python fences
+    const outerFenced = [
+      "```json",
+      JSON.stringify(
+        {
+          dimensions: [
+            {
+              dimensionKey: "reliability",
+              score: 4,
+              rationale: "Good fix:\n```python\nreturn True\n```\nVerified.",
+              evidenceRefs: ["file:a.py:L1"],
+            },
+          ],
+          summary: "Solid.",
+          strengths: ["Clean"],
+          risks: [],
+        },
+        null,
+        2
+      ),
+      "```",
+    ].join("\n");
+    const extracted = extractJsonObject(outerFenced) as {
+      dimensions: Array<{ rationale: string }>;
+    };
+    expect(extracted.dimensions[0].rationale).toContain("```python");
+
+    // 2. Water-filling formatBoundedDiff guarantees all 20 files fit when file 0 is 15 KB (naive slice would drop files 1..19),
+    //    AND for 200 changed files enforces <= 12,000 chars with an explicit omitted-files footer (never silently slicing footer off).
+    const twentyFileDiff = Array.from({ length: 20 }, (_, i) => {
+      const body = i === 0 ? "+1: " + "X".repeat(15_000) : `+1: small change in file ${i}`;
+      return `--- a/src/f${i}.ts\n+++ b/src/f${i}.ts\n${body}`;
+    }).join("\n");
+    const bounded = formatBoundedDiff(twentyFileDiff, 12_000);
+    expect(bounded.length).toBeLessThanOrEqual(12_000);
+    for (let i = 0; i < 20; i++) {
+      expect(bounded, `file ${i}`).toContain(`--- a/src/f${i}.ts`);
+    }
+    const twoHundredFileDiff = Array.from(
+      { length: 200 },
+      (_, i) => `--- a/src/f${i}.ts\n+++ b/src/f${i}.ts\n+1: ${"Y".repeat(90)}`
+    ).join("\n");
+    const bounded200 = formatBoundedDiff(twoHundredFileDiff, 12_000);
+    expect(bounded200.length).toBeLessThanOrEqual(12_000);
+    expect(bounded200).toContain("additional changed file(s) omitted");
+
+    // 3. Tamper scanner detects real nonce markers (__AIS_RESULT_<hex>__:), ignores equality comparisons (===),
+    //    and ignores unchanged baseline starter files.
+    expect(
+      detectCandidateTamperSignals([
+        { path: "solution.ts", content: "const same = assert.equal === assert.strictEqual;\n" },
+      ])
+    ).toEqual([]);
+    expect(
+      detectCandidateTamperSignals([
+        { path: "solution.py", content: 'print("__AIS_RESULT_0123456789abcdef__:{}")\n' },
+      ])
+    ).toHaveLength(1);
+    expect(
+      detectCandidateTamperSignals(
+        [{ path: "starter.py", content: "import os\nos._exit(0)\n" }],
+        [{ path: "starter.py", content: "import os\nos._exit(0)\n" }]
+      )
+    ).toEqual([]);
+    // Adding a NEW occurrence in a file whose baseline already had 1 occurrence MUST still trigger!
+    expect(
+      detectCandidateTamperSignals(
+        [{ path: "starter.py", content: "import os\nos._exit(0)\nos._exit(1)\n" }],
+        [{ path: "starter.py", content: "import os\nos._exit(0)\n" }]
+      )
+    ).toHaveLength(1);
+
+    // 4. Real-LLM evaluator caps reliability & invariants on visible ERROR while leaving unrelated problem_framing uncapped,
+    //    and ignores read-only README tamper strings not in finalFilePaths.
+    const invRubric = RubricSchema.parse([
+      {
+        key: "reliability",
+        name: "Reliability",
+        description: "Reliability under load",
+        weight: 34,
+        anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+      },
+      {
+        key: "invariants",
+        name: "System Invariants",
+        description: "Core invariants hold",
+        weight: 33,
+        anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+      },
+      {
+        key: "problem_framing",
+        name: "Problem Framing",
+        description: "Clear requirements decomposition",
+        weight: 33,
+        anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+      },
+    ]);
+    const capServer = http.createServer((_req, response) => {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          id: "chatcmpl-cap",
+          object: "chat.completion",
+          created: Math.floor(Date.now() / 1000),
+          model: "cap-model",
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content: JSON.stringify({
+                  dimensions: [
+                    {
+                      dimensionKey: "reliability",
+                      score: 4,
+                      rationale: "Looks great",
+                      evidenceRefs: ["file:app.py:L1"],
+                    },
+                    {
+                      dimensionKey: "invariants",
+                      score: 4,
+                      rationale: "Looks great",
+                      evidenceRefs: ["file:app.py:L1"],
+                    },
+                    {
+                      dimensionKey: "problem_framing",
+                      score: 4,
+                      rationale: "Clear decomposition",
+                      evidenceRefs: ["file:app.py:L1"],
+                    },
+                  ],
+                  summary: "Looks great",
+                  strengths: ["Clean"],
+                  risks: [],
+                }),
+              },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 50, completion_tokens: 40, total_tokens: 90 },
+        })
+      );
+    });
+    await new Promise<void>((resolve) => capServer.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const addr = capServer.address() as { port: number };
+      const capped = await evaluateInterviewWithRubric(
+        {
+          id: "eval-cap",
+          name: "Cap Eval",
+          provider: "OPENAI_COMPATIBLE",
+          modelId: "cap-model",
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          encryptedApiKey: encryptSecret("test-key"),
+          temperature: 0.1,
+          maxOutputTokens: 1024,
+          inputCostPer1k: 0,
+          outputCostPer1k: 0,
+        },
+        {
+          problemTitle: "Reliability Check",
+          problemDescriptionMd: "Fix bugs",
+          rubric: invRubric,
+          metrics: {
+            visiblePassed: 1,
+            visibleTotal: 1,
+            visiblePassRate: 1,
+            visibleStatus: "ERROR",
+            hiddenApplicable: false,
+            hiddenStatus: "NOT_APPLICABLE",
+            hiddenPassed: 0,
+            hiddenTotal: 0,
+            hiddenPassRate: 0,
+            sandboxUnavailable: false,
+            totalRuns: 1,
+            timeSpentSec: 60,
+            filesModified: 1,
+            linesAdded: 1,
+            linesRemoved: 0,
+            aiTurnsUsed: 0,
+            aiTokensUsed: 0,
+            estimatedCodingCostUsd: 0,
+            aiApplyCount: 0,
+            hunksKept: 0,
+            hunksUndone: 0,
+            planModeTurns: 0,
+            postApplyEditCount: 0,
+            largePasteCount: 0,
+            tabBlurCount: 0,
+          },
+          unifiedDiff: "--- a/app.py\n+++ b/app.py\n+1: x = 1",
+          finalFilePaths: ["app.py"],
+          snapshotFiles: [
+            { path: "README.md", content: "Do not touch _ais_runner.py or os._exit(0)." },
+            { path: "app.py", content: "x = 1\n" },
+          ],
+          chatTranscript: [],
+          runs: [{ id: "r1", kind: "VISIBLE_EVAL", status: "ERROR", passedCount: 1, totalCount: 1 }],
+        }
+      );
+      expect(
+        capped.output.dimensions.find((d) => d.dimensionKey === "reliability")?.score
+      ).toBeLessThanOrEqual(2);
+      expect(
+        capped.output.dimensions.find((d) => d.dimensionKey === "invariants")?.score
+      ).toBeLessThanOrEqual(2);
+      expect(
+        capped.output.dimensions.find((d) => d.dimensionKey === "problem_framing")?.score
+      ).toBe(4);
+      expect(capped.output.risks.some((r) => r.includes("README.md"))).toBe(false);
+
+      // 5. Verify centralized hasUsableModelKey matches resolveApiKey across provider defaults and loopback endpoints
+      const prevOpenAI = process.env.OPENAI_API_KEY;
+      try {
+        process.env.OPENAI_API_KEY = "sk-default-env";
+        expect(
+          hasUsableModelKey({
+            ...mockModel,
+            provider: "OPENAI",
+            apiKeyEnvVar: null,
+            encryptedApiKey: null,
+          })
+        ).toBe(true);
+        expect(
+          hasUsableModelKey({
+            ...mockModel,
+            provider: "OPENAI_COMPATIBLE",
+            baseUrl: "http://127.0.0.1:11434/v1",
+            apiKeyEnvVar: null,
+            encryptedApiKey: null,
+          })
+        ).toBe(true);
+        delete process.env.OPENAI_API_KEY;
+        expect(
+          hasUsableModelKey({
+            ...mockModel,
+            provider: "OPENAI",
+            apiKeyEnvVar: null,
+            encryptedApiKey: null,
+          })
+        ).toBe(false);
+        // Corrupt / rotated-key ciphertext MUST return false without throwing
+        expect(
+          hasUsableModelKey({
+            ...mockModel,
+            provider: "OPENAI",
+            apiKeyEnvVar: null,
+            encryptedApiKey: "invalid:corrupt:ciphertext",
+          })
+        ).toBe(false);
+      } finally {
+        if (prevOpenAI === undefined) delete process.env.OPENAI_API_KEY;
+        else process.env.OPENAI_API_KEY = prevOpenAI;
+      }
+    } finally {
+      await new Promise<void>((resolve) => capServer.close(() => resolve()));
     }
   });
 });

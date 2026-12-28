@@ -213,5 +213,19 @@ describe("apps/web — Admin problem export/import round-trip & validation", () 
     expect(repairCommit.status).toBe(200);
     expect(((await repairCommit.json()) as { action: string }).action).toBe("UPDATE");
     expect(problemUpdateMock).toHaveBeenCalledTimes(1);
+
+    // Misplaced Git-manifest top-level `hiddenTestPhases` in JSON import MUST be rejected with 400
+    const badPhaseImport = await importProblemPOST(
+      new Request("http://localhost/api/admin/problems/import?dryRun=1", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...validPkg,
+          hiddenTestPhases: { "tests/test_hid.py": "phase-2" },
+        }),
+      })
+    );
+    expect(badPhaseImport.status).toBe(400);
+    expect(((await badPhaseImport.json()) as { error: string }).error).toContain("hiddenTests[]");
   });
 });

@@ -14,7 +14,7 @@ exercises/<slug>/
 ├── interviewer-guide.md   # Optional interviewer playbook & Phase 2 triggers (never shown to candidates)
 ├── rubric.json            # Optional custom rubric (omit when using rubricRef from exercises/_rubrics/)
 ├── starter/               # Multi-file starter codebase with realistic bugs (Go exercises must include go.mod)
-├── reference-solution/    # Reference fix used strictly by exercises:validate (never exposed to candidates)
+├── reference-solution/    # Reference fix used by exercises:validate, E2E tests, and demo recording (never exposed to candidates)
 ├── tests/
 │   ├── visible/           # Candidate-runnable test suite (must FAIL on starter, PASS on reference-solution)
 │   └── hidden/            # Server-only post-submit evaluation tests (optional phaseId mapping via hiddenTestPhases)

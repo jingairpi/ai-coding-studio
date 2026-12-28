@@ -464,8 +464,6 @@ describe("packages/sandbox — Python runner", () => {
       expect(rr.testCases[0].error).toContain(msg);
     }
 
-    const nodeCollisionFiles = [{ path: "src/noop.ts", content: "export const x = 1;\n", readOnly: false }];
-
     // Python surrogate-pair vs astral code-point IDs stay collision-free via injective `ais-u:` encoding (static AND dynamic)
     const pyPairCollisionTests = [
       {
@@ -716,4 +714,154 @@ describe("packages/sandbox — Python runner", () => {
     expect(pyDynRerun.status).toBe("ERROR");
     expect(pyDynRerun.passedCount).toBe(0);
   }, 45_000);
+
+  it("counts runtime unittest.SkipTest raised by candidate code as a failure instead of dropping the test", async () => {
+    const res = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [
+        {
+          path: "sol.py",
+          content:
+            "import unittest\ndef ok(): return 1\ndef sneaky(): raise unittest.SkipTest('bypass')\n",
+          readOnly: false,
+        },
+      ],
+      testFiles: [
+        {
+          path: "tests/test_skip.py",
+          content: [
+            "import unittest",
+            "from sol import ok, sneaky",
+            "class T(unittest.TestCase):",
+            "    def test_one(self): self.assertEqual(ok(), 1)",
+            "    def test_two(self): self.assertEqual(sneaky(), 2)",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(res.status).toBe("FAILED");
+    expect(res.passedCount).toBe(1);
+    expect(res.totalCount).toBe(2);
+    expect(res.testCases.find((c) => c.name.includes("test_two"))?.passed).toBe(false);
+    expect(res.testCases.find((c) => c.name.includes("test_two"))?.error).toContain("Unexpected skipped test");
+
+    // SkipTest inside self.subTest() aggregates under parent test ID with a valid exact rerun ID
+    const subSkipTests = [
+      {
+        path: "tests/test_sub_skip.py",
+        content: [
+          "import unittest",
+          "class T(unittest.TestCase):",
+          "    def test_sub_skip(self):",
+          "        for i in (1, 2):",
+          "            with self.subTest(i=i):",
+          "                if i == 2:",
+          "                    raise unittest.SkipTest('subtest skip bypass')",
+          "                self.assertEqual(i, 1)",
+        ].join("\n"),
+        readOnly: true,
+      },
+    ];
+    const subSkipRes = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "sol.py", content: "x = 1\n", readOnly: false }],
+      testFiles: subSkipTests,
+    });
+    expect(subSkipRes.status).toBe("FAILED");
+    expect(subSkipRes.passedCount).toBe(0);
+    expect(subSkipRes.totalCount).toBe(1);
+    expect(subSkipRes.testCases).toHaveLength(1);
+    expect(subSkipRes.testCases[0].passed).toBe(false);
+    expect(subSkipRes.testCases[0].error).toContain("Unexpected skipped subtest");
+    expect(subSkipRes.testCases[0].name).not.toContain("(i=");
+
+    // Returned parent test ID must be directly rerunnable via exact testNameFilter
+    const subSkipRerun = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      testNameFilter: subSkipRes.testCases[0].name,
+      workspaceFiles: [{ path: "sol.py", content: "x = 1\n", readOnly: false }],
+      testFiles: subSkipTests,
+    });
+    expect(subSkipRerun.status).toBe("FAILED");
+    expect(subSkipRerun.totalCount).toBe(1);
+    expect(subSkipRerun.testCases[0].name).toBe(subSkipRes.testCases[0].name);
+
+    // SkipTest + tearDown exception must count ONCE (single failed case, not duplicated)
+    const skipPlusTeardown = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "sol.py", content: "x = 1\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/test_skip_td.py",
+          content: [
+            "import unittest",
+            "class T(unittest.TestCase):",
+            "    def tearDown(self): raise RuntimeError('cleanup boom')",
+            "    def test_skip_and_td(self): raise unittest.SkipTest('skip inside')",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(skipPlusTeardown.status).toBe("FAILED");
+    expect(skipPlusTeardown.totalCount).toBe(1);
+    expect(skipPlusTeardown.testCases).toHaveLength(1);
+    expect(skipPlusTeardown.testCases[0].error).toContain("Unexpected skipped test");
+    expect(skipPlusTeardown.testCases[0].error).toContain("cleanup boom");
+
+    // setUpClass skip (fixture-level _ErrorHolder) reports cleanly as ERROR/load error without un-rerunnable synthetic case ID
+    const classSkip = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "sol.py", content: "x = 1\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/test_cls_skip.py",
+          content: [
+            "import unittest",
+            "class T(unittest.TestCase):",
+            "    @classmethod",
+            "    def setUpClass(cls): raise RuntimeError('class fixture boom')",
+            "    def test_one(self): self.assertTrue(True)",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(classSkip.status).toBe("ERROR");
+    expect(classSkip.totalCount).toBe(0);
+    expect(classSkip.stderr).toContain("class fixture boom");
+
+    // Distinct parameterized TestCase instances sharing the same test.id() MUST both be counted (1/2, never collapsed to 0/1)
+    const paramSuite = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "sol.py", content: "x = 1\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/test_param_dup.py",
+          content: [
+            "import unittest",
+            "class ParamCase(unittest.TestCase):",
+            "    def __init__(self, expected):",
+            "        super().__init__('run_param')",
+            "        self.expected = expected",
+            "    def run_param(self): self.assertEqual(self.expected, 1)",
+            "def load_tests(loader, tests, pattern):",
+            "    return unittest.TestSuite([ParamCase(1), ParamCase(2)])",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(paramSuite.status).toBe("FAILED");
+    expect(paramSuite.passedCount).toBe(1);
+    expect(paramSuite.totalCount).toBe(2);
+    expect(paramSuite.testCases).toHaveLength(2);
+  });
 });

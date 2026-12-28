@@ -1,15 +1,17 @@
 import { z } from "zod";
 import {
   assertCandidateCanWritePath,
+  buildRevealedWorkspaceBaseline,
   getProtectedUnrevealedPhaseFiles,
   parseJsonWithSchema,
   ProblemSnapshotSchema,
 } from "@ais/shared";
-import { appendTimelineEvent } from "@/lib/event-bus";
+import { appendTimelineEventInTx, broadcastTimelineEvent } from "@/lib/event-bus";
 import { prisma } from "@/lib/prisma";
 import {
   checkAndEnforceTimeout,
   createWorkspaceSnapshot,
+  createWorkspaceSnapshotInTx,
   requireCandidateSession,
 } from "@/lib/session-service";
 
@@ -26,6 +28,18 @@ const SaveFileSchema = z.object({
   content: z.string().max(500_000),
   createSnapshot: z.boolean().optional(),
   createOnly: z.boolean().optional(),
+  source: z.enum(["MANUAL", "AI_APPLY", "AI_UNDO"]).optional(),
+  applyAttributions: z
+    .array(
+      z.object({
+        clientApplyId: z.string().min(1).max(64),
+        messageId: z.string().min(1).max(64),
+        linesInserted: z.number().int().min(0),
+        mode: z.enum(["REPLACE_FILE", "REPLACE_SELECTION"]).default("REPLACE_FILE"),
+      })
+    )
+    .max(100)
+    .optional(),
 });
 
 export async function PUT(req: Request) {
@@ -181,6 +195,7 @@ export async function PUT(req: Request) {
           reason: `Workspace editable content cannot exceed ${Math.round(effectiveTotalByteLimit / 1000)} KB.`,
         };
       }
+      const changed = !existingFile || existingFile.content !== body.content;
       const row = await tx.workspaceFile.upsert({
         where: { sessionId_path: { sessionId: latest.id, path: safePath } },
         update: { content: body.content },
@@ -191,7 +206,89 @@ export async function PUT(req: Request) {
           readOnly: false,
         },
       });
-      return { kind: "SAVED" as const, row };
+
+      // Atomically validate and persist queued AI_CODE_APPLIED attributions BEFORE FILE_SAVED
+      // so recovered manual edits stay chronologically ordered after AI_CODE_APPLIED for
+      // postApplyEditCount, and invalid/non-ASSISTANT message references roll back cleanly.
+      const applyEvts: Array<Awaited<ReturnType<typeof appendTimelineEventInTx>>> = [];
+      let applySnapshotEvt: Awaited<ReturnType<typeof createWorkspaceSnapshotInTx>> | null = null;
+      if (body.applyAttributions && body.applyAttributions.length > 0) {
+        const priorApplyRows = await tx.timelineEvent.findMany({
+          where: { sessionId: latest.id, type: "AI_CODE_APPLIED" },
+          select: { payloadJson: true },
+        });
+        const recordedIds = new Set<string>();
+        for (const r of priorApplyRows) {
+          try {
+            const p = JSON.parse(r.payloadJson || "{}") as { clientApplyId?: unknown };
+            if (typeof p.clientApplyId === "string" && p.clientApplyId) {
+              recordedIds.add(p.clientApplyId);
+            }
+          } catch {
+            // ignore
+          }
+        }
+        for (const attr of body.applyAttributions) {
+          if (recordedIds.has(attr.clientApplyId)) continue;
+          const updatedMsg = await tx.aiMessage.updateMany({
+            where: { id: attr.messageId, sessionId: latest.id, role: "ASSISTANT" },
+            data: { appliedCount: { increment: 1 } },
+          });
+          if (updatedMsg.count === 0) {
+            throw new Error(`Invalid AI assistant message attribution reference: ${attr.messageId}`);
+          }
+          recordedIds.add(attr.clientApplyId);
+          const applyEvt = await appendTimelineEventInTx(tx, {
+            sessionId: latest.id,
+            type: "AI_CODE_APPLIED",
+            actorRole: "CANDIDATE",
+            visibility: "INTERVIEWER_ONLY",
+            payload: {
+              clientApplyId: attr.clientApplyId,
+              messageId: attr.messageId,
+              filePath: safePath,
+              linesInserted: attr.linesInserted,
+              mode: attr.mode,
+            },
+          });
+          applyEvts.push(applyEvt);
+        }
+        if (applyEvts.length > 0) {
+          const postSaveFiles = allCurrentFiles.some((f) => f.path === safePath)
+            ? allCurrentFiles.map((f) =>
+                f.path === safePath ? { ...f, content: body.content } : f
+              )
+            : [...allCurrentFiles, { path: safePath, content: body.content, readOnly: false }];
+          const snapshotBaseline = buildRevealedWorkspaceBaseline(
+            problemSnapshot.starterFiles,
+            problemSnapshot.hiddenPhases ?? [],
+            Array.from(freshRevealedIds)
+          );
+          applySnapshotEvt = await createWorkspaceSnapshotInTx(
+            tx,
+            latest.id,
+            "AI_APPLY",
+            snapshotBaseline,
+            postSaveFiles
+          );
+        }
+      }
+
+      const evt = changed
+        ? await appendTimelineEventInTx(tx, {
+            sessionId: latest.id,
+            type: "FILE_SAVED",
+            actorRole: "CANDIDATE",
+            visibility: "INTERVIEWER_ONLY",
+            payload: {
+              path: safePath,
+              bytes: body.content.length,
+              ...(body.source ? { source: body.source } : {}),
+            },
+          })
+        : null;
+
+      return { kind: "SAVED" as const, row, evt, applyEvts, applySnapshotEvt };
     });
 
     if (saved.kind === "NOT_ACTIVE") {
@@ -216,15 +313,17 @@ export async function PUT(req: Request) {
       return Response.json({ error: saved.reason }, { status: 413 });
     }
 
-    await appendTimelineEvent({
-      sessionId: latest.id,
-      type: "FILE_SAVED",
-      actorRole: "CANDIDATE",
-      visibility: "INTERVIEWER_ONLY",
-      payload: { path: safePath, bytes: body.content.length },
-    });
+    for (const applyEvt of saved.applyEvts) {
+      broadcastTimelineEvent(applyEvt);
+    }
+    if (saved.applySnapshotEvt) {
+      broadcastTimelineEvent(saved.applySnapshotEvt);
+    }
+    if (saved.evt) {
+      broadcastTimelineEvent(saved.evt);
+    }
 
-    if (body.createSnapshot) {
+    if (!saved.applySnapshotEvt && body.createSnapshot) {
       await createWorkspaceSnapshot(latest.id, "PERIODIC");
     }
 

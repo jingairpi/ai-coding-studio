@@ -8,14 +8,14 @@ description: Perform an offline evidence-backed engineering evaluation on an exp
 Input: an exported session packet (`interview-<id>.json`, `interview-<id>.md`, or `interview-<id>-viewer.html`).
 
 ## Review Order
-1. Read problem metadata, frozen rubric dimensions, and deterministic test results (`visible` and `hidden` runs).
-2. Inspect final workspace files and code diffs against starter templates.
+1. Read problem metadata, frozen rubric dimensions, and deterministic test results (`visible`, `visible_eval`, and `hidden_eval` runs, noting evaluation attempt epochs and single-test filters).
+2. Inspect final submitted workspace files and evaluate code clarity, modularity, and edge-case handling.
 3. Read the complete AI collaboration transcript, paying close attention to:
    - Whether the candidate framed context cleanly or dumped vague prompts.
-   - Whether they used Plan Mode before editing.
+   - Whether they used Plan Mode (`planMode=true`) before editing.
    - How many AI diff hunks were kept vs. undone (`hunksKept` / `hunksUndone`) and whether they caught AI mistakes.
    - Iterative test verification discipline (including targeted single-test debugging).
-4. Review interviewer timestamped notes and audit timeline events.
+4. Review interviewer timestamped notes and any surfaced integrity warnings or risks.
 
 ## Output Format
 Produce a concise, evidence-grounded Markdown review citing exact file paths, run IDs, and chat message IDs:

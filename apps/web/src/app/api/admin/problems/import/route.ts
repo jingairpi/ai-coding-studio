@@ -40,6 +40,16 @@ export async function POST(req: Request) {
     );
     delete candidatePayload.dryRun;
 
+    if (Object.prototype.hasOwnProperty.call(candidatePayload, "hiddenTestPhases")) {
+      return Response.json(
+        {
+          error:
+            "Top-level `hiddenTestPhases` is only used in Git folder manifests (exercise.json). In JSON ExercisePackage imports, set `phaseId` directly on each matching entry in `hiddenTests[]`.",
+        },
+        { status: 400 }
+      );
+    }
+
     if (candidatePayload.rubric && body.rubricRef) {
       return Response.json(
         { error: "Specify either rubric or rubricRef, not both." },

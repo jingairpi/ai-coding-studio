@@ -1,8 +1,11 @@
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import { sanitizeTestNameFilter, sanitizeWorkspacePath, type Language } from "@ais/shared";
 import {
   executeInK8sPod,
@@ -43,12 +46,102 @@ const MAX_OUTPUT_BYTES = 65_536;
 const DEFAULT_TIMEOUT_MS = 12_000;
 const DEFAULT_GO_TIMEOUT_MS = 30_000;
 
+const DOCKER_INFRA_STDERR_RE =
+  /(?:^|\n)\s*(?:docker:|Unable to find image|Cannot connect to the Docker daemon|Error response from daemon|OCI runtime|permission denied|exec format error|executable file not found|no such file or directory|unknown flag|invalid reference|spawn\s+docker\b|sh:\s.*not found)/i;
+
+export interface DockerContainerInspectState {
+  startedAt: string;
+  stateError: string;
+  exitCode: number;
+}
+
 /**
- * Docker CLI returns 125 (daemon/run error), 126 (cannot invoke container command),
- * or 127 (command not found in image) on infrastructure failures rather than test failures.
+ * Classifies Docker exit codes 125–127 as platform infrastructure errors (UNAVAILABLE)
+ * using daemon-authoritative container state (`docker inspect`) whenever available so
+ * candidate code can never spoof an outage via exit codes or stderr, and daemon/OCI
+ * start failures are never graded as candidate failures:
+ * - When `inspectState` is provided:
+ *   - `null` (inspect failed / container never created / daemon unreachable) -> UNAVAILABLE.
+ *   - non-empty `stateError` or zero `startedAt` (`0001-01-01...`) -> UNAVAILABLE (never started).
+ *   - non-zero `startedAt` and empty `stateError` -> container executed candidate code (ERROR).
+ * - When `inspectState` is omitted (fallback helper): matches when stderr is omitted or
+ *   carries a Docker/runtime stderr signature.
  */
-export function isDockerInfraFailure(exitCode: number): boolean {
-  return exitCode === 125 || exitCode === 126 || exitCode === 127;
+export function classifyDockerExitFromInspect(
+  exitCode: number,
+  inspectState: DockerContainerInspectState | null
+): boolean {
+  if (exitCode !== 125 && exitCode !== 126 && exitCode !== 127) return false;
+  if (inspectState === null) return true;
+  if (inspectState.stateError.trim().length > 0) return true;
+  if (!inspectState.startedAt || inspectState.startedAt.startsWith("0001-01-01")) return true;
+  return false;
+}
+
+export function isDockerInfraFailure(
+  exitCode: number,
+  stderr?: string,
+  options?: { inspectState?: DockerContainerInspectState | null }
+): boolean {
+  if (exitCode !== 125 && exitCode !== 126 && exitCode !== 127) return false;
+  if (options && "inspectState" in options) {
+    return classifyDockerExitFromInspect(exitCode, options.inspectState ?? null);
+  }
+  if (stderr === undefined) return true;
+  return DOCKER_INFRA_STDERR_RE.test(stderr);
+}
+
+async function inspectDockerContainerStateAsync(
+  containerName: string
+): Promise<DockerContainerInspectState | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      "docker",
+      [
+        "inspect",
+        "--format",
+        "{{.State.StartedAt}}\t{{.State.Error}}\t{{.State.ExitCode}}",
+        containerName,
+      ],
+      { encoding: "utf8", timeout: 5000 }
+    );
+    if (!stdout) return null;
+    const line = stdout.trim().split(/\r?\n/)[0] ?? "";
+    const parts = line.split("\t");
+    if (parts.length < 3) return null;
+    return {
+      startedAt: parts[0].trim(),
+      stateError: parts[1].trim(),
+      exitCode: Number(parts[2].trim()) || 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function removeDockerContainerAsync(
+  containerName: string,
+  runner: (cmd: string, args: string[], opts: { timeout: number }) => Promise<unknown> = (
+    cmd,
+    args,
+    opts
+  ) => execFileAsync(cmd, args, opts)
+): Promise<boolean> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await runner("docker", ["rm", "-f", containerName], { timeout: 5000 });
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/No such container/i.test(msg)) return true;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 200));
+      } else {
+        console.warn(`[sandbox] Failed to remove Docker container "${containerName}": ${msg}`);
+      }
+    }
+  }
+  return false;
 }
 
 export function resolveDefaultSandboxTimeoutMs(language: Language): number {
@@ -60,14 +153,40 @@ function commandExists(cmd: string): boolean {
   return res.status === 0;
 }
 
-function isDockerAvailableForImage(image: string): boolean {
-  const info = spawnSync("docker", ["info"], { stdio: "ignore", timeout: 2500 });
-  if (info.status !== 0) return false;
-  const img = spawnSync("docker", ["image", "inspect", image], {
-    stdio: "ignore",
-    timeout: 2500,
-  });
-  return img.status === 0;
+const DOCKER_IMAGE_CACHE_TTL_MS = 30_000;
+const dockerImageAvailableCache = new Map<string, number>();
+
+export function invalidateDockerImageCache(image?: string): void {
+  if (image === undefined) {
+    dockerImageAvailableCache.clear();
+  } else {
+    dockerImageAvailableCache.delete(image);
+  }
+}
+
+export function isDockerImageCached(image: string): boolean {
+  const cachedUntil = dockerImageAvailableCache.get(image);
+  return cachedUntil !== undefined && Date.now() < cachedUntil;
+}
+
+export function markDockerImageCachedForTest(image: string, ttlMs = DOCKER_IMAGE_CACHE_TTL_MS): void {
+  dockerImageAvailableCache.set(image, Date.now() + ttlMs);
+}
+
+async function isDockerAvailableForImageAsync(image: string): Promise<boolean> {
+  const cachedUntil = dockerImageAvailableCache.get(image);
+  if (cachedUntil !== undefined && Date.now() < cachedUntil) {
+    return true;
+  }
+  // `docker image inspect` verifies both Docker daemon reachability and local image presence asynchronously.
+  try {
+    await execFileAsync("docker", ["image", "inspect", image], { timeout: 5000 });
+    dockerImageAvailableCache.set(image, Date.now() + DOCKER_IMAGE_CACHE_TTL_MS);
+    return true;
+  } catch {
+    dockerImageAvailableCache.delete(image);
+    return false;
+  }
 }
 
 function getNodeMajorVersion(): number {
@@ -206,10 +325,10 @@ function isStrictIsolationRequired(requested?: SandboxModeOption): boolean {
   return false;
 }
 
-function resolveMode(
+async function resolveMode(
   language: Language,
   requested?: SandboxModeOption
-): { mode: ResolvedSandboxMode; unavailableReason?: string } {
+): Promise<{ mode: ResolvedSandboxMode; unavailableReason?: string }> {
   const option: SandboxModeOption =
     requested ?? ((process.env.SANDBOX_MODE as SandboxModeOption | undefined) || "auto");
   const strictRequired = isStrictIsolationRequired(option);
@@ -235,7 +354,7 @@ function resolveMode(
     return { mode: "K8S_POD" };
   }
   const image = resolveSandboxImage(language);
-  const dockerReady = isDockerAvailableForImage(image);
+  const dockerReady = await isDockerAvailableForImageAsync(image);
   if (dockerReady) return { mode: "DOCKER" };
   if (strictRequired) {
     return {
@@ -271,7 +390,7 @@ export async function executeInSandbox(
   const startedAt = Date.now();
   const timeoutMs = request.timeoutMs ?? resolveDefaultSandboxTimeoutMs(request.language);
   const safeFilter = sanitizeTestNameFilter(request.testNameFilter);
-  const resolved = resolveMode(request.language, request.mode);
+  const resolved = await resolveMode(request.language, request.mode);
   const sandboxMode = resolved.mode;
 
   if (resolved.unavailableReason) {
@@ -355,6 +474,7 @@ export async function executeInSandbox(
   }
 
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "ais-sandbox-"));
+  let dockerContainerToClean: string | null = null;
 
   try {
     await fs.mkdir(path.join(workDir, ".tmp"), { recursive: true });
@@ -388,7 +508,8 @@ export async function executeInSandbox(
 
     let command: string;
     let args: string[];
-    const dockerContainerName = sandboxMode === "DOCKER" ? `ais-run-${runNonce}` : null;
+    const dockerContainerName =
+      sandboxMode === "DOCKER" ? `ais-run-${crypto.randomBytes(6).toString("hex")}` : null;
 
     if (sandboxMode === "DOCKER") {
       const image = resolveSandboxImage(request.language);
@@ -417,10 +538,12 @@ export async function executeInSandbox(
       const dockerCpus = isGo ? "2" : "0.5";
       const dockerPids = isGo ? "128" : "64";
 
+      dockerContainerToClean = dockerContainerName;
       command = "docker";
       args = [
         "run",
-        "--rm",
+        "--label",
+        "ais.managed=true",
         "--name",
         dockerContainerName!,
         ...uidGidFlags,
@@ -567,20 +690,30 @@ export async function executeInSandbox(
       };
     }
 
-    if (sandboxMode === "DOCKER" && isDockerInfraFailure(runResult.exitCode)) {
-      return {
-        status: "UNAVAILABLE",
-        sandboxMode,
-        passedCount: 0,
-        totalCount: 0,
-        exitCode: runResult.exitCode,
-        durationMs,
-        stdout: displayStdout,
-        stderr:
-          displayStderr ||
-          `Docker container infrastructure failure (exit code ${runResult.exitCode}).`,
-        testCases: [],
-      };
+    if (
+      sandboxMode === "DOCKER" &&
+      (runResult.exitCode === 125 || runResult.exitCode === 126 || runResult.exitCode === 127)
+    ) {
+      const inspectState = dockerContainerName
+        ? await inspectDockerContainerStateAsync(dockerContainerName)
+        : null;
+      if (isDockerInfraFailure(runResult.exitCode, runResult.stderr, { inspectState })) {
+        invalidateDockerImageCache(resolveSandboxImage(request.language));
+        return {
+          status: "UNAVAILABLE",
+          sandboxMode,
+          passedCount: 0,
+          totalCount: 0,
+          exitCode: runResult.exitCode,
+          durationMs,
+          stdout: displayStdout,
+          stderr:
+            displayStderr ||
+            inspectState?.stateError ||
+            `Docker container infrastructure failure (exit code ${runResult.exitCode}).`,
+          testCases: [],
+        };
+      }
     }
 
     return finalizeSandboxResult({
@@ -598,6 +731,9 @@ export async function executeInSandbox(
       formatOutput: preserveHeadAndTailOutput,
     });
   } finally {
+    if (dockerContainerToClean) {
+      await removeDockerContainerAsync(dockerContainerToClean);
+    }
     await fs.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
   }
 }

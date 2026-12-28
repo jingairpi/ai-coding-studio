@@ -5,7 +5,11 @@ import {
   type CodeFile,
 } from "@ais/shared";
 import { executeInSandbox } from "@ais/sandbox";
-import { appendTimelineEvent } from "@/lib/event-bus";
+import {
+  appendTimelineEvent,
+  appendTimelineEventInTx,
+  broadcastTimelineEvent,
+} from "@/lib/event-bus";
 import { prisma } from "@/lib/prisma";
 import {
   checkAndEnforceTimeout,
@@ -61,14 +65,30 @@ export async function POST(req: Request) {
   }
 
   const problemSnapshot = parseJsonWithSchema(latest.problemSnapshotJson, ProblemSnapshotSchema);
-  const files = await prisma.workspaceFile.findMany({ where: { sessionId: latest.id } });
-  const workspaceFiles: CodeFile[] = files.map((f) => ({
-    path: f.path,
-    content: f.content,
-    readOnly: f.readOnly,
-  }));
+  // Read files and revealedPhaseIds together in one Serializable transaction so an intervening
+  // phase reveal cannot add files to the RUN snapshot baseline without matching workspaceFiles.
+  const { workspaceFiles, revealedPhaseIds } = await prisma.$transaction(
+    async (tx) => {
+      const [sessRow, files] = await Promise.all([
+        tx.interviewSession.findUnique({
+          where: { id: latest.id },
+          select: { revealedPhaseIdsJson: true },
+        }),
+        tx.workspaceFile.findMany({ where: { sessionId: latest.id } }),
+      ]);
+      return {
+        workspaceFiles: files.map((f) => ({
+          path: f.path,
+          content: f.content,
+          readOnly: f.readOnly,
+        })) as CodeFile[],
+        revealedPhaseIds: JSON.parse(sessRow?.revealedPhaseIdsJson || "[]") as string[],
+      };
+    },
+    { isolationLevel: "Serializable" }
+  );
 
-  await createWorkspaceSnapshot(latest.id, "RUN", workspaceFiles);
+  await createWorkspaceSnapshot(latest.id, "RUN", workspaceFiles, revealedPhaseIds);
   await appendTimelineEvent({
     sessionId: latest.id,
     type: "RUN_STARTED",
@@ -89,39 +109,46 @@ export async function POST(req: Request) {
     testNameFilter,
   });
 
-  const evt = await appendTimelineEvent({
-    sessionId: latest.id,
-    type: "RUN_COMPLETED",
-    actorRole: "CANDIDATE",
-    visibility: "INTERVIEWER_ONLY",
-    payload: {
-      kind: "VISIBLE",
-      status: result.status,
-      passedCount: result.passedCount,
-      totalCount: result.totalCount,
-      durationMs: result.durationMs,
-      sandboxMode: result.sandboxMode,
-      ...(testNameFilter ? { testNameFilter } : {}),
-    },
+  const { evt, runRecord } = await prisma.$transaction(async (tx) => {
+    const completedEvt = await appendTimelineEventInTx(tx, {
+      sessionId: latest.id,
+      type: "RUN_COMPLETED",
+      actorRole: "CANDIDATE",
+      visibility: "INTERVIEWER_ONLY",
+      payload: {
+        kind: "VISIBLE",
+        status: result.status,
+        passedCount: result.passedCount,
+        totalCount: result.totalCount,
+        durationMs: result.durationMs,
+        sandboxMode: result.sandboxMode,
+        ...(testNameFilter ? { testNameFilter } : {}),
+      },
+    });
+
+    const createdRun = await tx.executionRun.create({
+      data: {
+        sessionId: latest.id,
+        seq: completedEvt.seq,
+        kind: "VISIBLE",
+        language: problemSnapshot.language,
+        sandboxMode: result.sandboxMode,
+        status: result.status,
+        passedCount: result.passedCount,
+        totalCount: result.totalCount,
+        exitCode: result.exitCode,
+        durationMs: result.durationMs,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        testNameFilter: testNameFilter ?? null,
+        testCasesJson: JSON.stringify(result.testCases),
+      },
+    });
+
+    return { evt: completedEvt, runRecord: createdRun };
   });
 
-  const runRecord = await prisma.executionRun.create({
-    data: {
-      sessionId: latest.id,
-      seq: evt.seq,
-      kind: "VISIBLE",
-      language: problemSnapshot.language,
-      sandboxMode: result.sandboxMode,
-      status: result.status,
-      passedCount: result.passedCount,
-      totalCount: result.totalCount,
-      exitCode: result.exitCode,
-      durationMs: result.durationMs,
-      stdout: result.stdout,
-      stderr: result.stderr,
-      testCasesJson: JSON.stringify(result.testCases),
-    },
-  });
+  broadcastTimelineEvent(evt);
 
   return Response.json({
     run: {

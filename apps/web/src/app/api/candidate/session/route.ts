@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/prisma";
 import {
   checkAndEnforceTimeout,
+  loadLegacyRunFilterBySeq,
   requireCandidateSession,
   toCandidateSessionDTO,
 } from "@/lib/session-service";
@@ -27,7 +28,8 @@ export async function GET() {
         where: { sessionId: s.id, kind: "VISIBLE" },
         orderBy: { seq: "desc" },
       });
-      return { s, files, aiMessages, visibleRuns };
+      const legacyRunFilterBySeq = await loadLegacyRunFilterBySeq(tx, s.id, visibleRuns);
+      return { s, files, aiMessages, visibleRuns, legacyRunFilterBySeq };
     },
     { isolationLevel: "Serializable" }
   );
@@ -38,7 +40,8 @@ export async function GET() {
       hydrated.s,
       hydrated.files,
       hydrated.aiMessages,
-      hydrated.visibleRuns
+      hydrated.visibleRuns,
+      hydrated.legacyRunFilterBySeq
     ),
   });
 }

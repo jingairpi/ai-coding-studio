@@ -10,6 +10,7 @@ import {
 } from "@ais/shared";
 import { z } from "zod";
 import { prisma } from "./prisma.ts";
+import { extractLegacyRunFilterBySeq } from "./session-service.ts";
 
 function escapeHtml(str: string): string {
   return str
@@ -87,10 +88,19 @@ export async function buildSessionExportPacket(
         aiRisks: JSON.parse(currentEval.aiRisksJson || "[]") as string[],
         openQuestionsForDebrief: JSON.parse(currentEval.openQuestionsJson || "[]") as string[],
         interviewerSummary: currentEval.interviewerSummary,
-        metrics:
-          currentEval.status === "COMPLETED"
-            ? parseJsonWithSchema(currentEval.deterministicMetricsJson, DeterministicMetricsSchema)
-            : null,
+        metrics: (() => {
+          if (!currentEval.deterministicMetricsJson || currentEval.deterministicMetricsJson === "{}") {
+            return null;
+          }
+          try {
+            return parseJsonWithSchema(
+              currentEval.deterministicMetricsJson,
+              DeterministicMetricsSchema
+            );
+          } catch {
+            return null;
+          }
+        })(),
         aiDimensions:
           currentEval.status === "COMPLETED"
             ? parseJsonWithSchema(currentEval.aiDimensionScoresJson, z.array(AiDimensionScoreSchema))
@@ -104,11 +114,14 @@ export async function buildSessionExportPacket(
       }
     : null;
 
+  const legacyRunFilterBySeq = extractLegacyRunFilterBySeq(session.timeline);
+
   return {
     exportedAt: new Date().toISOString(),
     session: {
       id: session.id,
       status: session.status,
+      evaluationEpoch: session.evaluationEpoch,
       candidateName: session.candidateName,
       candidateEmail: session.candidateEmail,
       interviewer: session.interviewer,
@@ -140,11 +153,13 @@ export async function buildSessionExportPacket(
       })),
     runs: session.runs.map((r) => ({
       id: r.id,
+      evaluationEpoch: r.evaluationEpoch,
       kind: r.kind,
       status: r.status,
       passedCount: r.passedCount,
       totalCount: r.totalCount,
       durationMs: r.durationMs,
+      testNameFilter: r.testNameFilter ?? legacyRunFilterBySeq.get(r.seq) ?? null,
       createdAt: r.createdAt.toISOString(),
     })),
     aiTranscript: session.aiMessages.map((m) => ({
@@ -220,6 +235,13 @@ export function formatPacketAsMarkdown(packet: SessionExportPacket): string {
       );
     }
     lines.push("", `**AI Summary**: ${packet.evaluation.aiSummary}`, "");
+    if (packet.evaluation.aiRisks.length > 0) {
+      lines.push("### Risks & Integrity Warnings", "");
+      for (const risk of packet.evaluation.aiRisks) {
+        lines.push(`- ${risk}`);
+      }
+      lines.push("");
+    }
     if (packet.evaluation.interviewerSummary) {
       lines.push(`**Interviewer Summary**: ${packet.evaluation.interviewerSummary}`, "");
     }
@@ -274,16 +296,22 @@ export function formatPacketAsMarkdown(packet: SessionExportPacket): string {
 
   lines.push("## Execution Runs", "");
   for (const run of packet.runs) {
+    const scope = run.testNameFilter ? ` [filter: ${run.testNameFilter}]` : "";
+    const epochTag =
+      run.kind !== "VISIBLE" && typeof run.evaluationEpoch === "number"
+        ? ` [evaluation epoch #${run.evaluationEpoch}]`
+        : "";
     lines.push(
-      `- \`${run.id}\` [${run.kind}] **${run.status}** (${run.passedCount}/${run.totalCount}, ${run.durationMs}ms)`
+      `- \`${run.id}\` [${run.kind}]${epochTag}${scope} **${run.status}** (${run.passedCount}/${run.totalCount}, ${run.durationMs}ms)`
     );
   }
   lines.push("");
 
   lines.push("## AI Collaboration Transcript", "");
   for (const msg of packet.aiTranscript) {
+    const planTag = msg.planMode ? ", planMode=true" : "";
     lines.push(
-      `### ${msg.role} (\`${msg.id}\`, applied=${msg.appliedCount}, kept=${msg.hunksKept}, undone=${msg.hunksUndone})`
+      `### ${msg.role} (\`${msg.id}\`, applied=${msg.appliedCount}, kept=${msg.hunksKept}, undone=${msg.hunksUndone}${planTag})`
     );
     lines.push(msg.content, "");
   }
@@ -374,7 +402,8 @@ export function formatPacketAsHtml(packet: SessionExportPacket, brand: BrandConf
 
   const runsHtml = packet.runs
     .map(
-      (r) => `<tr><td><code>${escapeHtml(r.id)}</code></td><td>${escapeHtml(r.kind)}</td><td><b>${escapeHtml(r.status)}</b></td><td>${r.passedCount}/${r.totalCount}</td><td>${r.durationMs}ms</td></tr>`
+      (r) =>
+        `<tr><td><code>${escapeHtml(r.id)}</code></td><td>${escapeHtml(r.kind)}${r.kind !== "VISIBLE" && typeof r.evaluationEpoch === "number" ? ` <span class="meta">(epoch #${r.evaluationEpoch})</span>` : ""}</td><td>${r.testNameFilter ? `<code>${escapeHtml(r.testNameFilter)}</code>` : "Full suite"}</td><td><b>${escapeHtml(r.status)}</b></td><td>${r.passedCount}/${r.totalCount}</td><td>${r.durationMs}ms</td></tr>`
     )
     .join("");
 
@@ -468,13 +497,13 @@ export function formatPacketAsHtml(packet: SessionExportPacket, brand: BrandConf
     </div>
 
     <section id="tab-eval" class="panel active">
-      ${packet.evaluation ? `<div class="card"><h3>AI Summary</h3><p>${escapeHtml(packet.evaluation.aiSummary)}</p>${packet.evaluation.interviewerSummary ? `<h3>Interviewer Summary</h3><p>${escapeHtml(packet.evaluation.interviewerSummary)}</p>` : ""}${packet.evaluation.decisionRationale ? `<h3>Decision Rationale</h3><p>${escapeHtml(packet.evaluation.decisionRationale)}</p>` : ""}</div>` : ""}
+      ${packet.evaluation ? `<div class="card"><h3>AI Summary</h3><p>${escapeHtml(packet.evaluation.aiSummary)}</p>${packet.evaluation.aiRisks.length > 0 ? `<h3>Risks &amp; Integrity Warnings</h3><ul>${packet.evaluation.aiRisks.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul>` : ""}${packet.evaluation.interviewerSummary ? `<h3>Interviewer Summary</h3><p>${escapeHtml(packet.evaluation.interviewerSummary)}</p>` : ""}${packet.evaluation.decisionRationale ? `<h3>Decision Rationale</h3><p>${escapeHtml(packet.evaluation.decisionRationale)}</p>` : ""}</div>` : ""}
       ${debriefHtml}
       ${rubricRows}
     </section>
     <section id="tab-files" class="panel">${filesHtml}</section>
     <section id="tab-chat" class="panel">${chatHtml || '<div class="card">No AI messages recorded.</div>'}</section>
-    <section id="tab-runs" class="panel"><table><thead><tr><th>Run ID</th><th>Kind</th><th>Status</th><th>Passed</th><th>Duration</th></tr></thead><tbody>${runsHtml}</tbody></table></section>
+    <section id="tab-runs" class="panel"><table><thead><tr><th>Run ID</th><th>Kind</th><th>Scope</th><th>Status</th><th>Passed</th><th>Duration</th></tr></thead><tbody>${runsHtml}</tbody></table></section>
     <section id="tab-notes" class="panel">${notesHtml}</section>
   </main>
   <script>

@@ -3,18 +3,10 @@ import { appendTimelineEvent } from "@/lib/event-bus";
 import { prisma } from "@/lib/prisma";
 import {
   checkAndEnforceTimeout,
-  createWorkspaceSnapshot,
   requireCandidateSession,
 } from "@/lib/session-service";
 
 const CandidateEventSchema = z.discriminatedUnion("kind", [
-  z.object({
-    kind: z.literal("AI_CODE_APPLIED"),
-    messageId: z.string().min(1),
-    filePath: z.string().min(1).max(200),
-    linesInserted: z.number().int().min(0),
-    mode: z.enum(["REPLACE_FILE", "REPLACE_SELECTION"]).default("REPLACE_FILE"),
-  }),
   z.object({
     kind: z.literal("AI_HUNK_REVIEWED"),
     messageId: z.string().min(1),
@@ -40,35 +32,21 @@ export async function POST(req: Request) {
 
   try {
     const evt = CandidateEventSchema.parse(await req.json());
-    if (evt.kind === "AI_CODE_APPLIED") {
-      await prisma.aiMessage.updateMany({
-        where: { id: evt.messageId, sessionId: latest.id },
-        data: { appliedCount: { increment: 1 } },
-      });
-      await appendTimelineEvent({
-        sessionId: latest.id,
-        type: "AI_CODE_APPLIED",
-        actorRole: "CANDIDATE",
-        visibility: "INTERVIEWER_ONLY",
-        payload: {
-          messageId: evt.messageId,
-          filePath: evt.filePath,
-          linesInserted: evt.linesInserted,
-          mode: evt.mode,
-        },
-      });
-      await createWorkspaceSnapshot(latest.id, "AI_APPLY");
-      return Response.json({ ok: true });
-    }
 
     if (evt.kind === "AI_HUNK_REVIEWED") {
-      await prisma.aiMessage.updateMany({
-        where: { id: evt.messageId, sessionId: latest.id },
+      const updated = await prisma.aiMessage.updateMany({
+        where: { id: evt.messageId, sessionId: latest.id, role: "ASSISTANT" },
         data:
           evt.action === "KEEP"
             ? { hunksKept: { increment: evt.count } }
             : { hunksUndone: { increment: evt.count } },
       });
+      if (updated.count === 0) {
+        return Response.json(
+          { error: "Invalid AI assistant message reference" },
+          { status: 400 }
+        );
+      }
 
       if (evt.action === "UNDO") {
         // Silently inform Coding AI on the candidate's next prompt that hunks were reverted

@@ -4,7 +4,11 @@ import { sha256Hex } from "@ais/ai";
 import { getCandidateCookie, setCandidateCookie } from "@/lib/auth";
 import { appendTimelineEvent } from "@/lib/event-bus";
 import { ensureDbReady, prisma } from "@/lib/prisma";
-import { checkAndEnforceTimeout, toCandidateSessionDTO } from "@/lib/session-service";
+import {
+  checkAndEnforceTimeout,
+  loadLegacyRunFilterBySeq,
+  toCandidateSessionDTO,
+} from "@/lib/session-service";
 
 const JoinSchema = z.object({
   inviteToken: z.string().min(8),
@@ -89,7 +93,8 @@ export async function POST(req: Request) {
           where: { sessionId: s.id, kind: "VISIBLE" },
           orderBy: { seq: "desc" },
         });
-        return { s, files, aiMessages, visibleRuns };
+        const legacyRunFilterBySeq = await loadLegacyRunFilterBySeq(tx, s.id, visibleRuns);
+        return { s, files, aiMessages, visibleRuns, legacyRunFilterBySeq };
       },
       { isolationLevel: "Serializable" }
     );
@@ -102,7 +107,8 @@ export async function POST(req: Request) {
         hydrated.s,
         hydrated.files,
         hydrated.aiMessages,
-        hydrated.visibleRuns
+        hydrated.visibleRuns,
+        hydrated.legacyRunFilterBySeq
       ),
     });
   } catch (err) {

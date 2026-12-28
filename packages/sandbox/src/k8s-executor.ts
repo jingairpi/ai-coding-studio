@@ -490,11 +490,14 @@ export async function executeInK8sPod(params: {
 
     const startupDeadline = startedAt + startupTimeoutMs;
     let execDeadline: number | null = null;
+    let finalDeadlineCheckDone = false;
     let phase = "Pending";
     let podReason = "";
     let podMessage = "";
     let terminatedExitCode = 1;
     let terminatedReason = "";
+    let terminatedElapsedMs: number | null = null;
+    let terminatedTimestampsSubsecond = false;
     let infraError: string | null = null;
     let lastUnschedulableMsg: string | null = null;
     let consecutiveApiErrors = 0;
@@ -508,18 +511,35 @@ export async function executeInK8sPod(params: {
         break;
       }
       if (execDeadline !== null && now >= execDeadline) {
-        if (consecutiveApiErrors > 0) {
-          infraError =
-            "Kubernetes API failed while polling sandbox Pod before the execution deadline.";
+        if (finalDeadlineCheckDone) {
+          if (consecutiveApiErrors > 0) {
+            infraError =
+              "Kubernetes API failed while polling sandbox Pod before the execution deadline.";
+          }
+          break;
         }
-        break;
+        // Perform one final bounded status refresh at the deadline (even after a prior
+        // recoverable transient API error) so a container that completed within budget
+        // is not falsely timed out or marked UNAVAILABLE.
+        finalDeadlineCheckDone = true;
       }
 
-      const statusRes = await k8sRequest(
-        cfg,
-        "GET",
-        `/api/v1/namespaces/${nsEncoded}/pods/${encodeURIComponent(runName)}`
-      );
+      let statusRes: { status: number; body: string };
+      try {
+        statusRes = await k8sRequest(
+          cfg,
+          "GET",
+          `/api/v1/namespaces/${nsEncoded}/pods/${encodeURIComponent(runName)}`
+        );
+      } catch (pollErr) {
+        consecutiveApiErrors++;
+        if (consecutiveApiErrors >= 3 || now >= (execDeadline ?? startupDeadline)) {
+          infraError = `Kubernetes API network error while polling sandbox Pod: ${pollErr instanceof Error ? pollErr.message : String(pollErr)}`;
+          break;
+        }
+        await sleep(Math.min(200, Math.max(25, (execDeadline ?? startupDeadline) - Date.now())));
+        continue;
+      }
 
       if (statusRes.status === 404) {
         infraError = "Sandbox Pod disappeared or was externally deleted during execution (HTTP 404).";
@@ -546,7 +566,13 @@ export async function executeInK8sPod(params: {
             state?: {
               running?: { startedAt?: string };
               waiting?: { reason?: string; message?: string };
-              terminated?: { exitCode?: number; reason?: string; message?: string };
+              terminated?: {
+                exitCode?: number;
+                reason?: string;
+                message?: string;
+                startedAt?: string;
+                finishedAt?: string;
+              };
             };
           }>;
         };
@@ -574,14 +600,36 @@ export async function executeInK8sPod(params: {
         break;
       }
 
-      // Start execution timeout clock only once container actually begins Running
+      // Start execution timeout clock once container begins Running, anchoring to
+      // container running.startedAt (clamped to pod creation time for clock-skew safety)
+      // so delayed polling after transient errors never extends the execution budget.
       if (execDeadline === null && (phase === "Running" || Boolean(cState?.running))) {
-        execDeadline = Date.now() + params.timeoutMs;
+        const runningNow = Date.now();
+        const rawRunStart = cState?.running?.startedAt;
+        const parsedRunStart = rawRunStart ? Date.parse(rawRunStart) : NaN;
+        const hasSubsecRunStart = Boolean(rawRunStart && /\.\d+/.test(rawRunStart));
+        const effectiveStartMs = Number.isFinite(parsedRunStart)
+          ? Math.max(
+              startedAt,
+              Math.min(runningNow, parsedRunStart + (hasSubsecRunStart ? 0 : 999))
+            )
+          : runningNow;
+        execDeadline = effectiveStartMs + params.timeoutMs;
       }
 
       if (phase === "Succeeded" || phase === "Failed" || cState?.terminated) {
         terminatedExitCode = cState?.terminated?.exitCode ?? (phase === "Succeeded" ? 0 : 1);
         terminatedReason = cState?.terminated?.reason ?? podReason;
+        const rawStart = cState?.terminated?.startedAt;
+        const rawFinish = cState?.terminated?.finishedAt;
+        const tStart = rawStart ? Date.parse(rawStart) : NaN;
+        const tFinish = rawFinish ? Date.parse(rawFinish) : NaN;
+        if (Number.isFinite(tStart) && Number.isFinite(tFinish) && tFinish >= tStart) {
+          terminatedElapsedMs = tFinish - tStart;
+          terminatedTimestampsSubsecond = Boolean(
+            rawStart && /\.\d+/.test(rawStart) && rawFinish && /\.\d+/.test(rawFinish)
+          );
+        }
         if (INFRA_TERMINATED_REASONS.has(terminatedReason)) {
           infraError = `Sandbox container failed to start (${terminatedReason}): ${cState?.terminated?.message || image}`;
         } else if (podReason === "Evicted") {
@@ -592,6 +640,9 @@ export async function executeInK8sPod(params: {
         break;
       }
 
+      if (finalDeadlineCheckDone) {
+        break;
+      }
       const activeDeadline = execDeadline ?? startupDeadline;
       await sleep(Math.min(200, Math.max(25, activeDeadline - Date.now())));
     }
@@ -612,7 +663,17 @@ export async function executeInK8sPod(params: {
       };
     }
 
+    // Use same-clock container timestamps exclusively so NTP skew between worker nodes and
+    // the web Pod can never cause false timeouts on whole-second or fractional-second budgets.
+    // Kubernetes metav1.Time truncates down to whole seconds (actualDuration > tFinish - tStart - 1000ms),
+    // so whole-second spans conclusively prove overtime only when terminatedElapsedMs >= timeoutMs + 1000.
+    const overtimeExecution =
+      terminatedElapsedMs !== null &&
+      (terminatedTimestampsSubsecond
+        ? terminatedElapsedMs > params.timeoutMs
+        : terminatedElapsedMs >= params.timeoutMs + 1000);
     const timedOut =
+      overtimeExecution ||
       (phase !== "Succeeded" &&
         phase !== "Failed" &&
         execDeadline !== null &&
@@ -747,5 +808,3 @@ export async function executeInK8sPod(params: {
     }
   }
 }
-
-export { HALF_OUTPUT_BYTES };

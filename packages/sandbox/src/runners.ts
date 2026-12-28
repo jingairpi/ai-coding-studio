@@ -40,17 +40,49 @@ class AisTestResult(unittest.TestResult):
     def __init__(self):
         super().__init__()
         self.cases = []
+        self.fixture_errors = []
         self._starts = {}
         self._subtest_failures = {}
-        self._recorded = set()
+        self._current_test = None
+        self._current_case = None
 
     def startTest(self, test):
         super().startTest(test)
+        self._current_test = test
+        self._current_case = None
+        self._subtest_failures.pop(test.id(), None)
         self._starts[test.id()] = time.perf_counter()
 
     def _duration_ms(self, test):
         start = self._starts.get(test.id(), time.perf_counter())
         return round((time.perf_counter() - start) * 1000, 2)
+
+    def _record_case(self, test, passed, error=None):
+        if not isinstance(test, unittest.TestCase):
+            self.fixture_errors.append({
+                "name": str(test),
+                "passed": False,
+                "durationMs": 0,
+                "error": error or "Test fixture failure",
+            })
+            return
+        if self._current_test is test and self._current_case is not None:
+            existing = self._current_case
+            existing["passed"] = existing["passed"] and passed
+            if error:
+                prev_err = existing.get("error") or ""
+                existing["error"] = (prev_err + "\\n" + error).strip() if prev_err else error
+            return
+        entry = {
+            "name": _wire_id(test.id()),
+            "passed": passed,
+            "durationMs": self._duration_ms(test),
+        }
+        if error:
+            entry["error"] = error
+        self.cases.append(entry)
+        if self._current_test is test:
+            self._current_case = entry
 
     def addSubTest(self, test, subtest, err):
         super().addSubTest(test, subtest, err)
@@ -62,66 +94,41 @@ class AisTestResult(unittest.TestResult):
     def stopTest(self, test):
         super().stopTest(test)
         tid = test.id()
-        if tid in self._subtest_failures and tid not in self._recorded:
-            self._recorded.add(tid)
-            self.cases.append({
-                "name": _wire_id(tid),
-                "passed": False,
-                "durationMs": self._duration_ms(test),
-                "error": "\\n".join(self._subtest_failures[tid]),
-            })
+        if tid in self._subtest_failures:
+            self._record_case(test, False, "\\n".join(self._subtest_failures[tid]))
+        if self._current_test is test:
+            self._current_test = None
+            self._current_case = None
 
     def addSuccess(self, test):
         super().addSuccess(test)
-        tid = test.id()
-        self._recorded.add(tid)
-        sub_errs = self._subtest_failures.get(tid)
+        sub_errs = self._subtest_failures.get(test.id())
         if sub_errs:
-            self.cases.append({
-                "name": _wire_id(tid),
-                "passed": False,
-                "durationMs": self._duration_ms(test),
-                "error": "\\n".join(sub_errs),
-            })
+            self._record_case(test, False, "\\n".join(sub_errs))
             return
-        self.cases.append({
-            "name": _wire_id(tid),
-            "passed": True,
-            "durationMs": self._duration_ms(test),
-        })
+        self._record_case(test, True)
 
     def addFailure(self, test, err):
         super().addFailure(test, err)
-        tid = test.id()
-        self._recorded.add(tid)
-        self.cases.append({
-            "name": _wire_id(tid),
-            "passed": False,
-            "durationMs": self._duration_ms(test),
-            "error": self._exc_info_to_string(err, test),
-        })
+        self._record_case(test, False, self._exc_info_to_string(err, test))
 
     def addError(self, test, err):
         super().addError(test, err)
-        tid = test.id()
-        self._recorded.add(tid)
-        self.cases.append({
-            "name": _wire_id(tid),
-            "passed": False,
-            "durationMs": self._duration_ms(test),
-            "error": self._exc_info_to_string(err, test),
-        })
+        self._record_case(test, False, self._exc_info_to_string(err, test))
 
     def addUnexpectedSuccess(self, test):
         super().addUnexpectedSuccess(test)
-        tid = test.id()
-        self._recorded.add(tid)
-        self.cases.append({
-            "name": _wire_id(tid),
-            "passed": False,
-            "durationMs": self._duration_ms(test),
-            "error": "Unexpected success",
-        })
+        self._record_case(test, False, "Unexpected success")
+
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        parent = getattr(test, "test_case", None)
+        if parent is not None:
+            self._subtest_failures.setdefault(parent.id(), []).append(
+                f"Unexpected skipped subtest ({test.id()}): {reason}"
+            )
+            return
+        self._record_case(test, False, f"Unexpected skipped test: {reason}")
 
 def _flatten_tests(suite):
     for item in suite:
@@ -258,7 +265,13 @@ def main():
         else f"{e['name']}: {e['error']}"
         for e in load_errors
     ]
-    effective_load_errors = [] if (test_filter and total > 0) else load_error_msgs
+    fixture_error_msgs = [
+        (f"{e['name']}: {e['error']}"[:8192] + "... [error truncated]")
+        if len(f"{e['name']}: {e['error']}") > 8192
+        else f"{e['name']}: {e['error']}"
+        for e in result.fixture_errors
+    ]
+    effective_load_errors = ([] if (test_filter and total > 0) else load_error_msgs) + fixture_error_msgs
     for msg in effective_load_errors:
         print("[LOAD_ERROR] " + msg.encode("utf-8", "backslashreplace").decode("utf-8"))
     payload = {"passed": passed, "total": total, "cases": result.cases, "loadErrors": effective_load_errors}
@@ -312,8 +325,6 @@ if __name__ == "__main__":
     main()
 `.trimStart();
 }
-
-export const PYTHON_RUNNER_SCRIPT = buildPythonRunnerScript(RESULT_MARKER);
 
 /**
  * Generates an isolated Node `node:test` runner that executes ONLY the explicitly
@@ -387,6 +398,7 @@ const EXIT_PRELOAD = "data:text/javascript," + encodeURIComponent(
 );
 
 async function executeRun(exactTopTestName) {
+  globalThis.__aisForwardedStdoutBytes = globalThis.__aisForwardedStdoutBytes || 0;
   const localCases = [];
   const loadErrorItems = [];
   const reportedFiles = new Set();
@@ -450,9 +462,29 @@ async function executeRun(exactTopTestName) {
       execArgv: childExecArgv,
     });
 
+    const MAX_FORWARDED_STDOUT = 16384;
     for await (const event of stream) {
       const d = event.data;
-      if (event.type === "test:stderr" && typeof d?.message === "string") {
+      if (event.type === "test:stdout" && typeof d?.message === "string" && d.message.length > 0) {
+        const sanitized = d.message.split("${marker}").join("[MARKER]");
+        const remaining = MAX_FORWARDED_STDOUT - globalThis.__aisForwardedStdoutBytes;
+        const buf = Buffer.from(sanitized, "utf8");
+        if (remaining > 0 && buf.length <= remaining) {
+          globalThis.__aisForwardedStdoutBytes += buf.length;
+          process.stdout.write(buf);
+        } else {
+          if (remaining > 0) {
+            let cut = remaining;
+            while (cut > 0 && (buf[cut] & 0xc0) === 0x80) cut -= 1;
+            if (cut > 0) process.stdout.write(buf.subarray(0, cut));
+            globalThis.__aisForwardedStdoutBytes = MAX_FORWARDED_STDOUT;
+          }
+          if (!globalThis.__aisStdoutTruncatedNoticed) {
+            globalThis.__aisStdoutTruncatedNoticed = true;
+            process.stdout.write("\\n...[stdout truncated at 16 KiB]\\n");
+          }
+        }
+      } else if (event.type === "test:stderr" && typeof d?.message === "string") {
         for (const line of d.message.split(/\\r?\\n/)) {
           const idx = line.indexOf(EXIT_TOKEN);
           if (idx !== -1) {
@@ -609,12 +641,10 @@ const fitPayload = (p) => {
   p.cases = []; p.truncatedCases = ordered.length; p.loadErrors = p.loadErrors.slice(0, 4).map((m) => m.slice(0, 128));
   return JSON.stringify(p);
 };
-console.log("${marker}" + fitPayload({ passed, total, cases, loadErrors: effectiveLoadErrors }));
+process.stdout.write("\\n${marker}" + fitPayload({ passed, total, cases, loadErrors: effectiveLoadErrors }) + "\\n");
 process.exitCode = total > 0 && passed === total && effectiveLoadErrors.length === 0 ? 0 : 1;
 `.split("\n").map((l) => l.trim()).filter(Boolean).join("\n") + "\n";
 }
-
-export const NODE_RUNNER_SCRIPT = buildNodeRunnerScript(RESULT_MARKER);
 
 export function encodeFilterJson(filter: string): string {
   return JSON.stringify(filter).replace(
