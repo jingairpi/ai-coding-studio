@@ -1,307 +1,300 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  getPrecedingPendingApplyPaths,
-  getUnblockedDeferredPaths,
-  shouldDeferManualFileSave,
-  sortDirtyFilesForFlush,
-  type DirtyFileEntry,
-  type FileSaveSource,
-  type PendingApplyAttribution,
+  createWorkspaceSaveController,
+  type WorkspaceSavePutPayload,
 } from "../src/lib/workspace-save-order";
 
-interface RecordedPut {
-  path: string;
-  source: FileSaveSource;
-  applyIds: string[];
-}
+describe("apps/web — production WorkspaceSaveController ordering & Apply deferral", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
-/**
- * Mirrors CandidateWorkspace's save state machine (saveChainRef, pendingApplyQueueRef,
- * dirtyContentsRef, deferredManualPathsRef) using the shared pure ordering helpers.
- */
-function createWorkspaceSaveHarness(
-  handler: (req: RecordedPut) => Promise<{ ok: boolean; status: number }>
-) {
-  const fileRevision = new Map<string, number>();
-  let mutationSeq = 0;
-  const dirty = new Map<string, DirtyFileEntry>();
-  const pendingApplies = new Map<string, PendingApplyAttribution[]>();
-  const deferredManualPaths = new Set<string>();
-  let saveChain: Promise<boolean> = Promise.resolve(true);
-  const puts: RecordedPut[] = [];
-
-  function markDirty(path: string, content: string, source: FileSaveSource) {
-    const rev = (fileRevision.get(path) ?? 0) + 1;
-    const opSeq = ++mutationSeq;
-    fileRevision.set(path, rev);
-    dirty.set(path, { content, rev, opSeq, source });
-    return { rev, opSeq };
-  }
-
-  function persistFile(
-    path: string,
-    content: string,
-    expectedRev: number,
-    source: FileSaveSource,
-    expectedOpSeq: number
-  ): Promise<boolean> {
-    const flushUnblockedDeferred = (excludePath: string) => {
-      if (deferredManualPaths.size === 0) return;
-      const readyPaths = getUnblockedDeferredPaths(deferredManualPaths, dirty, pendingApplies);
-      for (const deferredPath of readyPaths) {
-        deferredManualPaths.delete(deferredPath);
-        if (deferredPath === excludePath) continue;
-        const entry = dirty.get(deferredPath);
-        if (entry) {
-          void persistFile(deferredPath, entry.content, entry.rev, entry.source, entry.opSeq);
-        }
-      }
-    };
-
-    const prev = saveChain;
-    const next = prev.then(async () => {
-      if (shouldDeferManualFileSave(path, expectedRev, expectedOpSeq, source, pendingApplies)) {
-        deferredManualPaths.add(path);
-        if ((fileRevision.get(path) ?? 0) === expectedRev) {
-          dirty.set(path, { content, rev: expectedRev, opSeq: expectedOpSeq, source });
-        }
-        return false;
-      }
-      deferredManualPaths.delete(path);
-      const eligible = (pendingApplies.get(path) ?? []).filter((a) => a.rev <= expectedRev);
-      const batch = eligible.slice(-100);
-      const req: RecordedPut = {
-        path,
-        source,
-        applyIds: batch.map((a) => a.clientApplyId),
-      };
-      puts.push(req);
-      const res = await handler(req);
-      if (!res.ok) {
-        const isQuotaReject = res.status === 413;
-        for (const a of eligible) {
-          a.quotaBlocked = isQuotaReject;
-        }
-        if ((fileRevision.get(path) ?? 0) === expectedRev) {
-          dirty.set(path, { content, rev: expectedRev, opSeq: expectedOpSeq, source });
-        }
-        if (isQuotaReject) {
-          flushUnblockedDeferred(path);
-        }
-        return false;
-      }
-      if (eligible.length > 0) {
-        const consumed = new Set(eligible.map((a) => a.clientApplyId));
-        const remaining = (pendingApplies.get(path) ?? []).filter(
-          (a) => !consumed.has(a.clientApplyId)
-        );
-        if (remaining.length === 0) pendingApplies.delete(path);
-        else pendingApplies.set(path, remaining);
-      }
-      if (dirty.get(path)?.rev === expectedRev) {
-        dirty.delete(path);
-      }
-      if (eligible.length > 0) {
-        flushUnblockedDeferred(path);
-      }
-      return true;
-    });
-    saveChain = next.catch(() => false);
-    return next;
-  }
-
-  function applyCode(path: string, code: string, applyId: string) {
-    const { rev, opSeq } = markDirty(path, code, "AI_APPLY");
-    const queue = pendingApplies.get(path) ?? [];
-    queue.push({ clientApplyId: applyId, messageId: "msg-1", linesInserted: 1, rev, opSeq });
-    pendingApplies.set(path, queue);
-    return persistFile(path, code, rev, "AI_APPLY", opSeq);
-  }
-
-  function manualEditAndDebounceFire(path: string, code: string) {
-    const { rev, opSeq } = markDirty(path, code, "MANUAL");
-    return {
-      rev,
-      opSeq,
-      fireDebounce: () => {
-        deferredManualPaths.delete(path);
-        const preceding = getPrecedingPendingApplyPaths(path, opSeq, dirty, pendingApplies);
-        for (const otherPath of preceding) {
-          const otherDirty = dirty.get(otherPath);
-          if (otherDirty) {
-            deferredManualPaths.delete(otherPath);
-            void persistFile(
-              otherPath,
-              otherDirty.content,
-              otherDirty.rev,
-              otherDirty.source,
-              otherDirty.opSeq
-            );
-          }
-        }
-        return persistFile(path, code, rev, "MANUAL", opSeq);
-      },
-    };
-  }
-
-  async function flushAllDirtyFiles(): Promise<boolean> {
-    const entries = sortDirtyFilesForFlush(dirty, pendingApplies);
-    for (const [p] of entries) deferredManualPaths.delete(p);
-    const promises = entries.map(([p, e]) => persistFile(p, e.content, e.rev, e.source, e.opSeq));
-    if (promises.length === 0) {
-      await saveChain;
-      return dirty.size === 0;
-    }
-    const results = await Promise.all(promises);
-    return results.every(Boolean);
-  }
-
-  async function drainChain() {
-    await saveChain;
-  }
-
-  return {
-    applyCode,
-    manualEditAndDebounceFire,
-    flushAllDirtyFiles,
-    drainChain,
-    puts,
-    dirty,
-    pendingApplies,
-  };
-}
-
-describe("apps/web — workspace cross-file save ordering & Apply deferral", () => {
   it("defers manual edit on B while earlier Apply on A is failing, then auto-flushes B after A recovers", async () => {
-    let failCount = 0;
-    const h = createWorkspaceSaveHarness(async (req) => {
-      if (req.path === "A" && failCount < 2) {
-        failCount += 1;
-        return { ok: false, status: 503 };
-      }
-      return { ok: true, status: 200 };
+    vi.useFakeTimers();
+    const puts: WorkspaceSavePutPayload[] = [];
+    let aFailures = 0;
+    const ctrl = createWorkspaceSaveController({
+      putFile: async (payload) => {
+        puts.push(payload);
+        if (payload.path === "A" && aFailures < 2) {
+          aFailures += 1;
+          return { ok: false, status: 503 };
+        }
+        return { ok: true, status: 200 };
+      },
     });
-
-    // 1. Apply on A fails (attempt 1)
-    expect(await h.applyCode("A", "ai-a", "app-a")).toBe(false);
-    // 2. Manual edit on B fires debounce: retries A (attempt 2, still fails) -> B defers without PUT
-    const editB = h.manualEditAndDebounceFire("B", "manual-b");
-    expect(await editB.fireDebounce()).toBe(false);
-    expect(h.puts.map((p) => p.path)).toEqual(["A", "A"]);
-    expect(h.dirty.has("B")).toBe(true);
-
-    // 3. Network recovers; flushing A saves A (with attribution) first, then B immediately after
-    expect(await h.flushAllDirtyFiles()).toBe(true);
-    await h.drainChain();
-    expect(h.dirty.size).toBe(0);
-    expect(h.pendingApplies.size).toBe(0);
-    expect(h.puts).toEqual([
-      { path: "A", source: "AI_APPLY", applyIds: ["app-a"] },
-      { path: "A", source: "AI_APPLY", applyIds: ["app-a"] },
-      { path: "A", source: "AI_APPLY", applyIds: ["app-a"] },
-      { path: "B", source: "MANUAL", applyIds: [] },
+    ctrl.syncSavedFiles([
+      { path: "A", content: "init-a" },
+      { path: "B", content: "init-b" },
     ]);
+
+    expect(
+      await ctrl.applyAiSnippet("A", "ai-a", {
+        clientApplyId: "app-a",
+        messageId: "m1",
+        linesInserted: 1,
+      })
+    ).toBe(false);
+
+    ctrl.scheduleManualSave("B", "manual-b");
+    await vi.advanceTimersByTimeAsync(500);
+    await ctrl.waitForIdle();
+    // Debounce retried A (attempt 2, failed) and deferred B without issuing a PUT for B
+    expect(puts.map((p) => p.path)).toEqual(["A", "A"]);
+    expect(ctrl.hasDirtyFiles()).toBe(true);
+
+    // Flush recovers A first and persists B immediately after
+    expect(await ctrl.flushAllDirtyFiles()).toBe(true);
+    expect(ctrl.hasDirtyFiles()).toBe(false);
+    expect(puts.map((p) => `${p.path}:${p.source}:${p.applyAttributions?.length ?? 0}`)).toEqual([
+      "A:AI_APPLY:1",
+      "A:AI_APPLY:1",
+      "A:AI_APPLY:1",
+      "B:MANUAL:0",
+    ]);
+    ctrl.dispose();
   });
 
   it("never deadlocks when two files each have a failed Apply followed by a manual edit", async () => {
+    vi.useFakeTimers();
+    const puts: WorkspaceSavePutPayload[] = [];
     let online = false;
-    const h = createWorkspaceSaveHarness(async () => ({
-      ok: online,
-      status: online ? 200 : 503,
-    }));
-
-    // Offline sequence: Apply A -> manual edit A -> Apply B -> manual edit B
-    expect(await h.applyCode("A", "ai-a", "app-a")).toBe(false);
-    h.manualEditAndDebounceFire("A", "ai-a-edited");
-    expect(await h.applyCode("B", "ai-b", "app-b")).toBe(false);
-    h.manualEditAndDebounceFire("B", "ai-b-edited");
-
-    // Reconnect: first flush MUST succeed for both A and B with zero circular deferral
-    online = true;
-    expect(await h.flushAllDirtyFiles()).toBe(true);
-    await h.drainChain();
-    expect(h.dirty.size).toBe(0);
-    expect(h.pendingApplies.size).toBe(0);
-    expect(h.puts.slice(-2)).toEqual([
-      { path: "A", source: "MANUAL", applyIds: ["app-a"] },
-      { path: "B", source: "MANUAL", applyIds: ["app-b"] },
+    const ctrl = createWorkspaceSaveController({
+      putFile: async (payload) => {
+        puts.push(payload);
+        return { ok: online, status: online ? 200 : 503 };
+      },
+    });
+    ctrl.syncSavedFiles([
+      { path: "A", content: "init-a" },
+      { path: "B", content: "init-b" },
     ]);
+
+    expect(
+      await ctrl.applyAiSnippet("A", "ai-a", {
+        clientApplyId: "app-a",
+        messageId: "m1",
+        linesInserted: 1,
+      })
+    ).toBe(false);
+    ctrl.scheduleManualSave("A", "ai-a-edited");
+    expect(
+      await ctrl.applyAiSnippet("B", "ai-b", {
+        clientApplyId: "app-b",
+        messageId: "m1",
+        linesInserted: 1,
+      })
+    ).toBe(false);
+    ctrl.scheduleManualSave("B", "ai-b-edited");
+
+    online = true;
+    expect(await ctrl.flushAllDirtyFiles()).toBe(true);
+    expect(ctrl.hasDirtyFiles()).toBe(false);
+    expect(
+      puts.slice(-2).map((p) => `${p.path}:${p.source}:${p.applyAttributions?.[0]?.clientApplyId}`)
+    ).toEqual(["A:MANUAL:app-a", "B:MANUAL:app-b"]);
+    ctrl.dispose();
+  });
+
+  it("preserves A -> B chronology when A debounce fires after failed Apply A -> Apply B -> manual A -> manual B", async () => {
+    vi.useFakeTimers();
+    const puts: WorkspaceSavePutPayload[] = [];
+    let online = false;
+    const ctrl = createWorkspaceSaveController({
+      putFile: async (payload) => {
+        puts.push(payload);
+        return { ok: online, status: online ? 200 : 503 };
+      },
+    });
+    ctrl.syncSavedFiles([
+      { path: "A", content: "init-a" },
+      { path: "B", content: "init-b" },
+    ]);
+
+    expect(
+      await ctrl.applyAiSnippet("A", "ai-a", {
+        clientApplyId: "app-a",
+        messageId: "m1",
+        linesInserted: 1,
+      })
+    ).toBe(false);
+    expect(
+      await ctrl.applyAiSnippet("B", "ai-b", {
+        clientApplyId: "app-b",
+        messageId: "m1",
+        linesInserted: 1,
+      })
+    ).toBe(false);
+
+    // Edit A at t=0, edit B at t=100ms, reconnect at t=200ms -> A's timer fires FIRST at t=500ms
+    ctrl.scheduleManualSave("A", "manual-a");
+    await vi.advanceTimersByTimeAsync(100);
+    ctrl.scheduleManualSave("B", "manual-b");
+    online = true;
+
+    await vi.advanceTimersByTimeAsync(400);
+    await ctrl.waitForIdle();
+    await vi.advanceTimersByTimeAsync(100);
+    await ctrl.waitForIdle();
+
+    expect(ctrl.hasDirtyFiles()).toBe(false);
+    expect(
+      puts.slice(-2).map((p) => `${p.path}:${p.source}:${p.applyAttributions?.[0]?.clientApplyId}`)
+    ).toEqual(["A:MANUAL:app-a", "B:MANUAL:app-b"]);
+    ctrl.dispose();
   });
 
   it("preserves chronology when a slow save on C lets a later Apply on B queue behind an earlier manual edit on A", async () => {
+    vi.useFakeTimers();
+    const puts: WorkspaceSavePutPayload[] = [];
     let releaseC!: () => void;
     const cBlocked = new Promise<void>((resolve) => {
       releaseC = resolve;
     });
-    const h = createWorkspaceSaveHarness(async (req) => {
-      if (req.path === "C") await cBlocked;
-      return { ok: true, status: 200 };
+    const ctrl = createWorkspaceSaveController({
+      putFile: async (payload) => {
+        puts.push(payload);
+        if (payload.path === "C") await cBlocked;
+        return { ok: true, status: 200 };
+      },
     });
 
-    const editC = h.manualEditAndDebounceFire("C", "c1");
-    const cPromise = editC.fireDebounce();
-    const editA = h.manualEditAndDebounceFire("A", "a-before-apply");
-    const aPromise = editA.fireDebounce();
-    const bPromise = h.applyCode("B", "ai-b", "app-b");
+    ctrl.scheduleManualSave("C", "c1");
+    await vi.advanceTimersByTimeAsync(500);
+    ctrl.scheduleManualSave("A", "a-before-apply");
+    await vi.advanceTimersByTimeAsync(500);
+    const bPromise = ctrl.applyAiSnippet("B", "ai-b", {
+      clientApplyId: "app-b",
+      messageId: "m1",
+      linesInserted: 1,
+    });
 
     releaseC();
-    expect(await Promise.all([cPromise, aPromise, bPromise])).toEqual([true, true, true]);
-    expect(h.puts.map((p) => `${p.path}:${p.source}`)).toEqual([
+    expect(await bPromise).toBe(true);
+    await ctrl.waitForIdle();
+    expect(puts.map((p) => `${p.path}:${p.source}`)).toEqual([
       "C:MANUAL",
       "A:MANUAL",
       "B:AI_APPLY",
     ]);
+    ctrl.dispose();
   });
 
-  it("allows manual shrinking edits on B to persist and unblock an HTTP 413 quota-rejected Apply on A", async () => {
-    let bShrunk = false;
-    const h = createWorkspaceSaveHarness(async (req) => {
-      if (req.path === "A" && !bShrunk) {
-        return { ok: false, status: 413 };
-      }
-      if (req.path === "B") {
-        bShrunk = true;
-        return { ok: true, status: 200 };
-      }
-      return { ok: true, status: 200 };
-    });
-
-    // Apply A fails with 413 workspace quota exceeded
-    expect(await h.applyCode("A", "huge-ai-code", "app-a")).toBe(false);
-    // Candidate shrinks B; flushAllDirtyFiles puts non-quota-blocked B first, freeing space for A
-    h.manualEditAndDebounceFire("B", "tiny");
-    expect(await h.flushAllDirtyFiles()).toBe(true);
-    await h.drainChain();
-    expect(h.dirty.size).toBe(0);
-    expect(h.pendingApplies.size).toBe(0);
-    expect(h.puts).toEqual([
-      { path: "A", source: "AI_APPLY", applyIds: ["app-a"] },
-      { path: "B", source: "MANUAL", applyIds: [] },
-      { path: "A", source: "AI_APPLY", applyIds: ["app-a"] },
+  it("enforces strict HTTP 413 quota recovery: shrinking B bypasses 413 A, same-size B defers, and shrinking A clears stale 413 flag", async () => {
+    vi.useFakeTimers();
+    const serverFiles = new Map<string, string>([
+      ["A", "a".repeat(20)],
+      ["B", "b".repeat(80)],
     ]);
+    const MAX_BYTES = 120;
+    const puts: WorkspaceSavePutPayload[] = [];
+    const ctrl = createWorkspaceSaveController({
+      putFile: async (payload) => {
+        puts.push(payload);
+        const next = new Map(serverFiles);
+        next.set(payload.path, payload.content);
+        let total = 0;
+        for (const v of next.values()) total += v.length;
+        if (total > MAX_BYTES) return { ok: false, status: 413 };
+        serverFiles.set(payload.path, payload.content);
+        return { ok: true, status: 200 };
+      },
+    });
+    ctrl.syncSavedFiles([
+      { path: "A", content: serverFiles.get("A")! },
+      { path: "B", content: serverFiles.get("B")! },
+    ]);
+
+    // 1. Apply A grows to 60 bytes (60 + 80 = 140 > 120) -> 413
+    expect(
+      await ctrl.applyAiSnippet("A", "a".repeat(60), {
+        clientApplyId: "app-a",
+        messageId: "m1",
+        linesInserted: 1,
+      })
+    ).toBe(false);
+
+    // 2. Same-size edit on B (80 bytes -> NOT shrinking) MUST NOT overtake 413-rejected A
+    ctrl.scheduleManualSave("B", "x".repeat(80));
+    await vi.advanceTimersByTimeAsync(500);
+    await ctrl.waitForIdle();
+    expect(puts.filter((p) => p.path === "B")).toHaveLength(0);
+
+    // 3. Shrinking edit on B (10 bytes < 80 bytes) bypasses 413 A and frees space for A on flush
+    ctrl.scheduleManualSave("B", "b".repeat(10));
+    expect(await ctrl.flushAllDirtyFiles()).toBe(true);
+    expect(ctrl.hasDirtyFiles()).toBe(false);
+    expect(puts.slice(-2).map((p) => `${p.path}:${p.content.length}`)).toEqual(["B:10", "A:60"]);
+
+    // 4. Stale quota flag check: Apply A returns 413 (115 + 10 = 125 > 120), then candidate
+    //    shrinks A to 30 bytes AND grows B to 80 bytes (30 + 80 = 110 <= 120).
+    //    Editing A clears the stale 413 flag so A flushes BEFORE growing B and succeeds!
+    expect(
+      await ctrl.applyAiSnippet("A", "a".repeat(115), {
+        clientApplyId: "app-a2",
+        messageId: "m2",
+        linesInserted: 1,
+      })
+    ).toBe(false);
+    ctrl.scheduleManualSave("A", "a".repeat(30));
+    ctrl.scheduleManualSave("B", "b".repeat(80));
+    expect(await ctrl.flushAllDirtyFiles()).toBe(true);
+    expect(ctrl.hasDirtyFiles()).toBe(false);
+    expect(puts.slice(-2).map((p) => `${p.path}:${p.content.length}`)).toEqual(["A:30", "B:80"]);
+    ctrl.dispose();
   });
 
-  it("unblocks deferred manual edit B as soon as earlier Apply A commits, even while later Apply C is still failing", async () => {
+  it("unblocks deferred manual edit B when earlier Apply A commits without sending duplicate PUTs for superseded edits", async () => {
+    vi.useFakeTimers();
+    const puts: WorkspaceSavePutPayload[] = [];
     let aOnline = false;
-    const h = createWorkspaceSaveHarness(async (req) => {
-      if (req.path === "A") return { ok: aOnline, status: aOnline ? 200 : 503 };
-      if (req.path === "C") return { ok: false, status: 503 };
-      return { ok: true, status: 200 };
+    let cOnline = false;
+    const ctrl = createWorkspaceSaveController({
+      putFile: async (payload) => {
+        puts.push(payload);
+        if (payload.path === "A") return { ok: aOnline, status: aOnline ? 200 : 503 };
+        if (payload.path === "C") return { ok: cOnline, status: cOnline ? 200 : 503 };
+        return { ok: true, status: 200 };
+      },
     });
+    ctrl.syncSavedFiles([
+      { path: "A", content: "init-a" },
+      { path: "B", content: "init-b" },
+      { path: "C", content: "init-c" },
+    ]);
 
     // A (opSeq=1) fails -> B (opSeq=2) defers -> C (opSeq=3) fails
-    expect(await h.applyCode("A", "ai-a", "app-a")).toBe(false);
-    const editB = h.manualEditAndDebounceFire("B", "manual-b");
-    expect(await editB.fireDebounce()).toBe(false);
-    expect(await h.applyCode("C", "ai-c", "app-c")).toBe(false);
+    expect(
+      await ctrl.applyAiSnippet("A", "ai-a", {
+        clientApplyId: "app-a",
+        messageId: "m1",
+        linesInserted: 1,
+      })
+    ).toBe(false);
+    ctrl.scheduleManualSave("B", "manual-b");
+    await vi.advanceTimersByTimeAsync(500);
+    await ctrl.waitForIdle();
+    expect(
+      await ctrl.applyAiSnippet("C", "ai-c", {
+        clientApplyId: "app-c",
+        messageId: "m1",
+        linesInserted: 1,
+      })
+    ).toBe(false);
 
-    // Recover A only (C remains failing): A commits -> B auto-unblocks and commits!
+    // Recover A only: A saves -> B auto-unblocks and saves once even while later C stays dirty
     aOnline = true;
-    const editA2 = h.manualEditAndDebounceFire("A", "ai-a-2");
-    expect(await editA2.fireDebounce()).toBe(true);
-    await h.drainChain();
-    expect(h.dirty.has("A")).toBe(false);
-    expect(h.dirty.has("B")).toBe(false);
-    expect(h.dirty.has("C")).toBe(true);
+    ctrl.scheduleManualSave("A", "ai-a-2");
+    await vi.advanceTimersByTimeAsync(500);
+    await ctrl.waitForIdle();
+    expect(puts.filter((p) => p.path === "B")).toHaveLength(1);
+    expect(ctrl.hasDirtyFiles()).toBe(true); // C still dirty
+
+    // Recover C: flush saves C once and clears dirty state
+    cOnline = true;
+    expect(await ctrl.flushAllDirtyFiles()).toBe(true);
+    expect(ctrl.hasDirtyFiles()).toBe(false);
+    expect(puts.filter((p) => p.path === "B")).toHaveLength(1);
+    ctrl.dispose();
   });
 });
