@@ -29,12 +29,20 @@ export interface WorkspaceSavePutPayload {
 }
 
 export interface WorkspaceSaveControllerOptions {
-  putFile: (payload: WorkspaceSavePutPayload) => Promise<{ ok: boolean; status: number }>;
+  putFile: (
+    payload: WorkspaceSavePutPayload
+  ) => Promise<{ ok: boolean; status: number; updatedAt?: string }>;
   onSaveStateChange?: (state: "saved" | "saving" | "dirty") => void;
   onAppliesCommitted?: (deltaByMessageId: Map<string, number>) => void;
   debounceMs?: number;
   periodicSnapshotIntervalMs?: number;
   now?: () => number;
+}
+
+function parseUpdatedAtMs(updatedAt?: string): number | null {
+  if (!updatedAt) return null;
+  const ms = Date.parse(updatedAt);
+  return Number.isFinite(ms) ? ms : null;
 }
 
 const utf8Encoder = new TextEncoder();
@@ -153,12 +161,12 @@ export function getPrecedingPendingApplyPaths(
 /**
  * Orders dirty files for `flushAllDirtyFiles()`:
  * - Normally sorts strictly ascending by `effectiveOpSeq` (exact cross-file chronology).
- * - If any dirty file's current revision was rejected with HTTP 413:
- *   - Stratum 0: non-quota-rejected files that precede the earliest quota-rejected file OR
- *     carry their own non-quota-rejected pending Apply (clears dependencies before shrinks).
- *   - Stratum 1: strictly shrinking non-quota-rejected files (frees quota before 413 retries).
- *   - Stratum 2: remaining files (quota-rejected files and later non-shrinking edits) in
- *     exact ascending `effectiveOpSeq` order.
+ * - If any dirty file's current revision was rejected with HTTP 413, uses two buckets:
+ *   - Bucket 0: non-quota-rejected files that are strictly shrinking, OR carry their own
+ *     pending Apply strictly earlier than the latest shrinking edit (`eff < latestShrinkOpSeq`).
+ *   - Bucket 1: all remaining files (quota-rejected files, non-shrinking manual edits, and
+ *     post-shrink Applies).
+ *   Each bucket is sorted ascending by `effectiveOpSeq`.
  */
 export function sortDirtyFilesForFlush(
   dirtyByPath: ReadonlyMap<string, DirtyFileEntry>,
@@ -166,41 +174,43 @@ export function sortDirtyFilesForFlush(
   quotaRejectedRevByPath: ReadonlyMap<string, number>,
   lastSavedBytesByPath: ReadonlyMap<string, number>
 ): Array<[string, DirtyFileEntry]> {
-  let earliestQuotaRejectedOpSeq = Number.POSITIVE_INFINITY;
+  let anyQuotaRejected = false;
+  let latestShrinkOpSeq = Number.NEGATIVE_INFINITY;
   for (const [path, entry] of dirtyByPath.entries()) {
     if (isFileCurrentlyQuotaRejected(path, dirtyByPath, quotaRejectedRevByPath)) {
+      anyQuotaRejected = true;
+      continue;
+    }
+    const savedBytes = lastSavedBytesByPath.get(path);
+    if (savedBytes !== undefined && utf8ByteLength(entry.content) < savedBytes) {
       const eff = getEffectiveFileOpSeq(path, entry.opSeq, pendingAppliesByPath);
-      if (eff < earliestQuotaRejectedOpSeq) earliestQuotaRejectedOpSeq = eff;
+      if (eff > latestShrinkOpSeq) latestShrinkOpSeq = eff;
     }
   }
-  const anyQuotaRejected = Number.isFinite(earliestQuotaRejectedOpSeq);
 
   const rank = (
     path: string,
     entry: DirtyFileEntry
-  ): { stratum: number; effectiveOpSeq: number } => {
+  ): { bucket: number; effectiveOpSeq: number } => {
     const eff = getEffectiveFileOpSeq(path, entry.opSeq, pendingAppliesByPath);
-    if (!anyQuotaRejected) {
-      return { stratum: 0, effectiveOpSeq: eff };
+    if (!anyQuotaRejected || !Number.isFinite(latestShrinkOpSeq)) {
+      return { bucket: 0, effectiveOpSeq: eff };
     }
-    const quotaRejected = isFileCurrentlyQuotaRejected(path, dirtyByPath, quotaRejectedRevByPath);
-    if (quotaRejected) {
-      return { stratum: 2, effectiveOpSeq: eff };
-    }
-    const hasOwnPendingApply = (pendingAppliesByPath.get(path)?.length ?? 0) > 0;
-    if (eff < earliestQuotaRejectedOpSeq || hasOwnPendingApply) {
-      return { stratum: 0, effectiveOpSeq: eff };
+    if (isFileCurrentlyQuotaRejected(path, dirtyByPath, quotaRejectedRevByPath)) {
+      return { bucket: 1, effectiveOpSeq: eff };
     }
     const savedBytes = lastSavedBytesByPath.get(path);
     const shrinking = savedBytes !== undefined && utf8ByteLength(entry.content) < savedBytes;
-    return { stratum: shrinking ? 1 : 2, effectiveOpSeq: eff };
+    const hasOwnPendingApply = (pendingAppliesByPath.get(path)?.length ?? 0) > 0;
+    const inBucket0 = shrinking || (hasOwnPendingApply && eff < latestShrinkOpSeq);
+    return { bucket: inBucket0 ? 0 : 1, effectiveOpSeq: eff };
   };
 
   return Array.from(dirtyByPath.entries()).sort(([pA, eA], [pB, eB]) => {
     const rA = rank(pA, eA);
     const rB = rank(pB, eB);
-    if (rA.stratum !== rB.stratum) {
-      return rA.stratum - rB.stratum;
+    if (rA.bucket !== rB.bucket) {
+      return rA.bucket - rB.bucket;
     }
     return rA.effectiveOpSeq - rB.effectiveOpSeq;
   });
@@ -218,7 +228,8 @@ export function createWorkspaceSaveController(options: WorkspaceSaveControllerOp
   const fileRevision = new Map<string, number>();
   const lastSavedRev = new Map<string, number>();
   const lastSavedBytes = new Map<string, number>();
-  const locallyConfirmedPaths = new Set<string>();
+  const lastSavedUpdatedAtMs = new Map<string, number>();
+  const locallyConfirmedWithoutTs = new Set<string>();
   const quotaRejectedRev = new Map<string, number>();
   const dirtyContents = new Map<string, DirtyFileEntry>();
   const pendingApplyQueue = new Map<string, PendingApplyAttribution[]>();
@@ -233,18 +244,39 @@ export function createWorkspaceSaveController(options: WorkspaceSaveControllerOp
     return utf8ByteLength(content) < savedBytes;
   }
 
-  function syncSavedFiles(files: ReadonlyArray<{ path: string; content: string }>) {
+  function syncSavedFiles(
+    files: ReadonlyArray<{ path: string; content: string; updatedAt?: string }>
+  ) {
     for (const f of files) {
-      // Never let a stale GET reconciliation overwrite a baseline already confirmed by a local PUT
-      if (!dirtyContents.has(f.path) && !locallyConfirmedPaths.has(f.path)) {
+      if (dirtyContents.has(f.path)) continue;
+      const incomingTs = parseUpdatedAtMs(f.updatedAt);
+      const knownTs = lastSavedUpdatedAtMs.get(f.path);
+      if (incomingTs !== null && knownTs !== undefined) {
+        // Accept only strictly newer server timestamps so stale GETs never clobber a
+        // confirmed local PUT while fresher cross-tab updates still refresh the baseline.
+        if (incomingTs > knownTs) {
+          lastSavedBytes.set(f.path, utf8ByteLength(f.content));
+          lastSavedUpdatedAtMs.set(f.path, incomingTs);
+          locallyConfirmedWithoutTs.delete(f.path);
+        }
+      } else if (knownTs === undefined && !locallyConfirmedWithoutTs.has(f.path)) {
         lastSavedBytes.set(f.path, utf8ByteLength(f.content));
+        if (incomingTs !== null) {
+          lastSavedUpdatedAtMs.set(f.path, incomingTs);
+        }
       }
     }
   }
 
-  function recordSavedContent(path: string, content: string) {
-    locallyConfirmedPaths.add(path);
+  function recordSavedContent(path: string, content: string, updatedAt?: string) {
     lastSavedBytes.set(path, utf8ByteLength(content));
+    const ts = parseUpdatedAtMs(updatedAt);
+    if (ts !== null) {
+      lastSavedUpdatedAtMs.set(path, Math.max(lastSavedUpdatedAtMs.get(path) ?? 0, ts));
+      locallyConfirmedWithoutTs.delete(path);
+    } else {
+      locallyConfirmedWithoutTs.add(path);
+    }
   }
 
   function clearTimer(path: string) {
@@ -387,8 +419,7 @@ export function createWorkspaceSaveController(options: WorkspaceSaveControllerOp
         }
 
         lastSavedRev.set(path, Math.max(lastSavedRev.get(path) ?? 0, targetRev));
-        locallyConfirmedPaths.add(path);
-        lastSavedBytes.set(path, utf8ByteLength(content));
+        recordSavedContent(path, content, res.updatedAt);
         if (quotaRejectedRev.get(path) === targetRev) {
           quotaRejectedRev.delete(path);
         }
@@ -502,6 +533,7 @@ export function createWorkspaceSaveController(options: WorkspaceSaveControllerOp
   }
 
   async function flushAllDirtyFiles(): Promise<boolean> {
+    const startMutationSeq = mutationSeq;
     for (const timer of saveTimers.values()) {
       clearTimeout(timer);
     }
@@ -525,7 +557,12 @@ export function createWorkspaceSaveController(options: WorkspaceSaveControllerOp
 
     if (pendingPromises.length === 0) {
       await saveChain;
-      return dirtyContents.size === 0;
+      // Only fail if an edit that predated this flush failed and remained dirty;
+      // edits typed while awaiting an unrelated task (e.g. file creation) must not fail it.
+      for (const entry of dirtyContents.values()) {
+        if (entry.opSeq <= startMutationSeq) return false;
+      }
+      return true;
     }
     const results = await Promise.all(pendingPromises);
     return results.every(Boolean);

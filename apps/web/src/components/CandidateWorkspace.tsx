@@ -249,7 +249,14 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
-        return { ok: res.ok, status: res.status };
+        let updatedAt: string | undefined;
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          if (typeof data?.file?.updatedAt === "string") {
+            updatedAt = data.file.updatedAt;
+          }
+        }
+        return { ok: res.ok, status: res.status, updatedAt };
       },
       onSaveStateChange: (nextState) => setSaveState(nextState),
       onAppliesCommitted: (deltaByMsg) => {
@@ -1431,7 +1438,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           setError(data.error || "Could not create file");
           return false;
         }
-        saveControllerRef.current?.recordSavedContent(data.file.path, "");
+        saveControllerRef.current?.recordSavedContent(data.file.path, "", data.file.updatedAt);
         setFilesMap((prev) => ({
           ...prev,
           [data.file.path]: {

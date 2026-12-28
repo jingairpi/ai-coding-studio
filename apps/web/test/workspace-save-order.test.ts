@@ -469,4 +469,178 @@ describe("apps/web — production WorkspaceSaveController ordering & Apply defer
     expect(ctrl.hasDirtyFiles()).toBe(false);
     ctrl.dispose();
   });
+
+  it("runs shrinks before both earlier non-shrinking manual edits and later post-shrink Applies under 413 recovery", async () => {
+    const serverFiles = new Map<string, string>([
+      ["A", "a".repeat(10)],
+      ["B", "b".repeat(80)],
+      ["C", "c".repeat(10)],
+    ]);
+    const MAX_BYTES = 120;
+    let aOffline = false;
+    const puts: WorkspaceSavePutPayload[] = [];
+    const ctrl = createWorkspaceSaveController({
+      putFile: async (payload) => {
+        puts.push(payload);
+        if (payload.path === "A" && aOffline) return { ok: false, status: 503 };
+        const next = new Map(serverFiles);
+        next.set(payload.path, payload.content);
+        let total = 0;
+        for (const v of next.values()) total += v.length;
+        if (total > MAX_BYTES) return { ok: false, status: 413 };
+        serverFiles.set(payload.path, payload.content);
+        return { ok: true, status: 200 };
+      },
+    });
+    ctrl.syncSavedFiles([
+      { path: "A", content: serverFiles.get("A")! },
+      { path: "B", content: serverFiles.get("B")! },
+      { path: "C", content: serverFiles.get("C")! },
+    ]);
+
+    // Case 1: manual growth A40 -> Apply C60 (413) -> shrink B10 => flush runs B -> A -> C and succeeds!
+    ctrl.scheduleManualSave("A", "a".repeat(40));
+    expect(
+      await ctrl.applyAiSnippet("C", "c".repeat(60), {
+        clientApplyId: "app-c1",
+        messageId: "m1",
+        linesInserted: 1,
+      })
+    ).toBe(false);
+    ctrl.scheduleManualSave("B", "b".repeat(10));
+    const putsBefore1 = puts.length;
+    expect(await ctrl.flushAllDirtyFiles()).toBe(true);
+    expect(ctrl.hasDirtyFiles()).toBe(false);
+    expect(puts.slice(putsBefore1).map((p) => p.path)).toEqual(["B", "A", "C"]);
+
+    // Reset workspace to A10, B80, C10
+    serverFiles.set("A", "a".repeat(10));
+    serverFiles.set("B", "b".repeat(80));
+    serverFiles.set("C", "c".repeat(10));
+    const ctrl2 = createWorkspaceSaveController({
+      putFile: async (payload) => {
+        puts.push(payload);
+        if (payload.path === "A" && aOffline) return { ok: false, status: 503 };
+        const next = new Map(serverFiles);
+        next.set(payload.path, payload.content);
+        let total = 0;
+        for (const v of next.values()) total += v.length;
+        if (total > MAX_BYTES) return { ok: false, status: 413 };
+        serverFiles.set(payload.path, payload.content);
+        return { ok: true, status: 200 };
+      },
+    });
+    ctrl2.syncSavedFiles([
+      { path: "A", content: serverFiles.get("A")! },
+      { path: "B", content: serverFiles.get("B")! },
+      { path: "C", content: serverFiles.get("C")! },
+    ]);
+
+    // Case 2: Apply C60 (413) -> shrink B10 -> post-shrink Apply A45 (503) => reconnect & flush runs B -> C -> A!
+    expect(
+      await ctrl2.applyAiSnippet("C", "c".repeat(60), {
+        clientApplyId: "app-c2",
+        messageId: "m1",
+        linesInserted: 1,
+      })
+    ).toBe(false);
+    ctrl2.scheduleManualSave("B", "b".repeat(10));
+    aOffline = true;
+    expect(
+      await ctrl2.applyAiSnippet("A", "a".repeat(45), {
+        clientApplyId: "app-a2",
+        messageId: "m1",
+        linesInserted: 1,
+      })
+    ).toBe(false);
+    aOffline = false;
+    const putsBefore2 = puts.length;
+    expect(await ctrl2.flushAllDirtyFiles()).toBe(true);
+    expect(ctrl2.hasDirtyFiles()).toBe(false);
+    expect(puts.slice(putsBefore2).map((p) => p.path)).toEqual(["B", "C", "A"]);
+    ctrl.dispose();
+    ctrl2.dispose();
+  });
+
+  it("refreshes byte baseline from fresher cross-tab GET updatedAt while still ignoring stale GETs", async () => {
+    const serverFiles = new Map<string, string>([
+      ["A", "a".repeat(20)],
+      ["B", ""],
+    ]);
+    const MAX_BYTES = 120;
+    let tick = Date.parse("2026-12-28T10:00:00.000Z");
+    const nextIso = () => {
+      tick += 1_000;
+      return new Date(tick).toISOString();
+    };
+    const ctrl = createWorkspaceSaveController({
+      putFile: async (payload) => {
+        const next = new Map(serverFiles);
+        next.set(payload.path, payload.content);
+        let total = 0;
+        for (const v of next.values()) total += v.length;
+        if (total > MAX_BYTES) return { ok: false, status: 413 };
+        serverFiles.set(payload.path, payload.content);
+        return { ok: true, status: 200, updatedAt: nextIso() };
+      },
+    });
+    const t0 = nextIso();
+    ctrl.syncSavedFiles([{ path: "A", content: "a".repeat(20), updatedAt: t0 }]);
+    // Local file creation confirms B at 0 bytes with t1
+    const t1 = nextIso();
+    ctrl.recordSavedContent("B", "", t1);
+
+    // Another tab grows B to 80 bytes at fresher server timestamp t2 > t1
+    const t2 = nextIso();
+    serverFiles.set("B", "b".repeat(80));
+    ctrl.syncSavedFiles([
+      { path: "A", content: "a".repeat(20), updatedAt: t0 },
+      { path: "B", content: "b".repeat(80), updatedAt: t2 },
+    ]);
+
+    // Stale GET with older t1 (0 bytes) must be ignored
+    ctrl.syncSavedFiles([{ path: "B", content: "", updatedAt: t1 }]);
+
+    // Apply A60 fails 413 (60 + 80 = 140 > 120); shrinking B to 10 (< 80) MUST now unblock A!
+    expect(
+      await ctrl.applyAiSnippet("A", "a".repeat(60), {
+        clientApplyId: "app-a",
+        messageId: "m1",
+        linesInserted: 1,
+      })
+    ).toBe(false);
+    ctrl.scheduleManualSave("B", "b".repeat(10));
+    expect(await ctrl.flushAllDirtyFiles()).toBe(true);
+    expect(ctrl.hasDirtyFiles()).toBe(false);
+    ctrl.dispose();
+  });
+
+  it("returns true from an empty-dirty flush even if the candidate types while a file creation is in flight", async () => {
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    const ctrl = createWorkspaceSaveController({
+      putFile: async () => ({ ok: true, status: 200 }),
+    });
+    ctrl.syncSavedFiles([{ path: "A", content: "v0" }]);
+
+    // Start New File on the serialized chain while nothing is dirty
+    const createPromise = ctrl.enqueueSerialized(async () => {
+      await createGate;
+      ctrl.recordSavedContent("NEW", "", "2026-12-28T10:00:05.000Z");
+      return true;
+    });
+    const flushPromise = ctrl.flushAllDirtyFiles();
+    // Candidate types in A before creation completes
+    ctrl.scheduleManualSave("A", "v1");
+    releaseCreate();
+
+    expect(await createPromise).toBe(true);
+    expect(await flushPromise).toBe(true);
+    expect(ctrl.hasDirtyFiles()).toBe(true);
+    expect(await ctrl.flushAllDirtyFiles()).toBe(true);
+    expect(ctrl.hasDirtyFiles()).toBe(false);
+    ctrl.dispose();
+  });
 });
