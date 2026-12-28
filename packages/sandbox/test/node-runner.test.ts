@@ -1432,8 +1432,13 @@ describe("packages/sandbox — Node / TypeScript runner", () => {
         expectInStdout: "[stdout truncated at 16 KiB]",
       },
       {
-        name: "multibyte UTF-8 stdout truncated safely on code-point boundaries",
-        code: 'import test from "node:test";\ntest("utf8_out", () => { process.stdout.write("🚀".repeat(5_000)); });\n',
+        name: "exact 16 KiB chunk followed by 5-byte chunk still emits truncation notice",
+        code: 'import test from "node:test";\ntest("exact_boundary", () => { process.stdout.write("A".repeat(16384)); process.stdout.write("extra"); });\n',
+        expectInStdout: "[stdout truncated at 16 KiB]",
+      },
+      {
+        name: "non-aligned multibyte UTF-8 stdout truncated cleanly without U+FFFD replacement chars",
+        code: 'import test from "node:test";\ntest("utf8_out", () => { process.stdout.write("x" + "🚀".repeat(5_000)); });\n',
         expectInStdout: "[stdout truncated at 16 KiB]",
       },
     ];
@@ -1448,6 +1453,7 @@ describe("packages/sandbox — Node / TypeScript runner", () => {
       expect(res.passedCount, sc.name).toBe(1);
       expect(res.totalCount, sc.name).toBe(1);
       expect(res.stdout, sc.name).toContain(sc.expectInStdout);
+      expect(res.stdout, sc.name).not.toContain("\uFFFD");
     }
   });
 });

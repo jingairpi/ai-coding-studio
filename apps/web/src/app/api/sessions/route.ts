@@ -9,7 +9,7 @@ import {
   RubricSchema,
   type CodeFile,
 } from "@ais/shared";
-import { decryptSecret, encryptSecret, sha256Hex } from "@ais/ai";
+import { decryptSecret, encryptSecret, hasUsableModelKey, sha256Hex } from "@ais/ai";
 import { requireStaff } from "@/lib/auth";
 import { appendTimelineEvent } from "@/lib/event-bus";
 import { ensureDbReady, prisma } from "@/lib/prisma";
@@ -17,6 +17,7 @@ import {
   checkAndEnforceTimeout,
   createWorkspaceSnapshot,
   recoverInterruptedSessionsOnce,
+  toRuntimeModelConfig,
 } from "@/lib/session-service";
 
 export async function GET(req: Request) {
@@ -139,11 +140,7 @@ export async function POST(req: Request) {
       process.env.AIS_ALLOW_TRUSTED_LOCAL_FALLBACK !== "true";
 
     const hasUsableKey = (m: (typeof enabledModels)[number]) =>
-      Boolean(
-        m.encryptedApiKey ||
-          (m.apiKeyEnvVar && process.env[m.apiKeyEnvVar]?.trim()) ||
-          m.provider === "MOCK"
-      );
+      hasUsableModelKey(toRuntimeModelConfig(m));
 
     const pickDefault = (role: "CODING" | "EVALUATOR") => {
       const eligible = enabledModels.filter(

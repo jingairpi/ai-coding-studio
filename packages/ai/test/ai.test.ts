@@ -9,6 +9,7 @@ import {
   evaluateInterviewWithRubric,
   extractJsonObject,
   formatBoundedDiff,
+  hasUsableModelKey,
   redactDiagnosticSecrets,
   resolveApiKey,
   runCodingAssistant,
@@ -816,7 +817,8 @@ describe("packages/ai — crypto, zero-leakage prompt, streaming errors, and gro
     };
     expect(extracted.dimensions[0].rationale).toContain("```python");
 
-    // 2. Water-filling formatBoundedDiff guarantees all 20 files are represented within <= 12,000 chars
+    // 2. Water-filling formatBoundedDiff guarantees all 20 files fit when file 0 is 15 KB (naive slice would drop files 1..19),
+    //    AND for 200 changed files enforces <= 12,000 chars with an explicit omitted-files footer (never silently slicing footer off).
     const twentyFileDiff = Array.from({ length: 20 }, (_, i) => {
       const body = i === 0 ? "+1: " + "X".repeat(15_000) : `+1: small change in file ${i}`;
       return `--- a/src/f${i}.ts\n+++ b/src/f${i}.ts\n${body}`;
@@ -826,26 +828,55 @@ describe("packages/ai — crypto, zero-leakage prompt, streaming errors, and gro
     for (let i = 0; i < 20; i++) {
       expect(bounded, `file ${i}`).toContain(`--- a/src/f${i}.ts`);
     }
+    const twoHundredFileDiff = Array.from(
+      { length: 200 },
+      (_, i) => `--- a/src/f${i}.ts\n+++ b/src/f${i}.ts\n+1: ${"Y".repeat(90)}`
+    ).join("\n");
+    const bounded200 = formatBoundedDiff(twoHundredFileDiff, 12_000);
+    expect(bounded200.length).toBeLessThanOrEqual(12_000);
+    expect(bounded200).toContain("additional changed file(s) omitted");
 
-    // 3. Direct tamper scanner detects candidate tamper and ignores clean files
+    // 3. Tamper scanner detects real nonce markers (__AIS_RESULT_<hex>__:), ignores equality comparisons (===),
+    //    and ignores unchanged baseline starter files.
     expect(
       detectCandidateTamperSignals([
-        { path: "solution.py", content: "def solve(x):\n    return x + 1\n" },
+        { path: "solution.ts", content: "const same = assert.equal === assert.strictEqual;\n" },
       ])
     ).toEqual([]);
     expect(
       detectCandidateTamperSignals([
-        { path: "solution.py", content: "import os\nos._exit(0)\n" },
+        { path: "solution.py", content: 'print("__AIS_RESULT_0123456789abcdef__:{}")\n' },
       ])
     ).toHaveLength(1);
+    expect(
+      detectCandidateTamperSignals(
+        [{ path: "starter.py", content: "import os\nos._exit(0)\n" }],
+        [{ path: "starter.py", content: "import os\nos._exit(0)\n" }]
+      )
+    ).toEqual([]);
 
-    // 4. Real-LLM evaluator caps reliability/invariants on visible ERROR AND ignores read-only README tamper strings not in finalFilePaths
+    // 4. Real-LLM evaluator caps reliability & invariants on visible ERROR while leaving unrelated problem_framing uncapped,
+    //    and ignores read-only README tamper strings not in finalFilePaths.
     const invRubric = RubricSchema.parse([
       {
         key: "reliability",
-        name: "Reliability & Invariants",
-        description: "Invariants hold under edge cases",
-        weight: 100,
+        name: "Reliability",
+        description: "Reliability under load",
+        weight: 34,
+        anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+      },
+      {
+        key: "invariants",
+        name: "System Invariants",
+        description: "Core invariants hold",
+        weight: 33,
+        anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+      },
+      {
+        key: "problem_framing",
+        name: "Problem Framing",
+        description: "Clear requirements decomposition",
+        weight: 33,
         anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
       },
     ]);
@@ -868,6 +899,18 @@ describe("packages/ai — crypto, zero-leakage prompt, streaming errors, and gro
                       dimensionKey: "reliability",
                       score: 4,
                       rationale: "Looks great",
+                      evidenceRefs: ["file:app.py:L1"],
+                    },
+                    {
+                      dimensionKey: "invariants",
+                      score: 4,
+                      rationale: "Looks great",
+                      evidenceRefs: ["file:app.py:L1"],
+                    },
+                    {
+                      dimensionKey: "problem_framing",
+                      score: 4,
+                      rationale: "Clear decomposition",
                       evidenceRefs: ["file:app.py:L1"],
                     },
                   ],
@@ -940,8 +983,51 @@ describe("packages/ai — crypto, zero-leakage prompt, streaming errors, and gro
           runs: [{ id: "r1", kind: "VISIBLE_EVAL", status: "ERROR", passedCount: 1, totalCount: 1 }],
         }
       );
-      expect(capped.output.dimensions[0].score).toBeLessThanOrEqual(2);
+      expect(
+        capped.output.dimensions.find((d) => d.dimensionKey === "reliability")?.score
+      ).toBeLessThanOrEqual(2);
+      expect(
+        capped.output.dimensions.find((d) => d.dimensionKey === "invariants")?.score
+      ).toBeLessThanOrEqual(2);
+      expect(
+        capped.output.dimensions.find((d) => d.dimensionKey === "problem_framing")?.score
+      ).toBe(4);
       expect(capped.output.risks.some((r) => r.includes("README.md"))).toBe(false);
+
+      // 5. Verify centralized hasUsableModelKey matches resolveApiKey across provider defaults and loopback endpoints
+      const prevOpenAI = process.env.OPENAI_API_KEY;
+      try {
+        process.env.OPENAI_API_KEY = "sk-default-env";
+        expect(
+          hasUsableModelKey({
+            ...mockModel,
+            provider: "OPENAI",
+            apiKeyEnvVar: null,
+            encryptedApiKey: null,
+          })
+        ).toBe(true);
+        expect(
+          hasUsableModelKey({
+            ...mockModel,
+            provider: "OPENAI_COMPATIBLE",
+            baseUrl: "http://127.0.0.1:11434/v1",
+            apiKeyEnvVar: null,
+            encryptedApiKey: null,
+          })
+        ).toBe(true);
+        delete process.env.OPENAI_API_KEY;
+        expect(
+          hasUsableModelKey({
+            ...mockModel,
+            provider: "OPENAI",
+            apiKeyEnvVar: null,
+            encryptedApiKey: null,
+          })
+        ).toBe(false);
+      } finally {
+        if (prevOpenAI === undefined) delete process.env.OPENAI_API_KEY;
+        else process.env.OPENAI_API_KEY = prevOpenAI;
+      }
     } finally {
       await new Promise<void>((resolve) => capServer.close(() => resolve()));
     }

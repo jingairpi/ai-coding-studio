@@ -78,7 +78,7 @@ After initial sign-in as the bootstrapped Admin, configure an enabled real LLM m
    - Set strong non-placeholder random secrets (do not leave `CHANGE_ME*`), matching `POSTGRES_PASSWORD` & `DATABASE_URL`, and `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` in `deploy/k8s/03-config-and-secret.yaml` (`04-postgres.yaml` reads `POSTGRES_PASSWORD` from the same Secret; for production HA, point `DATABASE_URL` to managed Cloud SQL / RDS and remove `04-postgres.yaml` from `kustomization.yaml`)
    - Update your hostname and `tls:` secret in `deploy/k8s/06-ingress.yaml`
    - After initial sign-in as the bootstrapped Admin, configure an enabled real LLM model profile (`OPENAI`, `ANTHROPIC`, `GOOGLE`, or `OPENAI_COMPATIBLE`) in **Admin -> AI Models** before creating production sessions (strict production blocks using `MOCK` as an evaluator unless `AIS_ALLOW_MOCK_EVALUATOR_IN_PROD=true`).
-3. **Apply manifests & verify**:
+3. **Fresh cluster bootstrap**:
    ```bash
    kubectl apply -k deploy/k8s/
    kubectl -n ai-coding-studio wait --for=condition=complete job/ai-coding-studio-db-init --timeout=180s
@@ -87,5 +87,16 @@ After initial sign-in as the bootstrapped Admin, configure an enabled real LLM m
    kubectl -n ai-coding-studio port-forward svc/ai-coding-studio 3100:80
    # In a second terminal:
    curl http://127.0.0.1:3100/api/health
+   ```
+4. **Live production upgrade ordering (migration barrier before Deployment rollout)**:
+   Never roll out a new application Deployment image in parallel with an unfinished schema migration. Always run and await the migration Job **before** updating `deployment/ai-coding-studio`:
+   ```bash
+   # 1) Delete any prior completed db-init Job, apply the new image's Job, and wait for completion FIRST
+   kubectl -n ai-coding-studio delete job ai-coding-studio-db-init --ignore-not-found
+   kubectl apply -f deploy/k8s/04b-db-init-job.yaml
+   kubectl -n ai-coding-studio wait --for=condition=complete job/ai-coding-studio-db-init --timeout=180s
+   # 2) Only after migrations complete, roll out the new application Deployment
+   kubectl apply -f deploy/k8s/05-deployment.yaml
+   kubectl -n ai-coding-studio rollout status deployment/ai-coding-studio
    ```
    Confirm your CNI enforces `NetworkPolicy` (e.g., Cilium, Calico, GKE Dataplane, AWS VPC CNI) so `ais-sandbox/sandbox-deny-all` blocks all egress from candidate Pods. Note that community Ingress NGINX maintenance ended in March 2026 — replace `deploy/k8s/06-ingress.yaml` with your cluster's maintained Ingress or Gateway API controller (preserving sticky session affinity and SSE streaming timeouts). For ongoing production releases using versioned migrations instead of `db push`, first generate a baseline migration from the **pre-upgrade** schema that already exists in production, mark only that baseline as applied (`node /opt/prisma-cli/node_modules/prisma/build/index.js migrate resolve --applied <baseline_migration> --schema=apps/web/prisma/schema.prisma`), then generate a separate incremental migration for any new schema changes (such as `ALTER TABLE "ExecutionRun" ADD COLUMN "testNameFilter" TEXT;`) against a staging PostgreSQL instance (`PRISMA_PROVIDER=postgresql node scripts/prisma-prepare.mjs && npx prisma migrate dev --schema=apps/web/prisma/schema.prisma --name <change>`), and execute `node /opt/prisma-cli/node_modules/prisma/build/index.js migrate deploy --schema=apps/web/prisma/schema.prisma` in `04b-db-init-job.yaml` before rolling out the new application image.

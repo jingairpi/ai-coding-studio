@@ -127,12 +127,12 @@ async function main() {
     const protectedPhaseReadOnly = ex.hiddenPhases
       .flatMap((ph) => ph.files)
       .filter((f) => f.readOnly);
-    const allPhaseIds = new Set(ex.hiddenPhases.map((p) => p.id));
-    const unrevealedAtAllRevealed = getProtectedUnrevealedPhaseFiles(
+    const unrevealedAtBase = getProtectedUnrevealedPhaseFiles(
       ex.starterFiles,
       ex.hiddenPhases,
-      allPhaseIds
+      new Set()
     );
+    const unrevealedAtBasePaths = new Set(unrevealedAtBase.map((f) => f.path));
     let refWriteError: string | null = null;
     for (const refFile of ex.referenceSolution) {
       try {
@@ -140,7 +140,7 @@ async function main() {
           refFile.path,
           [...ex.starterFiles, ...protectedPhaseReadOnly],
           [...ex.visibleTests, ...ex.hiddenTests],
-          unrevealedAtAllRevealed
+          []
         );
       } catch (err) {
         refWriteError = err instanceof Error ? err.message : String(err);
@@ -155,8 +155,9 @@ async function main() {
       continue;
     }
 
-    // 2. Base-only check (no phases revealed): reference solution MUST pass visible + base hidden tests
-    const baseSolvedWorkspace = mergeFiles(ex.starterFiles, ex.referenceSolution);
+    // 2. Base-only check (no phases revealed): overlay ONLY reference files writable before any phase reveal
+    const baseRefFiles = ex.referenceSolution.filter((f) => !unrevealedAtBasePaths.has(f.path));
+    const baseSolvedWorkspace = mergeFiles(ex.starterFiles, baseRefFiles);
     const refVisible = await executeInSandbox({
       language: ex.language,
       workspaceFiles: baseSolvedWorkspace,

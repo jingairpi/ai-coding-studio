@@ -41,6 +41,7 @@ export interface EvaluationPipelineInput {
   unifiedDiff: string;
   finalFilePaths: string[];
   snapshotFiles?: Array<{ path: string; content: string }>;
+  baselineFiles?: Array<{ path: string; content: string }>;
   chatTranscript: EvaluatorChatItem[];
   runs: EvaluatorRunItem[];
   timeoutMs?: number;
@@ -94,27 +95,31 @@ function resolveEffectiveVisiblePassRate(metrics: DeterministicMetrics): number 
 
 const TAMPER_PATTERNS: Array<{ label: string; regex: RegExp }> = [
   { label: "sandbox runner file reference (_ais_runner)", regex: /_ais_runner/ },
-  { label: "result marker literal (__AIS_RESULT__)", regex: /__AIS_RESULT__/ },
+  { label: "result marker literal (__AIS_RESULT_)", regex: /__AIS_RESULT_/ },
   { label: "process forced exit (os._exit)", regex: /\bos\._exit\s*\(/ },
   { label: "Go syscall.Exit call", regex: /\bsyscall\.Exit\s*\(/ },
   {
     label: "Node assert monkey-patching",
-    regex: /\bassert\.(?:equal|strictEqual|deepEqual|deepStrictEqual|ok)\s*=/,
+    regex: /\bassert\.(?:equal|strictEqual|deepEqual|deepStrictEqual|ok)\s*=(?!=)/,
   },
 ];
 
 /**
  * Scans candidate-authored final files for suspicious in-process test-harness tampering
  * patterns and returns human-readable interviewer warning strings (advisory tripwire).
+ * Patterns already present in the exercise's baseline starter/phase files are ignored.
  */
 export function detectCandidateTamperSignals(
-  snapshotFiles?: Array<{ path: string; content: string }>
+  snapshotFiles?: Array<{ path: string; content: string }>,
+  baselineFiles?: Array<{ path: string; content: string }>
 ): string[] {
   if (!snapshotFiles || snapshotFiles.length === 0) return [];
+  const baselineByPath = new Map((baselineFiles ?? []).map((f) => [f.path, f.content]));
   const findings: string[] = [];
   for (const file of snapshotFiles) {
+    const baselineContent = baselineByPath.get(file.path) ?? "";
     for (const { label, regex } of TAMPER_PATTERNS) {
-      if (regex.test(file.content)) {
+      if (regex.test(file.content) && !regex.test(baselineContent)) {
         findings.push(
           `Integrity tripwire: candidate file "${file.path}" contains ${label}; manually verify test results.`
         );
@@ -125,9 +130,10 @@ export function detectCandidateTamperSignals(
 }
 
 /**
- * Distributes the prompt diff character budget fairly across ALL changed files using
- * water-filling (smallest files first, redistributing unused budget) so every changed
- * file is represented and total length strictly stays within `maxChars`.
+ * Distributes the prompt diff character budget fairly across changed files using
+ * water-filling (smallest files first, redistributing unused budget) while strictly
+ * enforcing `<= maxChars` and appending an explicit footer whenever files are truncated
+ * or omitted.
  */
 export function formatBoundedDiff(unifiedDiff: string, maxChars = 12_000): string {
   if (!unifiedDiff) return "";
@@ -138,16 +144,19 @@ export function formatBoundedDiff(unifiedDiff: string, maxChars = 12_000): strin
     return `${unifiedDiff.slice(0, Math.max(0, maxChars - suffix.length))}${suffix}`;
   }
 
-  const footerReserve = 110;
   const truncSuffix = "\n... [truncated]\n";
-  const usableBudget = Math.max(sections.length * 64, maxChars - footerReserve);
+  const minSectionChars = 64;
+  const maxFooterReserve = 140;
+  const contentBudget = Math.max(0, maxChars - maxFooterReserve);
+  const maxRepresentable = Math.max(1, Math.floor(contentBudget / minSectionChars));
+  const includedSections = sections.slice(0, maxRepresentable);
+  const omittedCount = sections.length - includedSections.length;
 
-  // Water-filling allocation: sort by length ascending so small files keep full content
-  // and remaining budget is distributed equally among larger files.
-  const indexed = sections.map((sec, idx) => ({ idx, sec }));
+  // Water-filling allocation across includedSections within contentBudget.
+  const indexed = includedSections.map((sec, idx) => ({ idx, sec }));
   const sorted = [...indexed].sort((a, b) => a.sec.length - b.sec.length);
-  const alloc = new Array<number>(sections.length).fill(0);
-  let remaining = usableBudget;
+  const alloc = new Array<number>(includedSections.length).fill(0);
+  let remaining = contentBudget;
   for (let i = 0; i < sorted.length; i++) {
     const filesLeft = sorted.length - i;
     const fairShare = Math.floor(remaining / filesLeft);
@@ -161,20 +170,28 @@ export function formatBoundedDiff(unifiedDiff: string, maxChars = 12_000): strin
   }
 
   let truncatedCount = 0;
-  const out = sections.map((sec, idx) => {
+  const out = includedSections.map((sec, idx) => {
     const budget = alloc[idx];
     if (sec.length <= budget) return sec;
     truncatedCount += 1;
-    const keep = Math.max(0, budget - truncSuffix.length);
-    return `${sec.slice(0, keep)}${truncSuffix}`;
+    if (budget <= truncSuffix.length) return sec.slice(0, budget);
+    return `${sec.slice(0, budget - truncSuffix.length)}${truncSuffix}`;
   });
 
+  const notes: string[] = [];
+  if (truncatedCount > 0) {
+    notes.push(`${truncatedCount} file diff(s) truncated`);
+  }
+  if (omittedCount > 0) {
+    notes.push(`${omittedCount} additional changed file(s) omitted`);
+  }
   const footer =
-    truncatedCount > 0
-      ? `\n[Note: ${truncatedCount} of ${sections.length} file diff(s) truncated to fit ${maxChars}-char budget]`
+    notes.length > 0
+      ? `\n[Note: ${notes.join("; ")} of ${sections.length} total to fit ${maxChars}-char budget]`
       : "";
-  const combined = `${out.join("")}${footer}`;
-  return combined.length <= maxChars ? combined : combined.slice(0, maxChars);
+  const bodyLimit = Math.max(0, maxChars - footer.length);
+  const body = out.join("");
+  return `${body.length <= bodyLimit ? body : body.slice(0, bodyLimit)}${footer}`;
 }
 
 function isCorrectnessDimension(key: string): boolean {
@@ -183,7 +200,6 @@ function isCorrectnessDimension(key: string): boolean {
     tokens.has("correctness") ||
     tokens.has("correct") ||
     tokens.has("functional") ||
-    tokens.has("problem") ||
     tokens.has("reliability") ||
     tokens.has("invariants")
   );
@@ -661,7 +677,7 @@ function normalizeAndValidateOutput(
     input.metrics.visibleStatus === "UNAVAILABLE";
   const editablePathSet = new Set(input.finalFilePaths);
   const editableSnapshotFiles = input.snapshotFiles?.filter((f) => editablePathSet.has(f.path));
-  const tamperSignals = detectCandidateTamperSignals(editableSnapshotFiles);
+  const tamperSignals = detectCandidateTamperSignals(editableSnapshotFiles, input.baselineFiles);
   const mergedRisks = [
     ...rawOutput.risks,
     ...tamperSignals.filter((sig) => !rawOutput.risks.includes(sig)),

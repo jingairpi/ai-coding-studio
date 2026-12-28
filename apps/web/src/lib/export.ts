@@ -10,6 +10,7 @@ import {
 } from "@ais/shared";
 import { z } from "zod";
 import { prisma } from "./prisma.ts";
+import { extractLegacyRunFilterBySeq } from "./session-service.ts";
 
 function escapeHtml(str: string): string {
   return str
@@ -113,18 +114,7 @@ export async function buildSessionExportPacket(
       }
     : null;
 
-  const legacyRunFilterBySeq = new Map<number, string>();
-  for (const evt of session.timeline) {
-    if (evt.type !== "RUN_COMPLETED") continue;
-    try {
-      const p = JSON.parse(evt.payloadJson) as { testNameFilter?: string };
-      if (typeof p.testNameFilter === "string" && p.testNameFilter.trim()) {
-        legacyRunFilterBySeq.set(evt.seq, p.testNameFilter);
-      }
-    } catch {
-      // ignore
-    }
-  }
+  const legacyRunFilterBySeq = extractLegacyRunFilterBySeq(session.timeline);
 
   return {
     exportedAt: new Date().toISOString(),

@@ -18,6 +18,7 @@ import { executeInSandbox } from "@ais/sandbox";
 import {
   detectCandidateTamperSignals,
   evaluateInterviewWithRubric,
+  hasUsableModelKey,
   redactDiagnosticSecrets,
   sha256Hex,
   type RuntimeModelConfig,
@@ -43,11 +44,7 @@ export function serializeModelProfile(model: ModelProfile) {
     roleScope: model.roleScope,
     baseUrl: model.baseUrl,
     apiKeyEnvVar: model.apiKeyEnvVar,
-    hasApiKey: Boolean(
-      model.encryptedApiKey ||
-        (model.apiKeyEnvVar && process.env[model.apiKeyEnvVar]?.trim()) ||
-        model.provider === "MOCK"
-    ),
+    hasApiKey: hasUsableModelKey(toRuntimeModelConfig(model)),
     maskedKeyHint: model.maskedKeyHint,
     temperature: model.temperature,
     maxOutputTokens: model.maxOutputTokens,
@@ -140,7 +137,7 @@ export function toCandidateSessionDTO(
     },
     revealedPhases,
     aiBudget: {
-      modelDisplayName: session.codingModel?.name ?? "AI Assistant",
+      modelDisplayName: aiPolicy.codingModel?.name ?? session.codingModel?.name ?? "AI Assistant",
       allowFileContext: aiPolicy.allowFileContext,
       maxTurns: aiPolicy.maxTurns,
       turnsUsed: session.aiTurnsUsed,
@@ -221,6 +218,24 @@ export function toCandidateSessionDTO(
   };
 }
 
+export function extractLegacyRunFilterBySeq(
+  events: ReadonlyArray<{ seq: number; type?: string; payloadJson: string }>
+): Map<number, string> {
+  const map = new Map<number, string>();
+  for (const evt of events) {
+    if (evt.type !== undefined && evt.type !== "RUN_COMPLETED") continue;
+    try {
+      const p = JSON.parse(evt.payloadJson || "{}") as { testNameFilter?: unknown };
+      if (typeof p.testNameFilter === "string" && p.testNameFilter.trim()) {
+        map.set(evt.seq, p.testNameFilter);
+      }
+    } catch {
+      // ignore malformed historical payload
+    }
+  }
+  return map;
+}
+
 export async function loadLegacyRunFilterBySeq(
   db: Pick<typeof prisma, "timelineEvent">,
   sessionId: string,
@@ -229,26 +244,9 @@ export async function loadLegacyRunFilterBySeq(
   if (!visibleRuns.some((r) => r.testNameFilter === null)) return undefined;
   const runEvents = await db.timelineEvent.findMany({
     where: { sessionId, type: "RUN_COMPLETED" },
-    select: { payloadJson: true },
+    select: { seq: true, payloadJson: true },
   });
-  const map = new Map<number, string>();
-  for (const evt of runEvents) {
-    try {
-      const p = JSON.parse(evt.payloadJson || "{}") as {
-        runSeq?: unknown;
-        testNameFilter?: unknown;
-      };
-      if (
-        typeof p.runSeq === "number" &&
-        typeof p.testNameFilter === "string" &&
-        p.testNameFilter.trim()
-      ) {
-        map.set(p.runSeq, p.testNameFilter);
-      }
-    } catch {
-      // ignore malformed historical payload
-    }
-  }
+  const map = extractLegacyRunFilterBySeq(runEvents);
   return map.size > 0 ? map : undefined;
 }
 
@@ -965,6 +963,49 @@ export async function runEvaluationPipeline(
       });
     }
 
+    // Build baseline files & run candidate tamper detection BEFORE throwing on UNAVAILABLE
+    // so tampering attempts (e.g. os._exit) are always surfaced to interviewers.
+    const tamperBaselineMap = new Map<string, CodeFile>();
+    for (const f of problemSnapshot.starterFiles) tamperBaselineMap.set(f.path, f);
+    for (const ph of revealedPhases) {
+      for (const f of ph.files) tamperBaselineMap.set(f.path, f);
+    }
+    const tamperBaselineFiles = Array.from(tamperBaselineMap.values()).map((f) => ({
+      path: f.path,
+      content: f.content,
+    }));
+    const tamperWarnings = detectCandidateTamperSignals(
+      frozenFiles.filter((f) => !f.readOnly).map((f) => ({ path: f.path, content: f.content })),
+      tamperBaselineFiles
+    );
+    const existingTamperDetails = new Set<string>();
+    for (const evt of session.timeline) {
+      if (evt.type !== "INTEGRITY_SIGNAL") continue;
+      try {
+        const p = JSON.parse(evt.payloadJson) as { signal?: string; detail?: string };
+        if (p.signal === "RUNNER_TAMPER" && p.detail) {
+          existingTamperDetails.add(p.detail);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    for (const warning of tamperWarnings) {
+      if (existingTamperDetails.has(warning)) continue;
+      existingTamperDetails.add(warning);
+      await appendTimelineEvent({
+        sessionId,
+        type: "INTEGRITY_SIGNAL",
+        actorRole: "SYSTEM",
+        visibility: "INTERVIEWER_ONLY",
+        payload: {
+          signal: "RUNNER_TAMPER",
+          evaluationEpoch,
+          detail: warning,
+        },
+      });
+    }
+
     if (visibleEval.status === "UNAVAILABLE" || hiddenEval?.status === "UNAVAILABLE") {
       const outageDetail =
         visibleEval.status === "UNAVAILABLE"
@@ -1110,44 +1151,6 @@ export async function runEvaluationPipeline(
       totalCount: r.totalCount,
     }));
 
-    const tamperWarnings = detectCandidateTamperSignals(
-      frozenFiles.filter((f) => !f.readOnly).map((f) => ({ path: f.path, content: f.content }))
-    );
-    const existingTamperDetails = new Set<string>();
-    for (const evt of session.timeline) {
-      if (evt.type !== "INTEGRITY_SIGNAL") continue;
-      try {
-        const p = JSON.parse(evt.payloadJson) as {
-          signal?: string;
-          detail?: string;
-          evaluationEpoch?: number;
-        };
-        if (
-          p.signal === "RUNNER_TAMPER" &&
-          p.detail &&
-          (p.evaluationEpoch === undefined || p.evaluationEpoch === evaluationEpoch)
-        ) {
-          existingTamperDetails.add(p.detail);
-        }
-      } catch {
-        // ignore
-      }
-    }
-    for (const warning of tamperWarnings) {
-      if (existingTamperDetails.has(warning)) continue;
-      await appendTimelineEvent({
-        sessionId,
-        type: "INTEGRITY_SIGNAL",
-        actorRole: "SYSTEM",
-        visibility: "INTERVIEWER_ONLY",
-        payload: {
-          signal: "RUNNER_TAMPER",
-          evaluationEpoch,
-          detail: warning,
-        },
-      });
-    }
-
     const aiPolicy = parseJsonWithSchema(session.aiPolicySnapshotJson, AiPolicySnapshotSchema);
     const evalRes = await evaluateInterviewWithRubric(
       toRuntimeModelConfig(session.evaluatorModel, aiPolicy.evaluatorModel),
@@ -1161,6 +1164,7 @@ export async function runEvaluationPipeline(
         unifiedDiff,
         finalFilePaths: frozenFiles.filter((f) => !f.readOnly).map((f) => f.path),
         snapshotFiles: frozenFiles.map((f) => ({ path: f.path, content: f.content })),
+        baselineFiles: tamperBaselineFiles,
         chatTranscript: frozenMessages.map((m) => ({
           id: m.id,
           role: m.role as "USER" | "ASSISTANT",

@@ -241,6 +241,9 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   const dirtyContentsRef = useRef<
     Map<string, { content: string; rev: number; source: "MANUAL" | "AI_APPLY" | "AI_UNDO" }>
   >(new Map());
+  const pendingApplyAttrRef = useRef<
+    Map<string, { messageId: string; linesInserted: number; rev: number }>
+  >(new Map());
   const saveChainsRef = useRef<Map<string, Promise<boolean>>>(new Map());
   const lastPeriodicSnapshotAtRef = useRef<number>(Date.now());
   const reconcilerRef = useRef<CoalescedReconciler | null>(null);
@@ -862,6 +865,33 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             if (dirtyContentsRef.current.get(path)?.rev === targetRev) {
               dirtyContentsRef.current.delete(path);
             }
+            const pendingAttr = pendingApplyAttrRef.current.get(path);
+            if (source === "AI_APPLY" && pendingAttr && pendingAttr.rev === targetRev) {
+              pendingApplyAttrRef.current.delete(path);
+              void fetch("/api/candidate/events", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  kind: "AI_CODE_APPLIED",
+                  messageId: pendingAttr.messageId,
+                  filePath: path,
+                  linesInserted: pendingAttr.linesInserted,
+                  mode: "REPLACE_FILE",
+                }),
+              }).catch(() => undefined);
+              setSession((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      aiMessages: prev.aiMessages.map((m) =>
+                        m.id === pendingAttr.messageId
+                          ? { ...m, appliedCount: m.appliedCount + 1 }
+                          : m
+                      ),
+                    }
+                  : prev
+              );
+            }
             setSaveState(dirtyContentsRef.current.size === 0 ? "saved" : "dirty");
             return true;
           }
@@ -1422,6 +1452,11 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       saveTimersRef.current.delete(target.path);
     }
     const rev = markDirty(target.path, code, "AI_APPLY");
+    pendingApplyAttrRef.current.set(target.path, {
+      messageId,
+      linesInserted: code.split("\n").length,
+      rev,
+    });
     setDiffBaselines((prev) => ({
       ...prev,
       [target.path]: { baseline: previousContent, messageId },
@@ -1430,30 +1465,11 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
 
     const ok = await persistFile(target.path, code, false, rev, "AI_APPLY");
     if (!ok) {
-      setChatError(`Could not save applied code to "${target.path}".`);
+      setChatError(
+        `Could not save applied code to "${target.path}". Changes remain queued and will retry before running tests or submitting.`
+      );
       return;
     }
-    await fetch("/api/candidate/events", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        kind: "AI_CODE_APPLIED",
-        messageId,
-        filePath: target.path,
-        linesInserted: code.split("\n").length,
-        mode: "REPLACE_FILE",
-      }),
-    });
-    setSession((prev) =>
-      prev
-        ? {
-            ...prev,
-            aiMessages: prev.aiMessages.map((m) =>
-              m.id === messageId ? { ...m, appliedCount: m.appliedCount + 1 } : m
-            ),
-          }
-        : prev
-    );
   }
 
   async function logHunkReview(filePath: string, messageId: string, action: "KEEP" | "UNDO", count = 1) {

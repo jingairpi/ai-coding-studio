@@ -81,6 +81,7 @@ vi.mock("@/lib/session-service", () => ({
 }));
 
 import { PUT as saveFilePUT } from "../src/app/api/candidate/files/route.ts";
+import { appendTimelineEventInTx, broadcastTimelineEvent } from "@/lib/event-bus";
 
 describe("apps/web — PUT /api/candidate/files quota with revealed editable phases", () => {
   beforeEach(() => {
@@ -115,15 +116,38 @@ describe("apps/web — PUT /api/candidate/files quota with revealed editable pha
     ];
   });
 
-  it("allows saving existing starter and revealed phase files when official editable files exceed 50", async () => {
+  it("allows saving existing starter and revealed phase files when official editable files exceed 50 and writes FILE_SAVED inside the transaction only on content change", async () => {
+    vi.mocked(appendTimelineEventInTx).mockClear();
+    vi.mocked(broadcastTimelineEvent).mockClear();
+
     const resStarter = await saveFilePUT(
       new Request("http://localhost/api/candidate/files", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: "src/mod_0.py", content: "VAL = 99\n" }),
+        body: JSON.stringify({ path: "src/mod_0.py", content: "VAL = 99\n", source: "MANUAL" }),
       })
     );
     expect(resStarter.status).toBe(200);
+    expect(appendTimelineEventInTx).toHaveBeenCalledTimes(1);
+    expect(appendTimelineEventInTx).toHaveBeenCalledWith(
+      txMock,
+      expect.objectContaining({
+        type: "FILE_SAVED",
+        payload: expect.objectContaining({ path: "src/mod_0.py", source: "MANUAL" }),
+      })
+    );
+    expect(broadcastTimelineEvent).toHaveBeenCalledTimes(1);
+
+    // Unchanged save must skip redundant FILE_SAVED timeline event
+    const resUnchanged = await saveFilePUT(
+      new Request("http://localhost/api/candidate/files", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: "src/mod_0.py", content: "VAL = 99\n", source: "MANUAL" }),
+      })
+    );
+    expect(resUnchanged.status).toBe(200);
+    expect(appendTimelineEventInTx).toHaveBeenCalledTimes(1);
 
     const resPhase = await saveFilePUT(
       new Request("http://localhost/api/candidate/files", {

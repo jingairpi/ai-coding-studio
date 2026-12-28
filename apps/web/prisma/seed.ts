@@ -66,26 +66,42 @@ async function main() {
     },
   });
 
-  await prisma.modelProfile.upsert({
+  const ollamaEnabled = Boolean(process.env.OLLAMA_BASE_URL?.trim());
+  const existingOllama = await prisma.modelProfile.findUnique({
     where: { name: "Ollama Qwen2.5-Coder 14B (Local)" },
-    update: {},
-    create: {
-      name: "Ollama Qwen2.5-Coder 14B (Local)",
-      provider: "OPENAI_COMPATIBLE",
-      modelId: "qwen2.5-coder:14b",
-      roleScope: "BOTH",
-      baseUrl: process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434/v1",
-      encryptedApiKey: encryptSecret("ollama"),
-      maskedKeyHint: "olla...lama",
-      temperature: 0.2,
-      maxOutputTokens: 4096,
-      inputCostPer1k: 0,
-      outputCostPer1k: 0,
-      enabled: Boolean(process.env.OLLAMA_BASE_URL?.trim()),
-    },
   });
+  if (!existingOllama) {
+    await prisma.modelProfile.create({
+      data: {
+        name: "Ollama Qwen2.5-Coder 14B (Local)",
+        provider: "OPENAI_COMPATIBLE",
+        modelId: "qwen2.5-coder:14b",
+        roleScope: "BOTH",
+        baseUrl: process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434/v1",
+        encryptedApiKey: encryptSecret("ollama"),
+        maskedKeyHint: "olla...lama",
+        temperature: 0.2,
+        maxOutputTokens: 4096,
+        inputCostPer1k: 0,
+        outputCostPer1k: 0,
+        enabled: ollamaEnabled,
+      },
+    });
+  } else if (
+    !ollamaEnabled &&
+    existingOllama.enabled &&
+    existingOllama.baseUrl === "http://127.0.0.1:11434/v1" &&
+    existingOllama.maskedKeyHint === "olla...lama" &&
+    existingOllama.createdAt.getTime() === existingOllama.updatedAt.getTime()
+  ) {
+    // Disable unmodified legacy factory-default Ollama profile on upgrade when OLLAMA_BASE_URL is unset
+    await prisma.modelProfile.update({
+      where: { id: existingOllama.id },
+      data: { enabled: false },
+    });
+  }
 
-  await prisma.modelProfile.upsert({
+  const gpt6Luna = await prisma.modelProfile.upsert({
     where: { name: "GPT-6 Luna (OpenAI)" },
     update: {},
     create: {
@@ -96,11 +112,21 @@ async function main() {
       apiKeyEnvVar: "OPENAI_API_KEY",
       temperature: 0.2,
       maxOutputTokens: 4096,
-      inputCostPer1k: 0.002,
-      outputCostPer1k: 0.008,
+      inputCostPer1k: 0.0001,
+      outputCostPer1k: 0.0005,
       enabled: Boolean(process.env.OPENAI_API_KEY?.trim()),
     },
   });
+  if (
+    gpt6Luna.inputCostPer1k === 0.002 &&
+    gpt6Luna.outputCostPer1k === 0.008 &&
+    gpt6Luna.createdAt.getTime() === gpt6Luna.updatedAt.getTime()
+  ) {
+    await prisma.modelProfile.update({
+      where: { id: gpt6Luna.id },
+      data: { inputCostPer1k: 0.0001, outputCostPer1k: 0.0005 },
+    });
+  }
 
   await prisma.modelProfile.upsert({
     where: { name: "Claude Sonnet 4.6 (Anthropic)" },

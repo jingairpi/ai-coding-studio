@@ -103,6 +103,7 @@ interface SessionDetail {
     durationMs: number;
     stdout: string;
     stderr: string;
+    testNameFilter?: string | null;
     createdAt: string;
   }>;
   notes: Array<{
@@ -253,21 +254,26 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
 
   const [overrides, setOverrides] = useState<Record<string, { score?: number; note: string }>>({});
   const lastEvalKeyRef = useRef<string | null>(null);
+  const fetchSeqRef = useRef(0);
   const [interviewerSummary, setInterviewerSummary] = useState("");
   const [decision, setDecision] = useState("HIRE");
   const [decisionRationale, setDecisionRationale] = useState("");
   const [submittingDecision, setSubmittingDecision] = useState(false);
 
   const fetchSession = useCallback(async () => {
+    const reqId = ++fetchSeqRef.current;
     try {
       const res = await fetch(`/api/sessions/${sessionId}`);
+      if (reqId !== fetchSeqRef.current) return;
       if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));
+        if (reqId !== fetchSeqRef.current) return;
         setLoadError(errBody.error || `Unable to load interview session (HTTP ${res.status}).`);
         setLoading(false);
         return;
       }
       const data = await res.json();
+      if (reqId !== fetchSeqRef.current) return;
       const s: SessionDetail = data.session;
       setLoadError(null);
       setSession(s);
@@ -299,6 +305,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
       }
       setLoading(false);
     } catch {
+      if (reqId !== fetchSeqRef.current) return;
       setLoadError("Network error while loading interview session.");
       setLoading(false);
     }
@@ -1086,6 +1093,11 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
                                 ? "Final Visible Eval"
                                 : "Visible Tests"}
                           </span>
+                          {r.testNameFilter && (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-mono text-[10px]">
+                              single: {r.testNameFilter}
+                            </span>
+                          )}
                           <span className="ml-2 font-mono text-slate-600">
                             {r.passedCount}/{r.totalCount} passed
                           </span>

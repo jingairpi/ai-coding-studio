@@ -72,6 +72,16 @@ jobs:
       - name: Production Next.js build
         run: npm run build
 
+      - name: Validate Docker Compose and Kubernetes manifests
+        run: |
+          POSTGRES_PASSWORD=ci-postgres-pass \
+          SESSION_SECRET=ci-session-secret-not-for-production-32bytes \
+          APP_ENCRYPTION_KEY=ci-encryption-key-not-for-production-32bytes \
+          BOOTSTRAP_ADMIN_EMAIL=admin@example.com \
+          BOOTSTRAP_ADMIN_PASSWORD=ci-admin-pass-123 \
+          docker compose config --quiet
+          kubectl kustomize deploy/k8s > /dev/null
+
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
 

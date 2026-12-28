@@ -495,6 +495,7 @@ export async function executeInK8sPod(params: {
     let podMessage = "";
     let terminatedExitCode = 1;
     let terminatedReason = "";
+    let terminatedElapsedMs: number | null = null;
     let infraError: string | null = null;
     let lastUnschedulableMsg: string | null = null;
     let consecutiveApiErrors = 0;
@@ -557,7 +558,13 @@ export async function executeInK8sPod(params: {
             state?: {
               running?: { startedAt?: string };
               waiting?: { reason?: string; message?: string };
-              terminated?: { exitCode?: number; reason?: string; message?: string };
+              terminated?: {
+                exitCode?: number;
+                reason?: string;
+                message?: string;
+                startedAt?: string;
+                finishedAt?: string;
+              };
             };
           }>;
         };
@@ -593,6 +600,13 @@ export async function executeInK8sPod(params: {
       if (phase === "Succeeded" || phase === "Failed" || cState?.terminated) {
         terminatedExitCode = cState?.terminated?.exitCode ?? (phase === "Succeeded" ? 0 : 1);
         terminatedReason = cState?.terminated?.reason ?? podReason;
+        const tStart = cState?.terminated?.startedAt ? Date.parse(cState.terminated.startedAt) : NaN;
+        const tFinish = cState?.terminated?.finishedAt
+          ? Date.parse(cState.terminated.finishedAt)
+          : NaN;
+        if (Number.isFinite(tStart) && Number.isFinite(tFinish) && tFinish >= tStart) {
+          terminatedElapsedMs = tFinish - tStart;
+        }
         if (INFRA_TERMINATED_REASONS.has(terminatedReason)) {
           infraError = `Sandbox container failed to start (${terminatedReason}): ${cState?.terminated?.message || image}`;
         } else if (podReason === "Evicted") {
@@ -623,7 +637,10 @@ export async function executeInK8sPod(params: {
       };
     }
 
+    const overtimeExecution =
+      terminatedElapsedMs !== null && terminatedElapsedMs > params.timeoutMs;
     const timedOut =
+      overtimeExecution ||
       (phase !== "Succeeded" &&
         phase !== "Failed" &&
         execDeadline !== null &&

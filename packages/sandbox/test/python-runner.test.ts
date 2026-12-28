@@ -789,5 +789,52 @@ describe("packages/sandbox — Python runner", () => {
     expect(subSkipRerun.status).toBe("FAILED");
     expect(subSkipRerun.totalCount).toBe(1);
     expect(subSkipRerun.testCases[0].name).toBe(subSkipRes.testCases[0].name);
+
+    // SkipTest + tearDown exception must count ONCE (single failed case, not duplicated)
+    const skipPlusTeardown = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "sol.py", content: "x = 1\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/test_skip_td.py",
+          content: [
+            "import unittest",
+            "class T(unittest.TestCase):",
+            "    def tearDown(self): raise RuntimeError('cleanup boom')",
+            "    def test_skip_and_td(self): raise unittest.SkipTest('skip inside')",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(skipPlusTeardown.status).toBe("FAILED");
+    expect(skipPlusTeardown.totalCount).toBe(1);
+    expect(skipPlusTeardown.testCases).toHaveLength(1);
+    expect(skipPlusTeardown.testCases[0].error).toContain("Unexpected skipped test");
+    expect(skipPlusTeardown.testCases[0].error).toContain("cleanup boom");
+
+    // setUpClass skip (fixture-level _ErrorHolder) reports cleanly as ERROR/load error without un-rerunnable synthetic case ID
+    const classSkip = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "sol.py", content: "x = 1\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/test_cls_skip.py",
+          content: [
+            "import unittest",
+            "class T(unittest.TestCase):",
+            "    @classmethod",
+            "    def setUpClass(cls): raise RuntimeError('class fixture boom')",
+            "    def test_one(self): self.assertTrue(True)",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(classSkip.status).toBe("ERROR");
+    expect(classSkip.totalCount).toBe(0);
+    expect(classSkip.stderr).toContain("class fixture boom");
   });
 });

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { executeInSandbox, isDockerInfraFailure } from "../src/index.ts";
+import {
+  executeInSandbox,
+  invalidateDockerImageCache,
+  isDockerImageCached,
+  isDockerInfraFailure,
+  markDockerImageCachedForTest,
+} from "../src/index.ts";
 import {
   buildGoExactTestRegex,
   createBoundedOutputCapture,
@@ -118,7 +124,24 @@ describe("packages/sandbox — isolation, capture & fail-closed security", () =>
       expect(isDockerInfraFailure(127)).toBe(true);
       expect(isDockerInfraFailure(127, "")).toBe(false);
       expect(isDockerInfraFailure(127, "docker: Error response from daemon: image not found")).toBe(true);
+      // With --cidfile tracking: containerStarted=false is always infra; containerStarted=true blocks os._exit(125) spoofing
+      expect(isDockerInfraFailure(125, "", { containerStarted: false })).toBe(true);
+      expect(isDockerInfraFailure(126, "", { containerStarted: false })).toBe(true);
+      expect(isDockerInfraFailure(127, "", { containerStarted: false })).toBe(true);
+      expect(isDockerInfraFailure(125, "docker: spoofed", { containerStarted: true })).toBe(false);
+      expect(isDockerInfraFailure(127, "", { containerStarted: true })).toBe(false);
+      expect(
+        isDockerInfraFailure(127, "OCI runtime exec failed: executable file not found", {
+          containerStarted: true,
+        })
+      ).toBe(true);
       expect(isDockerInfraFailure(1)).toBe(false);
+      // Verify Docker image availability cache invalidation helper
+      const testImg = "python:3.12-alpine@sha256:test-cache";
+      markDockerImageCachedForTest(testImg, 30_000);
+      expect(isDockerImageCached(testImg)).toBe(true);
+      invalidateDockerImageCache(testImg);
+      expect(isDockerImageCached(testImg)).toBe(false);
       expect(buildGoExactTestRegex("TestAdd/case")).toBe("^TestAdd$/^case$");
     } finally {
       if (prev === undefined) delete process.env.SANDBOX_REQUIRE_DOCKER;

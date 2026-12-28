@@ -47,20 +47,24 @@ const DOCKER_INFRA_STDERR_RE =
   /(?:^|\n)\s*(?:docker:|Unable to find image|Cannot connect to the Docker daemon|Error response from daemon|OCI runtime|permission denied|exec format error|executable file not found|no such file or directory|unknown flag|invalid reference|spawn\s+docker\b|sh:\s.*not found)/i;
 
 /**
- * Docker CLI returns 125 (daemon/run error), 126 (cannot invoke container command),
- * or 127 (command not found in image) on infrastructure failures rather than test failures.
- * Exit 125 is always a Docker CLI failure; for 126/127, Go (which never emits 126/127 from
- * `go test`) or a Docker/shell launch signature in stderr classifies as UNAVAILABLE, whereas
- * candidate `os._exit(127)` inside Python/Node is graded as ERROR.
+ * Classifies Docker exit codes 125–127 as platform infrastructure errors (UNAVAILABLE)
+ * without allowing candidate code to spoof outages via `os._exit(125/126/127)`:
+ * - When `containerStarted === false` (empty/missing `--cidfile`), Docker CLI failed before
+ *   creating or starting any container, so 125–127 is unconditionally UNAVAILABLE.
+ * - When `containerStarted === true`, the container ran: exit 125 is candidate code (ERROR),
+ *   and 126/127 is UNAVAILABLE only if stderr carries a Docker/runtime launch signature.
+ * - When `containerStarted` is omitted, 125–127 matches when stderr is omitted or carries a
+ *   Docker/runtime stderr signature.
  */
 export function isDockerInfraFailure(
   exitCode: number,
   stderr?: string,
-  language?: Language
+  options?: { containerStarted?: boolean }
 ): boolean {
   if (exitCode !== 125 && exitCode !== 126 && exitCode !== 127) return false;
-  if (stderr === undefined || exitCode === 125) return true;
-  if (language === "go") return true;
+  if (options?.containerStarted === false) return true;
+  if (options?.containerStarted === true && exitCode === 125) return false;
+  if (stderr === undefined) return true;
   return DOCKER_INFRA_STDERR_RE.test(stderr);
 }
 
@@ -75,6 +79,23 @@ function commandExists(cmd: string): boolean {
 
 const DOCKER_IMAGE_CACHE_TTL_MS = 30_000;
 const dockerImageAvailableCache = new Map<string, number>();
+
+export function invalidateDockerImageCache(image?: string): void {
+  if (image === undefined) {
+    dockerImageAvailableCache.clear();
+  } else {
+    dockerImageAvailableCache.delete(image);
+  }
+}
+
+export function isDockerImageCached(image: string): boolean {
+  const cachedUntil = dockerImageAvailableCache.get(image);
+  return cachedUntil !== undefined && Date.now() < cachedUntil;
+}
+
+export function markDockerImageCachedForTest(image: string, ttlMs = DOCKER_IMAGE_CACHE_TTL_MS): void {
+  dockerImageAvailableCache.set(image, Date.now() + ttlMs);
+}
 
 function isDockerAvailableForImage(image: string): boolean {
   const cachedUntil = dockerImageAvailableCache.get(image);
@@ -379,6 +400,7 @@ export async function executeInSandbox(
   }
 
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "ais-sandbox-"));
+  let dockerCidFile: string | undefined;
 
   try {
     await fs.mkdir(path.join(workDir, ".tmp"), { recursive: true });
@@ -412,7 +434,8 @@ export async function executeInSandbox(
 
     let command: string;
     let args: string[];
-    const dockerContainerName = sandboxMode === "DOCKER" ? `ais-run-${runNonce}` : null;
+    const dockerContainerName =
+      sandboxMode === "DOCKER" ? `ais-run-${crypto.randomBytes(6).toString("hex")}` : null;
 
     if (sandboxMode === "DOCKER") {
       const image = resolveSandboxImage(request.language);
@@ -441,10 +464,13 @@ export async function executeInSandbox(
       const dockerCpus = isGo ? "2" : "0.5";
       const dockerPids = isGo ? "128" : "64";
 
+      dockerCidFile = path.join(os.tmpdir(), `${dockerContainerName!}.cid`);
       command = "docker";
       args = [
         "run",
         "--rm",
+        "--cidfile",
+        dockerCidFile,
         "--name",
         dockerContainerName!,
         ...uidGidFlags,
@@ -591,24 +617,32 @@ export async function executeInSandbox(
       };
     }
 
-    if (
-      sandboxMode === "DOCKER" &&
-      isDockerInfraFailure(runResult.exitCode, runResult.stderr, request.language)
-    ) {
-      dockerImageAvailableCache.delete(resolveSandboxImage(request.language));
-      return {
-        status: "UNAVAILABLE",
-        sandboxMode,
-        passedCount: 0,
-        totalCount: 0,
-        exitCode: runResult.exitCode,
-        durationMs,
-        stdout: displayStdout,
-        stderr:
-          displayStderr ||
-          `Docker container infrastructure failure (exit code ${runResult.exitCode}).`,
-        testCases: [],
-      };
+    if (sandboxMode === "DOCKER") {
+      let containerStarted: boolean | undefined;
+      if (dockerCidFile) {
+        try {
+          const cid = (await fs.readFile(dockerCidFile, "utf8")).trim();
+          containerStarted = cid.length > 0;
+        } catch {
+          containerStarted = false;
+        }
+      }
+      if (isDockerInfraFailure(runResult.exitCode, runResult.stderr, { containerStarted })) {
+        invalidateDockerImageCache(resolveSandboxImage(request.language));
+        return {
+          status: "UNAVAILABLE",
+          sandboxMode,
+          passedCount: 0,
+          totalCount: 0,
+          exitCode: runResult.exitCode,
+          durationMs,
+          stdout: displayStdout,
+          stderr:
+            displayStderr ||
+            `Docker container infrastructure failure (exit code ${runResult.exitCode}).`,
+          testCases: [],
+        };
+      }
     }
 
     return finalizeSandboxResult({
@@ -626,6 +660,9 @@ export async function executeInSandbox(
       formatOutput: preserveHeadAndTailOutput,
     });
   } finally {
+    if (dockerCidFile) {
+      await fs.rm(dockerCidFile, { force: true }).catch(() => undefined);
+    }
     await fs.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
   }
 }

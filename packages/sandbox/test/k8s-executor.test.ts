@@ -1217,16 +1217,30 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
     }
   });
 
-  it("retries up to 2 transient Pod-poll socket drops and returns UNAVAILABLE after 3 consecutive drops", async () => {
-    // 1. Two transient socket resets followed by Succeeded -> recovers cleanly as PASSED
+  it("retries up to 2 transient Pod-poll socket drops, enforces container overtime timeout, and returns UNAVAILABLE after exactly 3 consecutive drops", async () => {
+    const t0 = new Date("2026-12-28T10:00:00.000Z");
+
+    // 1. Two transient socket resets followed by Succeeded within timeout (11s <= 12s) -> PASSED
+    let recoverPolls = 0;
     const recoverMock = await startMockK8sServer({
       onPodGet: (_podName, pollCount) => {
+        recoverPolls = pollCount;
         if (pollCount <= 2) return { dropSocket: true };
         return {
           body: {
             status: {
               phase: "Succeeded",
-              containerStatuses: [{ state: { terminated: { exitCode: 0 } } }],
+              containerStatuses: [
+                {
+                  state: {
+                    terminated: {
+                      exitCode: 0,
+                      startedAt: t0.toISOString(),
+                      finishedAt: new Date(t0.getTime() + 11_000).toISOString(),
+                    },
+                  },
+                },
+              ],
             },
           },
         };
@@ -1244,19 +1258,70 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       const recovered = await executeInSandbox({
         language: "python",
         mode: "k8s",
-        timeoutMs: 5_000,
+        timeoutMs: 12_000,
         workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
         testFiles: [{ path: "tests/test_a.py", content: "", readOnly: true }],
       });
       expect(recovered.status).toBe("PASSED");
       expect(recovered.passedCount).toBe(1);
+      expect(recoverPolls).toBe(3);
     } finally {
       await recoverMock.close();
     }
 
-    // 2. Three consecutive socket resets -> returns UNAVAILABLE and cleans up Pod + ConfigMap
+    // 2. Two transient socket resets followed by Succeeded AFTER overtime (14s > 12s) -> TIMEOUT (never PASSED!)
+    const overtimeMock = await startMockK8sServer({
+      onPodGet: (_podName, pollCount) => {
+        if (pollCount <= 2) return { dropSocket: true };
+        return {
+          body: {
+            status: {
+              phase: "Succeeded",
+              containerStatuses: [
+                {
+                  state: {
+                    terminated: {
+                      exitCode: 0,
+                      startedAt: t0.toISOString(),
+                      finishedAt: new Date(t0.getTime() + 14_000).toISOString(),
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        };
+      },
+      onPodLogs: (_podName, marker) => ({
+        body: `${marker}${JSON.stringify({
+          passed: 1,
+          total: 1,
+          cases: [{ name: "test_slow", passed: true }],
+        })}\n`,
+      }),
+    });
+    try {
+      process.env.K8S_API_URL = overtimeMock.apiUrl;
+      const overtime = await executeInSandbox({
+        language: "python",
+        mode: "k8s",
+        timeoutMs: 12_000,
+        workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
+        testFiles: [{ path: "tests/test_a.py", content: "", readOnly: true }],
+      });
+      expect(overtime.status).toBe("TIMEOUT");
+      expect(overtime.exitCode).toBe(124);
+    } finally {
+      await overtimeMock.close();
+    }
+
+    // 3. Exactly 3 consecutive socket resets -> returns UNAVAILABLE and cleans up Pod + ConfigMap
+    let failPolls = 0;
     const failMock = await startMockK8sServer({
-      onPodGet: () => ({ dropSocket: true }),
+      onPodGet: (_podName, pollCount) => {
+        failPolls = pollCount;
+        return { dropSocket: true };
+      },
     });
     try {
       process.env.K8S_API_URL = failMock.apiUrl;
@@ -1268,6 +1333,7 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
         testFiles: [{ path: "tests/test_a.py", content: "", readOnly: true }],
       });
       expect(unavailable.status).toBe("UNAVAILABLE");
+      expect(failPolls).toBe(3);
       expect(unavailable.stderr).toContain("Kubernetes API network error while polling sandbox Pod");
       expect(failMock.deletedResources.length).toBe(2);
     } finally {

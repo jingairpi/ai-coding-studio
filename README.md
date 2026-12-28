@@ -16,7 +16,7 @@ Recorded via Playwright Computer-Use across **Admin**, **Interviewer**, and **Ca
 | :--- | :--- |
 | **Admin** | Preview configurable organization branding (logo & color presets), multi-user team management (`/admin/users`), AI model profiles (`/admin/models`), and standardized multi-file exercises & rubric templates (`/admin/problems`). |
 | **Interviewer** | Create a session for *Ada Lovelace* (`GPU Node Health & Remediation Controller`), open the live SSE console with live countdown timer, reveal hidden **Phase 2** requirements live while the candidate session is open, and record private timestamped notes. |
-| **Candidate** | Accept Lobby consent -> inspect problem brief in resizable IDE -> run visible tests (`FAILED`) -> stream contextual AI responses -> review **Inline Hunk Diffs (`Keep` / `Undo`)** -> apply base fixes in editor and pass visible tests (`3/3`) -> receive live **Phase 2** reveal via SSE -> implement Phase 2 fix -> confirm in Submit modal & submit. |
+| **Candidate** | Accept Lobby consent -> inspect problem brief in resizable IDE -> run visible tests (`FAILED`) -> stream contextual AI responses -> review **Inline Hunk Diffs (`Keep` / `Undo`)** -> apply base fixes and pass visible tests (`3/3`) -> receive live **Phase 2** reveal via SSE -> implement Phase 2 fix -> confirm in Submit modal & submit. |
 | **Interviewer + Admin** | Inspect grounded auto-evaluation (`Hidden Tests: 7/7` including Phase 2, **clickable evidence deep-link jumps**, **Recommended Debrief Questions**), calibrate rubric override with rationale & lock `STRONG_HIRE`, and review updated Admin Analytics. |
 
 ---
@@ -33,7 +33,7 @@ Recorded via Playwright Computer-Use across **Admin**, **Interviewer**, and **Ca
 
 ## Quick Start
 
-> **Prerequisites**: `Node.js` matching `package.json` `engines` (`^22.12.0 || ^24.0.0 || >=26.0.0`), plus `Python 3` and `Go` (or Docker Engine) to run `npm run exercises:validate`. For Playwright E2E tests, install Chromium once via `npx playwright install chromium`.
+> **Prerequisites**: `Node.js` matching `package.json` `engines` (`^22.12.0 || ^24.0.0 || >=26.0.0`), plus `Python 3` and `Go` (or Docker Engine with the pinned sandbox images pulled per [deploy/README.md](./deploy/README.md#2-docker-compose-self-hosted-postgresql-16--docker-sandbox)) to run `npm run exercises:validate`. For Playwright E2E tests, install Chromium once via `npx playwright install chromium`.
 
 ```bash
 # 1. Install dependencies
