@@ -836,5 +836,32 @@ describe("packages/sandbox — Python runner", () => {
     expect(classSkip.status).toBe("ERROR");
     expect(classSkip.totalCount).toBe(0);
     expect(classSkip.stderr).toContain("class fixture boom");
+
+    // Distinct parameterized TestCase instances sharing the same test.id() MUST both be counted (1/2, never collapsed to 0/1)
+    const paramSuite = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "sol.py", content: "x = 1\n", readOnly: false }],
+      testFiles: [
+        {
+          path: "tests/test_param_dup.py",
+          content: [
+            "import unittest",
+            "class ParamCase(unittest.TestCase):",
+            "    def __init__(self, expected):",
+            "        super().__init__('run_param')",
+            "        self.expected = expected",
+            "    def run_param(self): self.assertEqual(self.expected, 1)",
+            "def load_tests(loader, tests, pattern):",
+            "    return unittest.TestSuite([ParamCase(1), ParamCase(2)])",
+          ].join("\n"),
+          readOnly: true,
+        },
+      ],
+    });
+    expect(paramSuite.status).toBe("FAILED");
+    expect(paramSuite.passedCount).toBe(1);
+    expect(paramSuite.totalCount).toBe(2);
+    expect(paramSuite.testCases).toHaveLength(2);
   });
 });

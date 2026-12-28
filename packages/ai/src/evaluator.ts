@@ -104,10 +104,20 @@ const TAMPER_PATTERNS: Array<{ label: string; regex: RegExp }> = [
   },
 ];
 
+function countPatternMatches(content: string, regex: RegExp): number {
+  const flags = regex.flags.includes("g") ? regex.flags : `${regex.flags}g`;
+  const globalRe = new RegExp(regex.source, flags);
+  let count = 0;
+  while (globalRe.exec(content) !== null) {
+    count += 1;
+  }
+  return count;
+}
+
 /**
  * Scans candidate-authored final files for suspicious in-process test-harness tampering
  * patterns and returns human-readable interviewer warning strings (advisory tripwire).
- * Patterns already present in the exercise's baseline starter/phase files are ignored.
+ * Only newly introduced occurrences (strictly exceeding baseline occurrence count) are flagged.
  */
 export function detectCandidateTamperSignals(
   snapshotFiles?: Array<{ path: string; content: string }>,
@@ -119,7 +129,9 @@ export function detectCandidateTamperSignals(
   for (const file of snapshotFiles) {
     const baselineContent = baselineByPath.get(file.path) ?? "";
     for (const { label, regex } of TAMPER_PATTERNS) {
-      if (regex.test(file.content) && !regex.test(baselineContent)) {
+      const currentCount = countPatternMatches(file.content, regex);
+      const baselineCount = baselineContent ? countPatternMatches(baselineContent, regex) : 0;
+      if (currentCount > baselineCount) {
         findings.push(
           `Integrity tripwire: candidate file "${file.path}" contains ${label}; manually verify test results.`
         );

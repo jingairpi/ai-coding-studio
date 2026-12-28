@@ -496,6 +496,7 @@ export async function executeInK8sPod(params: {
     let terminatedExitCode = 1;
     let terminatedReason = "";
     let terminatedElapsedMs: number | null = null;
+    let terminatedTimestampsSubsecond = false;
     let infraError: string | null = null;
     let lastUnschedulableMsg: string | null = null;
     let consecutiveApiErrors = 0;
@@ -592,20 +593,34 @@ export async function executeInK8sPod(params: {
         break;
       }
 
-      // Start execution timeout clock only once container actually begins Running
+      // Start execution timeout clock once container begins Running, anchoring to
+      // container running.startedAt (clamped to pod creation time for clock-skew safety)
+      // so delayed polling after transient errors never extends the execution budget.
       if (execDeadline === null && (phase === "Running" || Boolean(cState?.running))) {
-        execDeadline = Date.now() + params.timeoutMs;
+        const rawRunStart = cState?.running?.startedAt;
+        const parsedRunStart = rawRunStart ? Date.parse(rawRunStart) : NaN;
+        const hasSubsecRunStart = Boolean(rawRunStart && /\.\d+/.test(rawRunStart));
+        const effectiveStartMs = Number.isFinite(parsedRunStart)
+          ? Math.max(
+              startedAt,
+              Math.min(Date.now(), parsedRunStart + (hasSubsecRunStart ? 0 : 999))
+            )
+          : Date.now();
+        execDeadline = effectiveStartMs + params.timeoutMs;
       }
 
       if (phase === "Succeeded" || phase === "Failed" || cState?.terminated) {
         terminatedExitCode = cState?.terminated?.exitCode ?? (phase === "Succeeded" ? 0 : 1);
         terminatedReason = cState?.terminated?.reason ?? podReason;
-        const tStart = cState?.terminated?.startedAt ? Date.parse(cState.terminated.startedAt) : NaN;
-        const tFinish = cState?.terminated?.finishedAt
-          ? Date.parse(cState.terminated.finishedAt)
-          : NaN;
+        const rawStart = cState?.terminated?.startedAt;
+        const rawFinish = cState?.terminated?.finishedAt;
+        const tStart = rawStart ? Date.parse(rawStart) : NaN;
+        const tFinish = rawFinish ? Date.parse(rawFinish) : NaN;
         if (Number.isFinite(tStart) && Number.isFinite(tFinish) && tFinish >= tStart) {
           terminatedElapsedMs = tFinish - tStart;
+          terminatedTimestampsSubsecond = Boolean(
+            rawStart && /\.\d+/.test(rawStart) && rawFinish && /\.\d+/.test(rawFinish)
+          );
         }
         if (INFRA_TERMINATED_REASONS.has(terminatedReason)) {
           infraError = `Sandbox container failed to start (${terminatedReason}): ${cState?.terminated?.message || image}`;
@@ -637,8 +652,14 @@ export async function executeInK8sPod(params: {
       };
     }
 
+    // Kubernetes metav1.Time truncates to whole seconds (creating +/-1000ms boundary rounding);
+    // require >= timeoutMs + 1000ms for whole-second timestamps so short passing runs crossing
+    // a second boundary never falsely time out, while exact millisecond timestamps compare directly.
     const overtimeExecution =
-      terminatedElapsedMs !== null && terminatedElapsedMs > params.timeoutMs;
+      terminatedElapsedMs !== null &&
+      (terminatedTimestampsSubsecond
+        ? terminatedElapsedMs > params.timeoutMs
+        : terminatedElapsedMs >= params.timeoutMs + 1000);
     const timedOut =
       overtimeExecution ||
       (phase !== "Succeeded" &&

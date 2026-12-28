@@ -90,11 +90,16 @@ async function main() {
   } else if (
     !ollamaEnabled &&
     existingOllama.enabled &&
+    existingOllama.provider === "OPENAI_COMPATIBLE" &&
+    existingOllama.modelId === "qwen2.5-coder:14b" &&
     existingOllama.baseUrl === "http://127.0.0.1:11434/v1" &&
     existingOllama.maskedKeyHint === "olla...lama" &&
-    existingOllama.createdAt.getTime() === existingOllama.updatedAt.getTime()
+    existingOllama.apiKeyEnvVar === null &&
+    existingOllama.inputCostPer1k === 0 &&
+    existingOllama.outputCostPer1k === 0
   ) {
     // Disable unmodified legacy factory-default Ollama profile on upgrade when OLLAMA_BASE_URL is unset
+    // (independent of updatedAt, which session creation bumps for row locking)
     await prisma.modelProfile.update({
       where: { id: existingOllama.id },
       data: { enabled: false },
@@ -118,9 +123,10 @@ async function main() {
     },
   });
   if (
+    gpt6Luna.provider === "OPENAI" &&
+    gpt6Luna.modelId === "gpt-6-luna" &&
     gpt6Luna.inputCostPer1k === 0.002 &&
-    gpt6Luna.outputCostPer1k === 0.008 &&
-    gpt6Luna.createdAt.getTime() === gpt6Luna.updatedAt.getTime()
+    gpt6Luna.outputCostPer1k === 0.008
   ) {
     await prisma.modelProfile.update({
       where: { id: gpt6Luna.id },

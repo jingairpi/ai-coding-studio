@@ -43,10 +43,14 @@ class AisTestResult(unittest.TestResult):
         self.fixture_errors = []
         self._starts = {}
         self._subtest_failures = {}
-        self._case_by_tid = {}
+        self._current_test = None
+        self._current_case = None
 
     def startTest(self, test):
         super().startTest(test)
+        self._current_test = test
+        self._current_case = None
+        self._subtest_failures.pop(test.id(), None)
         self._starts[test.id()] = time.perf_counter()
 
     def _duration_ms(self, test):
@@ -62,23 +66,23 @@ class AisTestResult(unittest.TestResult):
                 "error": error or "Test fixture failure",
             })
             return
-        tid = test.id()
-        existing = self._case_by_tid.get(tid)
-        if existing is not None:
+        if self._current_test is test and self._current_case is not None:
+            existing = self._current_case
             existing["passed"] = existing["passed"] and passed
             if error:
                 prev_err = existing.get("error") or ""
                 existing["error"] = (prev_err + "\\n" + error).strip() if prev_err else error
             return
         entry = {
-            "name": _wire_id(tid),
+            "name": _wire_id(test.id()),
             "passed": passed,
             "durationMs": self._duration_ms(test),
         }
         if error:
             entry["error"] = error
-        self._case_by_tid[tid] = entry
         self.cases.append(entry)
+        if self._current_test is test:
+            self._current_case = entry
 
     def addSubTest(self, test, subtest, err):
         super().addSubTest(test, subtest, err)
@@ -92,6 +96,9 @@ class AisTestResult(unittest.TestResult):
         tid = test.id()
         if tid in self._subtest_failures:
             self._record_case(test, False, "\\n".join(self._subtest_failures[tid]))
+        if self._current_test is test:
+            self._current_test = None
+            self._current_case = None
 
     def addSuccess(self, test):
         super().addSuccess(test)

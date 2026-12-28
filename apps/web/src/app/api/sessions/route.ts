@@ -81,37 +81,55 @@ export async function GET(req: Request) {
     : statusFiltered;
 
   return Response.json({
-    sessions: filtered.map((s) => ({
-      id: s.id,
-      candidateName: s.candidateName,
-      candidateEmail: s.candidateEmail,
-      status: s.status,
-      problem: s.problem,
-      interviewer: s.interviewer,
-      codingModel: s.codingModel,
-      durationSec: s.durationSec,
-      extraTimeSec: s.extraTimeSec,
-      aiTurnsUsed: s.aiTurnsUsed,
-      aiTokensUsed: s.aiTokensUsed,
-      estimatedCodingCostUsd: s.estimatedCodingCostUsd,
-      evaluation:
-        s.evaluation && s.evaluation.evaluationEpoch === s.evaluationEpoch ? s.evaluation : null,
-      counts: s._count,
-      inviteToken:
-        s.status === "SCHEDULED" || s.status === "LOBBY" || s.status === "ACTIVE"
-          ? (() => {
-              try {
-                return decryptSecret(s.inviteTokenEncrypted);
-              } catch {
-                return null;
-              }
-            })()
-          : null,
-      startedAt: s.startedAt?.toISOString() ?? null,
-      expiresAt: s.expiresAt?.toISOString() ?? null,
-      submittedAt: s.submittedAt?.toISOString() ?? null,
-      createdAt: s.createdAt.toISOString(),
-    })),
+    sessions: filtered.map((s) => {
+      let frozenCodingModel = s.codingModel;
+      try {
+        const parsedPolicy = AiPolicySnapshotSchema.safeParse(
+          JSON.parse(s.aiPolicySnapshotJson || "{}")
+        );
+        if (parsedPolicy.success && parsedPolicy.data.codingModel) {
+          frozenCodingModel = {
+            id: parsedPolicy.data.codingModel.id,
+            name: parsedPolicy.data.codingModel.name,
+            provider: parsedPolicy.data.codingModel.provider,
+            modelId: parsedPolicy.data.codingModel.modelId,
+          };
+        }
+      } catch {
+        // fallback to live relation
+      }
+      return {
+        id: s.id,
+        candidateName: s.candidateName,
+        candidateEmail: s.candidateEmail,
+        status: s.status,
+        problem: s.problem,
+        interviewer: s.interviewer,
+        codingModel: frozenCodingModel,
+        durationSec: s.durationSec,
+        extraTimeSec: s.extraTimeSec,
+        aiTurnsUsed: s.aiTurnsUsed,
+        aiTokensUsed: s.aiTokensUsed,
+        estimatedCodingCostUsd: s.estimatedCodingCostUsd,
+        evaluation:
+          s.evaluation && s.evaluation.evaluationEpoch === s.evaluationEpoch ? s.evaluation : null,
+        counts: s._count,
+        inviteToken:
+          s.status === "SCHEDULED" || s.status === "LOBBY" || s.status === "ACTIVE"
+            ? (() => {
+                try {
+                  return decryptSecret(s.inviteTokenEncrypted);
+                } catch {
+                  return null;
+                }
+              })()
+            : null,
+        startedAt: s.startedAt?.toISOString() ?? null,
+        expiresAt: s.expiresAt?.toISOString() ?? null,
+        submittedAt: s.submittedAt?.toISOString() ?? null,
+        createdAt: s.createdAt.toISOString(),
+      };
+    }),
   });
 }
 

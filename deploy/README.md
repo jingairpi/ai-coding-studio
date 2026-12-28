@@ -88,15 +88,21 @@ After initial sign-in as the bootstrapped Admin, configure an enabled real LLM m
    # In a second terminal:
    curl http://127.0.0.1:3100/api/health
    ```
-4. **Live production upgrade ordering (migration barrier before Deployment rollout)**:
-   Never roll out a new application Deployment image in parallel with an unfinished schema migration. Always run and await the migration Job **before** updating `deployment/ai-coding-studio`:
+4. **Live production upgrade ordering (fail-fast migration barrier before Deployment rollout)**:
+   Never roll out a new application Deployment image in parallel with an unfinished schema migration. Run the following fail-fast sequence so any failed or timed-out migration immediately aborts before `deployment/ai-coding-studio` is touched, and an already-running migration Job is never deleted:
    ```bash
-   # 1) Delete any prior completed db-init Job, apply the new image's Job, and wait for completion FIRST
-   kubectl -n ai-coding-studio delete job ai-coding-studio-db-init --ignore-not-found
-   kubectl apply -f deploy/k8s/04b-db-init-job.yaml
-   kubectl -n ai-coding-studio wait --for=condition=complete job/ai-coding-studio-db-init --timeout=180s
-   # 2) Only after migrations complete, roll out the new application Deployment
-   kubectl apply -f deploy/k8s/05-deployment.yaml
-   kubectl -n ai-coding-studio rollout status deployment/ai-coding-studio
+   set -euo pipefail
+   # 1) Abort if an existing db-init Job is still actively running; otherwise delete finished Job
+   active="$(kubectl -n ai-coding-studio get job ai-coding-studio-db-init -o jsonpath='{.status.active}' 2>/dev/null || true)"
+   if [ -n "$active" ] && [ "$active" != "0" ]; then
+     echo "Migration job ai-coding-studio-db-init is currently running; aborting." >&2
+     exit 1
+   fi
+   kubectl -n ai-coding-studio delete job ai-coding-studio-db-init --ignore-not-found &&
+     kubectl apply -f deploy/k8s/04b-db-init-job.yaml &&
+     kubectl -n ai-coding-studio wait --for=condition=complete job/ai-coding-studio-db-init --timeout=180s &&
+     # 2) Only after migrations succeed, roll out the new application Deployment
+     kubectl apply -f deploy/k8s/05-deployment.yaml &&
+     kubectl -n ai-coding-studio rollout status deployment/ai-coding-studio
    ```
    Confirm your CNI enforces `NetworkPolicy` (e.g., Cilium, Calico, GKE Dataplane, AWS VPC CNI) so `ais-sandbox/sandbox-deny-all` blocks all egress from candidate Pods. Note that community Ingress NGINX maintenance ended in March 2026 — replace `deploy/k8s/06-ingress.yaml` with your cluster's maintained Ingress or Gateway API controller (preserving sticky session affinity and SSE streaming timeouts). For ongoing production releases using versioned migrations instead of `db push`, first generate a baseline migration from the **pre-upgrade** schema that already exists in production, mark only that baseline as applied (`node /opt/prisma-cli/node_modules/prisma/build/index.js migrate resolve --applied <baseline_migration> --schema=apps/web/prisma/schema.prisma`), then generate a separate incremental migration for any new schema changes (such as `ALTER TABLE "ExecutionRun" ADD COLUMN "testNameFilter" TEXT;`) against a staging PostgreSQL instance (`PRISMA_PROVIDER=postgresql node scripts/prisma-prepare.mjs && npx prisma migrate dev --schema=apps/web/prisma/schema.prisma --name <change>`), and execute `node /opt/prisma-cli/node_modules/prisma/build/index.js migrate deploy --schema=apps/web/prisma/schema.prisma` in `04b-db-init-job.yaml` before rolling out the new application image.

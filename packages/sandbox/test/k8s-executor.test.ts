@@ -1269,50 +1269,76 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       await recoverMock.close();
     }
 
-    // 2. Two transient socket resets followed by Succeeded AFTER overtime (14s > 12s) -> TIMEOUT (never PASSED!)
-    const overtimeMock = await startMockK8sServer({
-      onPodGet: (_podName, pollCount) => {
-        if (pollCount <= 2) return { dropSocket: true };
-        return {
-          body: {
-            status: {
-              phase: "Succeeded",
-              containerStatuses: [
-                {
-                  state: {
-                    terminated: {
-                      exitCode: 0,
-                      startedAt: t0.toISOString(),
-                      finishedAt: new Date(t0.getTime() + 14_000).toISOString(),
+    // 2. Two transient socket resets followed by Succeeded AFTER overtime (14s whole-sec > 12s, and 12.6s sub-sec > 12s) -> TIMEOUT
+    for (const [label, startedAt, finishedAt, timeoutMs, expectedStatus] of [
+      [
+        "14s whole-sec exceeds 12s limit",
+        "2026-12-28T10:00:00Z",
+        "2026-12-28T10:00:14Z",
+        12_000,
+        "TIMEOUT",
+      ],
+      [
+        "12.6s sub-second exceeds 12s limit",
+        "2026-12-28T10:00:00.000Z",
+        "2026-12-28T10:00:12.600Z",
+        12_000,
+        "TIMEOUT",
+      ],
+      [
+        "1.3s run rounded across 2 whole-sec boundaries stays PASSED under 1.5s limit",
+        "2026-12-28T10:00:00Z",
+        "2026-12-28T10:00:02Z",
+        1_500,
+        "PASSED",
+      ],
+    ] as const) {
+      const overtimeMock = await startMockK8sServer({
+        onPodGet: (_podName, pollCount) => {
+          if (pollCount <= 2) return { dropSocket: true };
+          return {
+            body: {
+              status: {
+                phase: "Succeeded",
+                containerStatuses: [
+                  {
+                    state: {
+                      terminated: {
+                        exitCode: 0,
+                        startedAt,
+                        finishedAt,
+                      },
                     },
                   },
-                },
-              ],
+                ],
+              },
             },
-          },
-        };
-      },
-      onPodLogs: (_podName, marker) => ({
-        body: `${marker}${JSON.stringify({
-          passed: 1,
-          total: 1,
-          cases: [{ name: "test_slow", passed: true }],
-        })}\n`,
-      }),
-    });
-    try {
-      process.env.K8S_API_URL = overtimeMock.apiUrl;
-      const overtime = await executeInSandbox({
-        language: "python",
-        mode: "k8s",
-        timeoutMs: 12_000,
-        workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
-        testFiles: [{ path: "tests/test_a.py", content: "", readOnly: true }],
+          };
+        },
+        onPodLogs: (_podName, marker) => ({
+          body: `${marker}${JSON.stringify({
+            passed: 1,
+            total: 1,
+            cases: [{ name: "test_timing", passed: true }],
+          })}\n`,
+        }),
       });
-      expect(overtime.status).toBe("TIMEOUT");
-      expect(overtime.exitCode).toBe(124);
-    } finally {
-      await overtimeMock.close();
+      try {
+        process.env.K8S_API_URL = overtimeMock.apiUrl;
+        const timingRes = await executeInSandbox({
+          language: "python",
+          mode: "k8s",
+          timeoutMs,
+          workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
+          testFiles: [{ path: "tests/test_a.py", content: "", readOnly: true }],
+        });
+        expect(timingRes.status, label).toBe(expectedStatus);
+        if (expectedStatus === "TIMEOUT") {
+          expect(timingRes.exitCode, label).toBe(124);
+        }
+      } finally {
+        await overtimeMock.close();
+      }
     }
 
     // 3. Exactly 3 consecutive socket resets -> returns UNAVAILABLE and cleans up Pod + ConfigMap

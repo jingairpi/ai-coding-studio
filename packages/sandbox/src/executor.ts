@@ -46,26 +46,68 @@ const DEFAULT_GO_TIMEOUT_MS = 30_000;
 const DOCKER_INFRA_STDERR_RE =
   /(?:^|\n)\s*(?:docker:|Unable to find image|Cannot connect to the Docker daemon|Error response from daemon|OCI runtime|permission denied|exec format error|executable file not found|no such file or directory|unknown flag|invalid reference|spawn\s+docker\b|sh:\s.*not found)/i;
 
+export interface DockerContainerInspectState {
+  startedAt: string;
+  stateError: string;
+  exitCode: number;
+}
+
 /**
  * Classifies Docker exit codes 125–127 as platform infrastructure errors (UNAVAILABLE)
- * without allowing candidate code to spoof outages via `os._exit(125/126/127)`:
- * - When `containerStarted === false` (empty/missing `--cidfile`), Docker CLI failed before
- *   creating or starting any container, so 125–127 is unconditionally UNAVAILABLE.
- * - When `containerStarted === true`, the container ran: exit 125 is candidate code (ERROR),
- *   and 126/127 is UNAVAILABLE only if stderr carries a Docker/runtime launch signature.
- * - When `containerStarted` is omitted, 125–127 matches when stderr is omitted or carries a
- *   Docker/runtime stderr signature.
+ * using daemon-authoritative container state (`docker inspect`) whenever available so
+ * candidate code can never spoof an outage via exit codes or stderr, and daemon/OCI
+ * start failures are never graded as candidate failures:
+ * - When `inspectState` is provided:
+ *   - `null` (inspect failed / container never created / daemon unreachable) -> UNAVAILABLE.
+ *   - non-empty `stateError` or zero `startedAt` (`0001-01-01...`) -> UNAVAILABLE (never started).
+ *   - non-zero `startedAt` and empty `stateError` -> container executed candidate code (ERROR).
+ * - When `inspectState` is omitted (fallback helper): matches when stderr is omitted or
+ *   carries a Docker/runtime stderr signature.
  */
+export function classifyDockerExitFromInspect(
+  exitCode: number,
+  inspectState: DockerContainerInspectState | null
+): boolean {
+  if (exitCode !== 125 && exitCode !== 126 && exitCode !== 127) return false;
+  if (inspectState === null) return true;
+  if (inspectState.stateError.trim().length > 0) return true;
+  if (!inspectState.startedAt || inspectState.startedAt.startsWith("0001-01-01")) return true;
+  return false;
+}
+
 export function isDockerInfraFailure(
   exitCode: number,
   stderr?: string,
-  options?: { containerStarted?: boolean }
+  options?: { inspectState?: DockerContainerInspectState | null }
 ): boolean {
   if (exitCode !== 125 && exitCode !== 126 && exitCode !== 127) return false;
-  if (options?.containerStarted === false) return true;
-  if (options?.containerStarted === true && exitCode === 125) return false;
+  if (options && "inspectState" in options) {
+    return classifyDockerExitFromInspect(exitCode, options.inspectState ?? null);
+  }
   if (stderr === undefined) return true;
   return DOCKER_INFRA_STDERR_RE.test(stderr);
+}
+
+function inspectDockerContainerState(containerName: string): DockerContainerInspectState | null {
+  const res = spawnSync(
+    "docker",
+    [
+      "inspect",
+      "--format",
+      "{{.State.StartedAt}}\t{{.State.Error}}\t{{.State.ExitCode}}",
+      containerName,
+    ],
+    { encoding: "utf8", timeout: 5000 }
+  );
+  if (res.status !== 0 || !res.stdout) return null;
+  const line = res.stdout.trim().split(/\r?\n/)[0] ?? "";
+  const parts = line.split("\t");
+  if (parts.length < 3) return null;
+  return {
+    startedAt: parts[0].trim(),
+    stateError: parts[1].trim(),
+    exitCode: Number(parts[2].trim()) || 0,
+  };
 }
 
 export function resolveDefaultSandboxTimeoutMs(language: Language): number {
@@ -400,7 +442,7 @@ export async function executeInSandbox(
   }
 
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "ais-sandbox-"));
-  let dockerCidFile: string | undefined;
+  let dockerContainerToClean: string | null = null;
 
   try {
     await fs.mkdir(path.join(workDir, ".tmp"), { recursive: true });
@@ -464,13 +506,10 @@ export async function executeInSandbox(
       const dockerCpus = isGo ? "2" : "0.5";
       const dockerPids = isGo ? "128" : "64";
 
-      dockerCidFile = path.join(os.tmpdir(), `${dockerContainerName!}.cid`);
+      dockerContainerToClean = dockerContainerName;
       command = "docker";
       args = [
         "run",
-        "--rm",
-        "--cidfile",
-        dockerCidFile,
         "--name",
         dockerContainerName!,
         ...uidGidFlags,
@@ -617,17 +656,14 @@ export async function executeInSandbox(
       };
     }
 
-    if (sandboxMode === "DOCKER") {
-      let containerStarted: boolean | undefined;
-      if (dockerCidFile) {
-        try {
-          const cid = (await fs.readFile(dockerCidFile, "utf8")).trim();
-          containerStarted = cid.length > 0;
-        } catch {
-          containerStarted = false;
-        }
-      }
-      if (isDockerInfraFailure(runResult.exitCode, runResult.stderr, { containerStarted })) {
+    if (
+      sandboxMode === "DOCKER" &&
+      (runResult.exitCode === 125 || runResult.exitCode === 126 || runResult.exitCode === 127)
+    ) {
+      const inspectState = dockerContainerName
+        ? inspectDockerContainerState(dockerContainerName)
+        : null;
+      if (isDockerInfraFailure(runResult.exitCode, runResult.stderr, { inspectState })) {
         invalidateDockerImageCache(resolveSandboxImage(request.language));
         return {
           status: "UNAVAILABLE",
@@ -639,6 +675,7 @@ export async function executeInSandbox(
           stdout: displayStdout,
           stderr:
             displayStderr ||
+            inspectState?.stateError ||
             `Docker container infrastructure failure (exit code ${runResult.exitCode}).`,
           testCases: [],
         };
@@ -660,8 +697,11 @@ export async function executeInSandbox(
       formatOutput: preserveHeadAndTailOutput,
     });
   } finally {
-    if (dockerCidFile) {
-      await fs.rm(dockerCidFile, { force: true }).catch(() => undefined);
+    if (dockerContainerToClean) {
+      spawnSync("docker", ["rm", "-f", dockerContainerToClean], {
+        stdio: "ignore",
+        timeout: 5000,
+      });
     }
     await fs.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
   }

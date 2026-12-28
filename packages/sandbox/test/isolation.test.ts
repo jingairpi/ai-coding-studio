@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  classifyDockerExitFromInspect,
   executeInSandbox,
   invalidateDockerImageCache,
   isDockerImageCached,
@@ -124,17 +125,45 @@ describe("packages/sandbox — isolation, capture & fail-closed security", () =>
       expect(isDockerInfraFailure(127)).toBe(true);
       expect(isDockerInfraFailure(127, "")).toBe(false);
       expect(isDockerInfraFailure(127, "docker: Error response from daemon: image not found")).toBe(true);
-      // With --cidfile tracking: containerStarted=false is always infra; containerStarted=true blocks os._exit(125) spoofing
-      expect(isDockerInfraFailure(125, "", { containerStarted: false })).toBe(true);
-      expect(isDockerInfraFailure(126, "", { containerStarted: false })).toBe(true);
-      expect(isDockerInfraFailure(127, "", { containerStarted: false })).toBe(true);
-      expect(isDockerInfraFailure(125, "docker: spoofed", { containerStarted: true })).toBe(false);
-      expect(isDockerInfraFailure(127, "", { containerStarted: true })).toBe(false);
+      // Daemon-authoritative docker inspect classification:
+      // 1) inspect null (daemon unreachable / never created) -> UNAVAILABLE
+      expect(classifyDockerExitFromInspect(125, null)).toBe(true);
+      expect(isDockerInfraFailure(125, "", { inspectState: null })).toBe(true);
+      // 2) created but failed to start (zero StartedAt) -> UNAVAILABLE even with exit 125
       expect(
-        isDockerInfraFailure(127, "OCI runtime exec failed: executable file not found", {
-          containerStarted: true,
+        classifyDockerExitFromInspect(125, {
+          startedAt: "0001-01-01T00:00:00Z",
+          stateError: "",
+          exitCode: 0,
         })
       ).toBe(true);
+      // 3) OCI/runtime start error (non-empty State.Error) -> UNAVAILABLE
+      expect(
+        classifyDockerExitFromInspect(127, {
+          startedAt: "0001-01-01T00:00:00Z",
+          stateError: 'exec: "nonexistent": executable file not found in $PATH',
+          exitCode: 127,
+        })
+      ).toBe(true);
+      // 4) Container started cleanly and exited 125 or 127 with spoofed stderr -> NOT infra (candidate ERROR)
+      expect(
+        isDockerInfraFailure(125, "docker: Error response from daemon: spoofed", {
+          inspectState: {
+            startedAt: "2026-12-28T19:51:18.726Z",
+            stateError: "",
+            exitCode: 125,
+          },
+        })
+      ).toBe(false);
+      expect(
+        isDockerInfraFailure(127, "docker: spoofed\n", {
+          inspectState: {
+            startedAt: "2026-12-28T19:51:19.039Z",
+            stateError: "",
+            exitCode: 127,
+          },
+        })
+      ).toBe(false);
       expect(isDockerInfraFailure(1)).toBe(false);
       // Verify Docker image availability cache invalidation helper
       const testImg = "python:3.12-alpine@sha256:test-cache";

@@ -241,8 +241,8 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   const dirtyContentsRef = useRef<
     Map<string, { content: string; rev: number; source: "MANUAL" | "AI_APPLY" | "AI_UNDO" }>
   >(new Map());
-  const pendingApplyAttrRef = useRef<
-    Map<string, { messageId: string; linesInserted: number; rev: number }>
+  const pendingApplyQueueRef = useRef<
+    Map<string, Array<{ clientApplyId: string; messageId: string; linesInserted: number }>>
   >(new Map());
   const saveChainsRef = useRef<Map<string, Promise<boolean>>>(new Map());
   const lastPeriodicSnapshotAtRef = useRef<number>(Date.now());
@@ -855,39 +855,52 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       const prevChain = saveChainsRef.current.get(path) ?? Promise.resolve(true);
       const nextChain = prevChain.then(async () => {
         setSaveState("saving");
+        const queuedApplies = [...(pendingApplyQueueRef.current.get(path) ?? [])];
         try {
           const res = await fetch("/api/candidate/files", {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ path, content, createSnapshot, source }),
+            body: JSON.stringify({
+              path,
+              content,
+              createSnapshot,
+              source,
+              ...(queuedApplies.length > 0
+                ? {
+                    applyAttributions: queuedApplies.map((a) => ({
+                      clientApplyId: a.clientApplyId,
+                      messageId: a.messageId,
+                      linesInserted: a.linesInserted,
+                      mode: "REPLACE_FILE" as const,
+                    })),
+                  }
+                : {}),
+            }),
           });
           if (res.ok) {
             if (dirtyContentsRef.current.get(path)?.rev === targetRev) {
               dirtyContentsRef.current.delete(path);
             }
-            const pendingAttr = pendingApplyAttrRef.current.get(path);
-            if (source === "AI_APPLY" && pendingAttr && pendingAttr.rev === targetRev) {
-              pendingApplyAttrRef.current.delete(path);
-              void fetch("/api/candidate/events", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  kind: "AI_CODE_APPLIED",
-                  messageId: pendingAttr.messageId,
-                  filePath: path,
-                  linesInserted: pendingAttr.linesInserted,
-                  mode: "REPLACE_FILE",
-                }),
-              }).catch(() => undefined);
+            if (queuedApplies.length > 0) {
+              const sentIds = new Set(queuedApplies.map((a) => a.clientApplyId));
+              const remaining = (pendingApplyQueueRef.current.get(path) ?? []).filter(
+                (a) => !sentIds.has(a.clientApplyId)
+              );
+              if (remaining.length === 0) pendingApplyQueueRef.current.delete(path);
+              else pendingApplyQueueRef.current.set(path, remaining);
+
+              const deltaByMsg = new Map<string, number>();
+              for (const a of queuedApplies) {
+                deltaByMsg.set(a.messageId, (deltaByMsg.get(a.messageId) ?? 0) + 1);
+              }
               setSession((prev) =>
                 prev
                   ? {
                       ...prev,
-                      aiMessages: prev.aiMessages.map((m) =>
-                        m.id === pendingAttr.messageId
-                          ? { ...m, appliedCount: m.appliedCount + 1 }
-                          : m
-                      ),
+                      aiMessages: prev.aiMessages.map((m) => {
+                        const delta = deltaByMsg.get(m.id);
+                        return delta ? { ...m, appliedCount: m.appliedCount + delta } : m;
+                      }),
                     }
                   : prev
               );
@@ -1452,11 +1465,17 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       saveTimersRef.current.delete(target.path);
     }
     const rev = markDirty(target.path, code, "AI_APPLY");
-    pendingApplyAttrRef.current.set(target.path, {
+    const clientApplyId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `apply-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const queue = pendingApplyQueueRef.current.get(target.path) ?? [];
+    queue.push({
+      clientApplyId,
       messageId,
       linesInserted: code.split("\n").length,
-      rev,
     });
+    pendingApplyQueueRef.current.set(target.path, queue);
     setDiffBaselines((prev) => ({
       ...prev,
       [target.path]: { baseline: previousContent, messageId },

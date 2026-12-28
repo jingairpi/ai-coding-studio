@@ -203,52 +203,88 @@ async function main() {
       );
     }
 
-    // 3. All-phases-revealed check for EVERY exercise that defines hiddenPhases
+    // 3. Per-reveal-state checks for EVERY exercise that defines hiddenPhases:
+    //    test each phase individually (when multiple exist) plus all phases together,
+    //    applying phase files with the exact runtime non-overwriting merge semantics.
     if (ex.hiddenPhases.length > 0) {
-      const phaseFiles = ex.hiddenPhases.flatMap((ph) => ph.files);
-      const phasedWorkspace = mergeFiles(
-        mergeFiles(ex.starterFiles, phaseFiles),
-        ex.referenceSolution
-      );
-      const refPhasedVisible = await executeInSandbox({
-        language: ex.language,
-        workspaceFiles: phasedWorkspace,
-        testFiles: ex.visibleTests,
-        timeoutMs: runTimeoutMs,
-      });
-      if (
-        refPhasedVisible.status !== "PASSED" ||
-        refPhasedVisible.totalCount === 0 ||
-        refPhasedVisible.passedCount !== refPhasedVisible.totalCount
-      ) {
-        console.error(
-          `  [FAIL] Reference solution failed visible tests with phases revealed (${refPhasedVisible.passedCount}/${refPhasedVisible.totalCount}, status=${refPhasedVisible.status}):\n${refPhasedVisible.stdout}\n${refPhasedVisible.stderr}`
-        );
-        failures += 1;
-        continue;
+      const revealConfigs: Array<{ label: string; phaseIds: string[] }> = [];
+      if (ex.hiddenPhases.length > 1) {
+        for (const ph of ex.hiddenPhases) {
+          revealConfigs.push({ label: `phase "${ph.id}" only`, phaseIds: [ph.id] });
+        }
       }
-      if (ex.hiddenTests.length > 0) {
-        const refAllHidden = await executeInSandbox({
+      revealConfigs.push({
+        label: "all phases revealed",
+        phaseIds: ex.hiddenPhases.map((p) => p.id),
+      });
+
+      let phasedFailed = false;
+      for (const cfg of revealConfigs) {
+        const revealedSet = new Set(cfg.phaseIds);
+        // Mirror runtime REVEAL_PHASE merge: preserve existing editable files, only add missing or update readOnly
+        const workspaceMap = new Map(ex.starterFiles.map((f) => [f.path, { ...f }]));
+        for (const pid of cfg.phaseIds) {
+          const ph = ex.hiddenPhases.find((p) => p.id === pid);
+          if (!ph) continue;
+          for (const pf of ph.files) {
+            const existing = workspaceMap.get(pf.path);
+            if (!existing || existing.readOnly) {
+              workspaceMap.set(pf.path, { ...pf });
+            }
+          }
+        }
+        const stillUnrevealedPaths = new Set(
+          getProtectedUnrevealedPhaseFiles(ex.starterFiles, ex.hiddenPhases, revealedSet).map(
+            (f) => f.path
+          )
+        );
+        const allowedRefFiles = ex.referenceSolution.filter((f) => !stillUnrevealedPaths.has(f.path));
+        const phasedWorkspace = mergeFiles(Array.from(workspaceMap.values()), allowedRefFiles);
+
+        const refPhasedVisible = await executeInSandbox({
           language: ex.language,
           workspaceFiles: phasedWorkspace,
-          testFiles: ex.hiddenTests,
+          testFiles: ex.visibleTests,
           timeoutMs: runTimeoutMs,
         });
         if (
-          refAllHidden.status !== "PASSED" ||
-          refAllHidden.totalCount === 0 ||
-          refAllHidden.passedCount !== refAllHidden.totalCount
+          refPhasedVisible.status !== "PASSED" ||
+          refPhasedVisible.totalCount === 0 ||
+          refPhasedVisible.passedCount !== refPhasedVisible.totalCount
         ) {
           console.error(
-            `  [FAIL] Reference solution failed phased hidden tests (${refAllHidden.passedCount}/${refAllHidden.totalCount}, status=${refAllHidden.status}):\n${refAllHidden.stdout}\n${refAllHidden.stderr}`
+            `  [FAIL] Reference solution failed visible tests (${cfg.label}, ${refPhasedVisible.passedCount}/${refPhasedVisible.totalCount}, status=${refPhasedVisible.status}):\n${refPhasedVisible.stdout}\n${refPhasedVisible.stderr}`
           );
           failures += 1;
-          continue;
+          phasedFailed = true;
+          break;
         }
-        console.log(
-          `  [OK] Reference solution passes all-phases visible (${refPhasedVisible.passedCount}/${refPhasedVisible.totalCount}) + hidden (${refAllHidden.passedCount}/${refAllHidden.totalCount})`
-        );
+        const applicableHidden = filterApplicableByPhases(ex.hiddenTests, cfg.phaseIds);
+        if (applicableHidden.length > 0) {
+          const refHidden = await executeInSandbox({
+            language: ex.language,
+            workspaceFiles: phasedWorkspace,
+            testFiles: applicableHidden,
+            timeoutMs: runTimeoutMs,
+          });
+          if (
+            refHidden.status !== "PASSED" ||
+            refHidden.totalCount === 0 ||
+            refHidden.passedCount !== refHidden.totalCount
+          ) {
+            console.error(
+              `  [FAIL] Reference solution failed hidden tests (${cfg.label}, ${refHidden.passedCount}/${refHidden.totalCount}, status=${refHidden.status}):\n${refHidden.stdout}\n${refHidden.stderr}`
+            );
+            failures += 1;
+            phasedFailed = true;
+            break;
+          }
+          console.log(
+            `  [OK] Reference solution passes (${cfg.label}) visible (${refPhasedVisible.passedCount}/${refPhasedVisible.totalCount}) + hidden (${refHidden.passedCount}/${refHidden.totalCount})`
+          );
+        }
       }
+      if (phasedFailed) continue;
     }
   }
 

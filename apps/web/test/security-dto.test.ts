@@ -545,6 +545,27 @@ describe("apps/web — zero-leakage security DTO projections", () => {
         updatedAt: now,
       });
       expect(loopback.hasApiKey).toBe(true);
+
+      // Corrupt/wrong-key encryptedApiKey MUST serialize safely with hasApiKey: false (never throw 500)
+      const corruptKey = serializeModelProfile({
+        id: "m-bad",
+        name: "Rotated Key Model",
+        provider: "OPENAI",
+        modelId: "gpt-6-luna",
+        roleScope: "BOTH",
+        baseUrl: null,
+        apiKeyEnvVar: null,
+        encryptedApiKey: "not:valid:aesgcm",
+        maskedKeyHint: "sk-x...1234",
+        temperature: 0.2,
+        maxOutputTokens: 4096,
+        inputCostPer1k: 0.0001,
+        outputCostPer1k: 0.0005,
+        enabled: true,
+        createdAt: now,
+        updatedAt: now,
+      });
+      expect(corruptKey.hasApiKey).toBe(false);
     } finally {
       if (prevKey === undefined) delete process.env.OPENAI_API_KEY;
       else process.env.OPENAI_API_KEY = prevKey;

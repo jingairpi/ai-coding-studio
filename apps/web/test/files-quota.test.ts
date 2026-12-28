@@ -14,7 +14,11 @@ const { state, txMock } = vi.hoisted(() => {
       update: vi.fn(async () => ({ lastSeq: 1 })),
       findUnique: vi.fn(async () => ({ revealedPhaseIdsJson: s.revealedPhaseIdsJson })),
     },
+    aiMessage: {
+      updateMany: vi.fn(async () => ({ count: 1 })),
+    },
     timelineEvent: {
+      findMany: vi.fn(async () => [] as Array<{ payloadJson: string }>),
       create: vi.fn(async () => ({
         id: "evt-1",
         sessionId: s.sessionId,
@@ -148,6 +152,63 @@ describe("apps/web — PUT /api/candidate/files quota with revealed editable pha
     );
     expect(resUnchanged.status).toBe(200);
     expect(appendTimelineEventInTx).toHaveBeenCalledTimes(1);
+
+    // Transactional applyAttributions records overlapping applies atomically and deduplicates by clientApplyId
+    txMock.aiMessage.updateMany.mockClear();
+    txMock.timelineEvent.findMany.mockResolvedValueOnce([]);
+    const resApply = await saveFilePUT(
+      new Request("http://localhost/api/candidate/files", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          path: "src/mod_0.py",
+          content: "VAL = 100\n",
+          source: "MANUAL",
+          applyAttributions: [
+            { clientApplyId: "apply-a", messageId: "msg-1", linesInserted: 1 },
+            { clientApplyId: "apply-b", messageId: "msg-2", linesInserted: 1 },
+          ],
+        }),
+      })
+    );
+    expect(resApply.status).toBe(200);
+    expect(txMock.aiMessage.updateMany).toHaveBeenCalledTimes(2);
+    expect(appendTimelineEventInTx).toHaveBeenCalledWith(
+      txMock,
+      expect.objectContaining({
+        type: "AI_CODE_APPLIED",
+        payload: expect.objectContaining({ clientApplyId: "apply-a", messageId: "msg-1" }),
+      })
+    );
+    expect(appendTimelineEventInTx).toHaveBeenCalledWith(
+      txMock,
+      expect.objectContaining({
+        type: "AI_CODE_APPLIED",
+        payload: expect.objectContaining({ clientApplyId: "apply-b", messageId: "msg-2" }),
+      })
+    );
+
+    // Re-submitting already-recorded clientApplyId is idempotently ignored
+    txMock.aiMessage.updateMany.mockClear();
+    txMock.timelineEvent.findMany.mockResolvedValueOnce([
+      { payloadJson: JSON.stringify({ clientApplyId: "apply-a" }) },
+    ]);
+    const resDupApply = await saveFilePUT(
+      new Request("http://localhost/api/candidate/files", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          path: "src/mod_0.py",
+          content: "VAL = 101\n",
+          source: "MANUAL",
+          applyAttributions: [
+            { clientApplyId: "apply-a", messageId: "msg-1", linesInserted: 1 },
+          ],
+        }),
+      })
+    );
+    expect(resDupApply.status).toBe(200);
+    expect(txMock.aiMessage.updateMany).not.toHaveBeenCalled();
 
     const resPhase = await saveFilePUT(
       new Request("http://localhost/api/candidate/files", {

@@ -27,6 +27,17 @@ const SaveFileSchema = z.object({
   createSnapshot: z.boolean().optional(),
   createOnly: z.boolean().optional(),
   source: z.enum(["MANUAL", "AI_APPLY", "AI_UNDO"]).optional(),
+  applyAttributions: z
+    .array(
+      z.object({
+        clientApplyId: z.string().min(1).max(64),
+        messageId: z.string().min(1).max(64),
+        linesInserted: z.number().int().min(0),
+        mode: z.enum(["REPLACE_FILE", "REPLACE_SELECTION"]).default("REPLACE_FILE"),
+      })
+    )
+    .max(20)
+    .optional(),
 });
 
 export async function PUT(req: Request) {
@@ -206,7 +217,50 @@ export async function PUT(req: Request) {
             },
           })
         : null;
-      return { kind: "SAVED" as const, row, evt };
+
+      // Atomically persist any queued AI_CODE_APPLIED attributions in the same transaction
+      // (idempotently keyed by clientApplyId) so retries & submit drains never lose attribution.
+      const applyEvts: Array<NonNullable<typeof evt>> = [];
+      if (body.applyAttributions && body.applyAttributions.length > 0) {
+        const priorApplyRows = await tx.timelineEvent.findMany({
+          where: { sessionId: latest.id, type: "AI_CODE_APPLIED" },
+          select: { payloadJson: true },
+        });
+        const recordedIds = new Set<string>();
+        for (const r of priorApplyRows) {
+          try {
+            const p = JSON.parse(r.payloadJson || "{}") as { clientApplyId?: unknown };
+            if (typeof p.clientApplyId === "string" && p.clientApplyId) {
+              recordedIds.add(p.clientApplyId);
+            }
+          } catch {
+            // ignore
+          }
+        }
+        for (const attr of body.applyAttributions) {
+          if (recordedIds.has(attr.clientApplyId)) continue;
+          recordedIds.add(attr.clientApplyId);
+          await tx.aiMessage.updateMany({
+            where: { id: attr.messageId, sessionId: latest.id },
+            data: { appliedCount: { increment: 1 } },
+          });
+          const applyEvt = await appendTimelineEventInTx(tx, {
+            sessionId: latest.id,
+            type: "AI_CODE_APPLIED",
+            actorRole: "CANDIDATE",
+            visibility: "INTERVIEWER_ONLY",
+            payload: {
+              clientApplyId: attr.clientApplyId,
+              messageId: attr.messageId,
+              filePath: safePath,
+              linesInserted: attr.linesInserted,
+              mode: attr.mode,
+            },
+          });
+          applyEvts.push(applyEvt);
+        }
+      }
+      return { kind: "SAVED" as const, row, evt, applyEvts };
     });
 
     if (saved.kind === "NOT_ACTIVE") {
@@ -234,8 +288,13 @@ export async function PUT(req: Request) {
     if (saved.evt) {
       broadcastTimelineEvent(saved.evt);
     }
+    for (const applyEvt of saved.applyEvts) {
+      broadcastTimelineEvent(applyEvt);
+    }
 
-    if (body.createSnapshot) {
+    if (saved.applyEvts.length > 0) {
+      await createWorkspaceSnapshot(latest.id, "AI_APPLY");
+    } else if (body.createSnapshot) {
       await createWorkspaceSnapshot(latest.id, "PERIODIC");
     }
 

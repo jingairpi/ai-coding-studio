@@ -963,12 +963,20 @@ export async function runEvaluationPipeline(
       });
     }
 
-    // Build baseline files & run candidate tamper detection BEFORE throwing on UNAVAILABLE
-    // so tampering attempts (e.g. os._exit) are always surfaced to interviewers.
+    // Build baseline files using runtime reveal order & non-overwriting preservation rules
+    // BEFORE throwing on UNAVAILABLE so tampering attempts are always surfaced to interviewers.
     const tamperBaselineMap = new Map<string, CodeFile>();
     for (const f of problemSnapshot.starterFiles) tamperBaselineMap.set(f.path, f);
-    for (const ph of revealedPhases) {
-      for (const f of ph.files) tamperBaselineMap.set(f.path, f);
+    const phaseByIdForBaseline = new Map((problemSnapshot.hiddenPhases ?? []).map((ph) => [ph.id, ph]));
+    for (const pid of revealedPhaseIds) {
+      const ph = phaseByIdForBaseline.get(pid);
+      if (!ph) continue;
+      for (const f of ph.files) {
+        const existing = tamperBaselineMap.get(f.path);
+        if (!existing || existing.readOnly) {
+          tamperBaselineMap.set(f.path, f);
+        }
+      }
     }
     const tamperBaselineFiles = Array.from(tamperBaselineMap.values()).map((f) => ({
       path: f.path,

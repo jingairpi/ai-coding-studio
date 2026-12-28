@@ -71,8 +71,12 @@ export function resolveApiKey(config: RuntimeModelConfig): string | undefined {
 
 export function hasUsableModelKey(config: RuntimeModelConfig): boolean {
   if (config.provider === "MOCK") return true;
-  const resolved = resolveApiKey(config);
-  return typeof resolved === "string" && resolved.trim().length > 0;
+  try {
+    const resolved = resolveApiKey(config);
+    return typeof resolved === "string" && resolved.trim().length > 0;
+  } catch {
+    return false;
+  }
 }
 
 export function createLanguageModel(config: RuntimeModelConfig): LanguageModelV1 {

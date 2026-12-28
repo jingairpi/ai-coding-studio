@@ -255,6 +255,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
   const [overrides, setOverrides] = useState<Record<string, { score?: number; note: string }>>({});
   const lastEvalKeyRef = useRef<string | null>(null);
   const fetchSeqRef = useRef(0);
+  const lastAppliedSeqRef = useRef(0);
   const [interviewerSummary, setInterviewerSummary] = useState("");
   const [decision, setDecision] = useState("HIRE");
   const [decisionRationale, setDecisionRationale] = useState("");
@@ -264,16 +265,17 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
     const reqId = ++fetchSeqRef.current;
     try {
       const res = await fetch(`/api/sessions/${sessionId}`);
-      if (reqId !== fetchSeqRef.current) return;
+      if (reqId < lastAppliedSeqRef.current) return;
       if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));
-        if (reqId !== fetchSeqRef.current) return;
+        if (reqId < lastAppliedSeqRef.current) return;
         setLoadError(errBody.error || `Unable to load interview session (HTTP ${res.status}).`);
         setLoading(false);
         return;
       }
       const data = await res.json();
-      if (reqId !== fetchSeqRef.current) return;
+      if (reqId < lastAppliedSeqRef.current) return;
+      lastAppliedSeqRef.current = reqId;
       const s: SessionDetail = data.session;
       setLoadError(null);
       setSession(s);
@@ -305,7 +307,7 @@ export function InterviewerSessionView({ sessionId }: { sessionId: string }) {
       }
       setLoading(false);
     } catch {
-      if (reqId !== fetchSeqRef.current) return;
+      if (reqId < lastAppliedSeqRef.current) return;
       setLoadError("Network error while loading interview session.");
       setLoading(false);
     }

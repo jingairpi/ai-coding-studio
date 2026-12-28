@@ -854,6 +854,13 @@ describe("packages/ai — crypto, zero-leakage prompt, streaming errors, and gro
         [{ path: "starter.py", content: "import os\nos._exit(0)\n" }]
       )
     ).toEqual([]);
+    // Adding a NEW occurrence in a file whose baseline already had 1 occurrence MUST still trigger!
+    expect(
+      detectCandidateTamperSignals(
+        [{ path: "starter.py", content: "import os\nos._exit(0)\nos._exit(1)\n" }],
+        [{ path: "starter.py", content: "import os\nos._exit(0)\n" }]
+      )
+    ).toHaveLength(1);
 
     // 4. Real-LLM evaluator caps reliability & invariants on visible ERROR while leaving unrelated problem_framing uncapped,
     //    and ignores read-only README tamper strings not in finalFilePaths.
@@ -1022,6 +1029,15 @@ describe("packages/ai — crypto, zero-leakage prompt, streaming errors, and gro
             provider: "OPENAI",
             apiKeyEnvVar: null,
             encryptedApiKey: null,
+          })
+        ).toBe(false);
+        // Corrupt / rotated-key ciphertext MUST return false without throwing
+        expect(
+          hasUsableModelKey({
+            ...mockModel,
+            provider: "OPENAI",
+            apiKeyEnvVar: null,
+            encryptedApiKey: "invalid:corrupt:ciphertext",
           })
         ).toBe(false);
       } finally {
