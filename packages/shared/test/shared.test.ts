@@ -471,7 +471,7 @@ describe("packages/shared — workspace diff", () => {
       {
         id: "phase-3",
         title: "Phase 3",
-        files: [{ path: "helper.py", content: "def h(): return 2\n", readOnly: false }],
+        files: [{ path: "helper.py", content: "def h(): return 1\n", readOnly: false }],
       },
     ];
 
@@ -810,7 +810,7 @@ describe("packages/shared — workspace diff", () => {
     ).not.toBe(canonicalHash);
   });
 
-  it("reconstructs reveal-order workspace baseline without overwriting editable files and rejects conflicting readOnly phase overlaps", () => {
+  it("reconstructs reveal-order workspace baseline without inflating untouched editable phase diffs and rejects conflicting phase overlaps", () => {
     const starter = [
       { path: "app.py", content: "v = 0\n", readOnly: false },
       { path: "README.md", content: "base\n", readOnly: true },
@@ -821,6 +821,7 @@ describe("packages/shared — workspace diff", () => {
         title: "Phase A",
         files: [
           { path: "app.py", content: "v = 1\n", readOnly: false },
+          { path: "phase_a_only.py", content: "HELPER = 1\n", readOnly: false },
           { path: "spec.md", content: "spec-a\n", readOnly: true },
         ],
       },
@@ -830,34 +831,59 @@ describe("packages/shared — workspace diff", () => {
         files: [{ path: "spec.md", content: "spec-b\n", readOnly: true }],
       },
     ];
-    // Reverse reveal order B -> A applies spec-a last while NEVER overwriting editable starter app.py
+    // Reverse reveal order B -> A preserves editable starter app.py and includes untouched editable phase_a_only.py
     const baselineBA = buildRevealedWorkspaceBaseline(starter, phases, ["phase-b", "phase-a"]);
     expect(baselineBA.find((f) => f.path === "app.py")?.content).toBe("v = 0\n");
     expect(baselineBA.find((f) => f.path === "spec.md")?.content).toBe("spec-a\n");
+    expect(baselineBA.find((f) => f.path === "phase_a_only.py")?.content).toBe("HELPER = 1\n");
+    const untouchedDiff = computeWorkspaceDiff(baselineBA, baselineBA);
+    expect(untouchedDiff.summary.filesChanged).toBe(0);
+    expect(untouchedDiff.summary.linesAdded).toBe(0);
 
-    // normalizeAndValidateExercise rejects conflicting readOnly phase content across distinct phases
-    expect(() =>
-      normalizeAndValidateExercise({
-        slug: "conflict-phase-ro",
-        title: "Conflict Phase RO",
-        language: "python",
-        difficulty: "MEDIUM",
-        defaultDurationMin: 30,
-        descriptionMd: "# Test\nCheck conflicting read-only phases.",
-        starterFiles: starter,
-        visibleTests: [{ path: "tests/test_v.py", content: "pass\n", readOnly: true }],
-        hiddenTests: [],
-        hiddenPhases: phases,
-        rubric: [
+    // normalizeAndValidateExercise rejects conflicting readOnly AND conflicting editable phase content across distinct phases
+    for (const [label, conflictPhases] of [
+      ["conflicting readOnly", phases],
+      [
+        "conflicting editable",
+        [
           {
-            key: "correctness",
-            name: "Correctness",
-            description: "Works",
-            weight: 100,
-            anchors: { "1": "a", "2": "b", "3": "c", "4": "d" },
+            id: "phase-a",
+            title: "Phase A",
+            files: [{ path: "helper.py", content: "LIMIT = 1\n", readOnly: false }],
+          },
+          {
+            id: "phase-b",
+            title: "Phase B",
+            files: [{ path: "helper.py", content: "LIMIT = 2\n", readOnly: false }],
           },
         ],
-      })
-    ).toThrow(/conflicting readOnly content/);
+      ],
+    ] as const) {
+      expect(
+        () =>
+          normalizeAndValidateExercise({
+            slug: "conflict-phase",
+            title: "Conflict Phase",
+            language: "python",
+            difficulty: "MEDIUM",
+            defaultDurationMin: 30,
+            descriptionMd: "# Test\nCheck conflicting phases.",
+            starterFiles: starter,
+            visibleTests: [{ path: "tests/test_v.py", content: "pass\n", readOnly: true }],
+            hiddenTests: [],
+            hiddenPhases: [...conflictPhases],
+            rubric: [
+              {
+                key: "correctness",
+                name: "Correctness",
+                description: "Works",
+                weight: 100,
+                anchors: { "1": "a", "2": "b", "3": "c", "4": "d" },
+              },
+            ],
+          }),
+        label
+      ).toThrow(/conflicting content/);
+    }
   });
 });

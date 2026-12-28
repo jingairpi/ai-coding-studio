@@ -225,28 +225,14 @@ export function normalizeAndValidateExercise(raw: unknown): NormalizedExercise {
     throw new Error("starterFiles must contain at least one editable (non-readOnly) file");
   }
 
-  // Ensure hidden phase IDs are unique and read-only phase files do not conflict across phases
-  // (conflicting readOnly contents across phases would make reveal order A->B vs B->A ambiguous)
+  // Ensure hidden phase IDs are unique
   const phaseIds = new Set<string>();
-  const readOnlyPhaseFiles = new Map<string, { phaseId: string; content: string }>();
   for (const ph of hiddenPhases) {
     if (phaseIds.has(ph.id)) {
       throw new Error(`Duplicate hiddenPhase id "${ph.id}"`);
     }
     phaseIds.add(ph.id);
     assertUniquePaths(ph.files, `hiddenPhases[${ph.id}].files`);
-    for (const f of ph.files) {
-      if (!f.readOnly) continue;
-      const prior = readOnlyPhaseFiles.get(f.path);
-      if (prior && prior.content !== f.content) {
-        throw new Error(
-          `hiddenPhases "${prior.phaseId}" and "${ph.id}" define conflicting readOnly content for "${f.path}" (ambiguous reveal order)`
-        );
-      }
-      if (!prior) {
-        readOnlyPhaseFiles.set(f.path, { phaseId: ph.id, content: f.content });
-      }
-    }
   }
 
   // Referential integrity: every phaseId referenced by hiddenTests or rubric must exist
@@ -289,7 +275,10 @@ export function normalizeAndValidateExercise(raw: unknown): NormalizedExercise {
       );
     }
   }
-  const seenPhaseFileModes = new Map<string, { phaseId: string; readOnly: boolean }>();
+  const seenPhaseFileModes = new Map<
+    string,
+    { phaseId: string; readOnly: boolean; content: string }
+  >();
   for (const ph of hiddenPhases) {
     for (const pf of ph.files) {
       if (officialTestPaths.has(pf.path)) {
@@ -313,8 +302,17 @@ export function normalizeAndValidateExercise(raw: unknown): NormalizedExercise {
           `hiddenPhases[${ph.id}] file "${pf.path}" conflicts with hiddenPhases[${prevPhase.phaseId}] readOnly setting`
         );
       }
+      if (prevPhase && prevPhase.content !== pf.content) {
+        throw new Error(
+          `hiddenPhases "${prevPhase.phaseId}" and "${ph.id}" define conflicting content for "${pf.path}" (ambiguous reveal order)`
+        );
+      }
       if (!prevPhase) {
-        seenPhaseFileModes.set(pf.path, { phaseId: ph.id, readOnly: Boolean(pf.readOnly) });
+        seenPhaseFileModes.set(pf.path, {
+          phaseId: ph.id,
+          readOnly: Boolean(pf.readOnly),
+          content: pf.content,
+        });
       }
     }
   }

@@ -247,7 +247,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       Array<{ clientApplyId: string; messageId: string; linesInserted: number; rev: number }>
     >
   >(new Map());
-  const saveChainsRef = useRef<Map<string, Promise<boolean>>>(new Map());
+  const saveChainRef = useRef<Promise<boolean>>(Promise.resolve(true));
   const lastPeriodicSnapshotAtRef = useRef<number>(Date.now());
   const reconcilerRef = useRef<CoalescedReconciler | null>(null);
   const chatSendGuardRef = useRef(createAsyncSingleFlightGuard());
@@ -855,72 +855,66 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       source: "MANUAL" | "AI_APPLY" | "AI_UNDO" = "MANUAL"
     ): Promise<boolean> => {
       const targetRev = expectedRev ?? fileRevisionRef.current.get(path) ?? 0;
-      const prevChain = saveChainsRef.current.get(path) ?? Promise.resolve(true);
+      // Serialize all workspace file mutations on one session-wide chain so cross-file chronology
+      // (e.g., recovered AI Apply on file A before manual edit on file B) is strictly preserved.
+      const prevChain = saveChainRef.current;
       const nextChain = prevChain.then(async () => {
         setSaveState("saving");
         try {
-          // Drain eligible queued attributions (rev <= targetRev) in bounded batches of <= 20
-          // so earlier saves never consume later revisions and >20 offline applies never hit HTTP 400.
-          let firstAttempt = true;
-          while (true) {
-            const eligible = (pendingApplyQueueRef.current.get(path) ?? []).filter(
-              (a) => a.rev <= targetRev
+          const eligible = (pendingApplyQueueRef.current.get(path) ?? []).filter(
+            (a) => a.rev <= targetRev
+          );
+          const batch = eligible.slice(-100);
+          const res = await fetch("/api/candidate/files", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              path,
+              content,
+              createSnapshot,
+              source,
+              ...(batch.length > 0
+                ? {
+                    applyAttributions: batch.map((a) => ({
+                      clientApplyId: a.clientApplyId,
+                      messageId: a.messageId,
+                      linesInserted: a.linesInserted,
+                      mode: "REPLACE_FILE" as const,
+                    })),
+                  }
+                : {}),
+            }),
+          });
+          if (!res.ok) {
+            if ((fileRevisionRef.current.get(path) ?? 0) === targetRev) {
+              dirtyContentsRef.current.set(path, { content, rev: targetRev, source });
+            }
+            setSaveState("dirty");
+            return false;
+          }
+          if (eligible.length > 0) {
+            const consumedIds = new Set(eligible.map((a) => a.clientApplyId));
+            const remaining = (pendingApplyQueueRef.current.get(path) ?? []).filter(
+              (a) => !consumedIds.has(a.clientApplyId)
             );
-            const batch = eligible.slice(0, 20);
-            if (!firstAttempt && batch.length === 0) break;
-            firstAttempt = false;
-            const res = await fetch("/api/candidate/files", {
-              method: "PUT",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                path,
-                content,
-                createSnapshot: createSnapshot && eligible.length <= 20,
-                source,
-                ...(batch.length > 0
-                  ? {
-                      applyAttributions: batch.map((a) => ({
-                        clientApplyId: a.clientApplyId,
-                        messageId: a.messageId,
-                        linesInserted: a.linesInserted,
-                        mode: "REPLACE_FILE" as const,
-                      })),
-                    }
-                  : {}),
-              }),
-            });
-            if (!res.ok) {
-              if ((fileRevisionRef.current.get(path) ?? 0) === targetRev) {
-                dirtyContentsRef.current.set(path, { content, rev: targetRev, source });
-              }
-              setSaveState("dirty");
-              return false;
-            }
-            if (batch.length > 0) {
-              const sentIds = new Set(batch.map((a) => a.clientApplyId));
-              const remaining = (pendingApplyQueueRef.current.get(path) ?? []).filter(
-                (a) => !sentIds.has(a.clientApplyId)
-              );
-              if (remaining.length === 0) pendingApplyQueueRef.current.delete(path);
-              else pendingApplyQueueRef.current.set(path, remaining);
+            if (remaining.length === 0) pendingApplyQueueRef.current.delete(path);
+            else pendingApplyQueueRef.current.set(path, remaining);
 
-              const deltaByMsg = new Map<string, number>();
-              for (const a of batch) {
-                deltaByMsg.set(a.messageId, (deltaByMsg.get(a.messageId) ?? 0) + 1);
-              }
-              setSession((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      aiMessages: prev.aiMessages.map((m) => {
-                        const delta = deltaByMsg.get(m.id);
-                        return delta ? { ...m, appliedCount: m.appliedCount + delta } : m;
-                      }),
-                    }
-                  : prev
-              );
+            const deltaByMsg = new Map<string, number>();
+            for (const a of batch) {
+              deltaByMsg.set(a.messageId, (deltaByMsg.get(a.messageId) ?? 0) + 1);
             }
-            if (eligible.length <= 20) break;
+            setSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    aiMessages: prev.aiMessages.map((m) => {
+                      const delta = deltaByMsg.get(m.id);
+                      return delta ? { ...m, appliedCount: m.appliedCount + delta } : m;
+                    }),
+                  }
+                : prev
+            );
           }
           if (dirtyContentsRef.current.get(path)?.rev === targetRev) {
             dirtyContentsRef.current.delete(path);
@@ -935,13 +929,8 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           return false;
         }
       });
-      const tracked = nextChain.finally(() => {
-        if (saveChainsRef.current.get(path) === tracked) {
-          saveChainsRef.current.delete(path);
-        }
-      });
-      saveChainsRef.current.set(path, tracked);
-      return tracked;
+      saveChainRef.current = nextChain.catch(() => false);
+      return nextChain;
     },
     []
   );
@@ -952,14 +941,21 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     }
     saveTimersRef.current.clear();
 
-    const entries = Array.from(dirtyContentsRef.current.entries());
+    // Flush files with pending AI Apply attributions FIRST so postApplyEditCount chronology is preserved
+    const entries = Array.from(dirtyContentsRef.current.entries()).sort(([pA], [pB]) => {
+      const aHas = (pendingApplyQueueRef.current.get(pA)?.length ?? 0) > 0 ? 0 : 1;
+      const bHas = (pendingApplyQueueRef.current.get(pB)?.length ?? 0) > 0 ? 0 : 1;
+      return aHas - bHas;
+    });
+    const pendingPromises: Array<Promise<boolean>> = [];
     for (const [path, entry] of entries) {
-      void persistFile(path, entry.content, false, entry.rev, entry.source);
+      pendingPromises.push(persistFile(path, entry.content, false, entry.rev, entry.source));
     }
 
-    const inFlight = Array.from(saveChainsRef.current.values());
-    if (inFlight.length === 0) return true;
-    const results = await Promise.all(inFlight);
+    if (pendingPromises.length === 0) {
+      return await saveChainRef.current;
+    }
+    const results = await Promise.all(pendingPromises);
     return results.every(Boolean);
   }, [persistFile]);
 
@@ -1555,7 +1551,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       setError(`File "${cleaned}" already exists.`);
       return;
     }
-    const prevChain = saveChainsRef.current.get(cleaned) ?? Promise.resolve(true);
+    const prevChain = saveChainRef.current;
     const createChain = prevChain.then(async () => {
       try {
         const res = await fetch("/api/candidate/files", {
@@ -1586,13 +1582,8 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
         return false;
       }
     });
-    const tracked = createChain.finally(() => {
-      if (saveChainsRef.current.get(cleaned) === tracked) {
-        saveChainsRef.current.delete(cleaned);
-      }
-    });
-    saveChainsRef.current.set(cleaned, tracked);
-    await tracked;
+    saveChainRef.current = createChain.catch(() => false);
+    await createChain;
   }
 
   async function handleSubmitInterview() {
@@ -1607,7 +1598,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           setError("Failed to save pending file changes before submission. Please retry.");
           return;
         }
-      } while (dirtyContentsRef.current.size > 0 || saveChainsRef.current.size > 0);
+      } while (dirtyContentsRef.current.size > 0);
       const res = await fetch("/api/candidate/submit", { method: "POST" });
       const data = await res.json();
       if (res.ok) {

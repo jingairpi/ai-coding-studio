@@ -173,22 +173,20 @@ export function markDockerImageCachedForTest(image: string, ttlMs = DOCKER_IMAGE
   dockerImageAvailableCache.set(image, Date.now() + ttlMs);
 }
 
-function isDockerAvailableForImage(image: string): boolean {
+async function isDockerAvailableForImageAsync(image: string): Promise<boolean> {
   const cachedUntil = dockerImageAvailableCache.get(image);
   if (cachedUntil !== undefined && Date.now() < cachedUntil) {
     return true;
   }
-  // `docker image inspect` verifies both Docker daemon reachability and local image presence in one call.
-  const img = spawnSync("docker", ["image", "inspect", image], {
-    stdio: "ignore",
-    timeout: 5000,
-  });
-  if (img.status === 0) {
+  // `docker image inspect` verifies both Docker daemon reachability and local image presence asynchronously.
+  try {
+    await execFileAsync("docker", ["image", "inspect", image], { timeout: 5000 });
     dockerImageAvailableCache.set(image, Date.now() + DOCKER_IMAGE_CACHE_TTL_MS);
     return true;
+  } catch {
+    dockerImageAvailableCache.delete(image);
+    return false;
   }
-  dockerImageAvailableCache.delete(image);
-  return false;
 }
 
 function getNodeMajorVersion(): number {
@@ -327,10 +325,10 @@ function isStrictIsolationRequired(requested?: SandboxModeOption): boolean {
   return false;
 }
 
-function resolveMode(
+async function resolveMode(
   language: Language,
   requested?: SandboxModeOption
-): { mode: ResolvedSandboxMode; unavailableReason?: string } {
+): Promise<{ mode: ResolvedSandboxMode; unavailableReason?: string }> {
   const option: SandboxModeOption =
     requested ?? ((process.env.SANDBOX_MODE as SandboxModeOption | undefined) || "auto");
   const strictRequired = isStrictIsolationRequired(option);
@@ -356,7 +354,7 @@ function resolveMode(
     return { mode: "K8S_POD" };
   }
   const image = resolveSandboxImage(language);
-  const dockerReady = isDockerAvailableForImage(image);
+  const dockerReady = await isDockerAvailableForImageAsync(image);
   if (dockerReady) return { mode: "DOCKER" };
   if (strictRequired) {
     return {
@@ -392,7 +390,7 @@ export async function executeInSandbox(
   const startedAt = Date.now();
   const timeoutMs = request.timeoutMs ?? resolveDefaultSandboxTimeoutMs(request.language);
   const safeFilter = sanitizeTestNameFilter(request.testNameFilter);
-  const resolved = resolveMode(request.language, request.mode);
+  const resolved = await resolveMode(request.language, request.mode);
   const sandboxMode = resolved.mode;
 
   if (resolved.unavailableReason) {

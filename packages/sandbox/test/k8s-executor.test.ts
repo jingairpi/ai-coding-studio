@@ -1,5 +1,5 @@
 import http from "node:http";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   estimateExerciseArchiveBytes,
   estimateTarEntryBytes,
@@ -1341,22 +1341,43 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       }
     }
 
-    // 3. Observed-Running boundary checks:
-    //    (a) Final status refresh at deadline recovers a container that completed cleanly within budget
-    const finalRefreshStart = new Date();
-    const finalRefreshMock = await startMockK8sServer({
-      onPodGet: (_podName, pollCount) => {
-        if (pollCount === 1) {
+    // 3. Controlled-clock deadline boundary checks (each fails if its guard is removed):
+    //    (a) Final status refresh at deadline recovers PASSED even after a transient 503 error
+    let fakeNow = Date.parse("2026-12-28T10:00:00.000Z");
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    try {
+      const finalRefreshMock = await startMockK8sServer({
+        onPodGet: (_podName, pollCount) => {
+          if (pollCount === 1) {
+            fakeNow = Date.parse("2026-12-28T10:00:00.090Z");
+            return {
+              body: {
+                status: {
+                  phase: "Running",
+                  containerStatuses: [
+                    { state: { running: { startedAt: "2026-12-28T10:00:00.000Z" } } },
+                  ],
+                },
+              },
+            };
+          }
+          if (pollCount === 2) {
+            fakeNow = Date.parse("2026-12-28T10:00:00.120Z");
+            return { status: 503, body: { message: "transient api error" } };
+          }
+          // Poll 3 is the final deadline refresh after execDeadline (100ms) has passed
+          fakeNow = Date.parse("2026-12-28T10:00:00.150Z");
           return {
             body: {
               status: {
-                phase: "Running",
+                phase: "Succeeded",
                 containerStatuses: [
                   {
                     state: {
-                      running: {
-                        // Started slightly before poll; execDeadline will expire on next sleep
-                        startedAt: new Date(finalRefreshStart.getTime() - 200).toISOString(),
+                      terminated: {
+                        exitCode: 0,
+                        startedAt: "2026-12-28T10:00:00.000Z",
+                        finishedAt: "2026-12-28T10:00:00.095Z",
                       },
                     },
                   },
@@ -1364,105 +1385,150 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
               },
             },
           };
-        }
-        return {
-          body: {
-            status: {
-              phase: "Succeeded",
-              containerStatuses: [
-                {
-                  state: {
-                    terminated: {
-                      exitCode: 0,
-                      startedAt: finalRefreshStart.toISOString(),
-                      finishedAt: new Date(finalRefreshStart.getTime() + 150).toISOString(),
-                    },
-                  },
-                },
-              ],
-            },
-          },
-        };
-      },
-      onPodLogs: (_podName, marker) => ({
-        body: `${marker}${JSON.stringify({
-          passed: 1,
-          total: 1,
-          cases: [{ name: "test_within_budget", passed: true }],
-        })}\n`,
-      }),
-    });
-    try {
-      process.env.K8S_API_URL = finalRefreshMock.apiUrl;
-      const withinBudget = await executeInSandbox({
-        language: "python",
-        mode: "k8s",
-        timeoutMs: 250,
-        workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
-        testFiles: [{ path: "tests/test_a.py", content: "", readOnly: true }],
+        },
+        onPodLogs: (_podName, marker) => ({
+          body: `${marker}${JSON.stringify({
+            passed: 1,
+            total: 1,
+            cases: [{ name: "test_within_budget", passed: true }],
+          })}\n`,
+        }),
       });
-      expect(withinBudget.status).toBe("PASSED");
-    } finally {
-      await finalRefreshMock.close();
-    }
+      try {
+        process.env.K8S_API_URL = finalRefreshMock.apiUrl;
+        const withinBudget = await executeInSandbox({
+          language: "python",
+          mode: "k8s",
+          timeoutMs: 100,
+          workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
+          testFiles: [{ path: "tests/test_a.py", content: "", readOnly: true }],
+        });
+        expect(withinBudget.status).toBe("PASSED");
+      } finally {
+        await finalRefreshMock.close();
+      }
 
-    //    (b) Observed Running + whole-second finishedAt exceeding runningObservedAt + timeoutMs -> TIMEOUT
-    const obsOvertimeMock = await startMockK8sServer({
-      onPodGet: (_podName, pollCount) => {
-        const nowFloorSec = Math.floor(Date.now() / 1000) * 1000;
-        if (pollCount === 1) {
+      // (b) Observed-running overtime: 1500ms budget, 2000ms whole-sec span (< 2500ms old threshold),
+      //     yet finishedAt (2000ms) > runningObservedAt (100ms) + 1500ms = 1600ms -> TIMEOUT
+      fakeNow = Date.parse("2026-12-28T10:00:00.000Z");
+      const obsOvertimeMock = await startMockK8sServer({
+        onPodGet: (_podName, pollCount) => {
+          if (pollCount === 1) {
+            fakeNow = Date.parse("2026-12-28T10:00:00.100Z");
+            return {
+              body: {
+                status: {
+                  phase: "Running",
+                  containerStatuses: [
+                    { state: { running: { startedAt: "2026-12-28T10:00:00Z" } } },
+                  ],
+                },
+              },
+            };
+          }
+          fakeNow = Date.parse("2026-12-28T10:00:02.070Z");
           return {
             body: {
               status: {
-                phase: "Running",
+                phase: "Succeeded",
                 containerStatuses: [
-                  { state: { running: { startedAt: new Date(nowFloorSec).toISOString().replace(/\.\d+Z$/, "Z") } } },
+                  {
+                    state: {
+                      terminated: {
+                        exitCode: 0,
+                        startedAt: "2026-12-28T10:00:00Z",
+                        finishedAt: "2026-12-28T10:00:02Z",
+                      },
+                    },
+                  },
                 ],
               },
             },
           };
-        }
-        // Whole-second finish 2s later exceeds 500ms budget despite only 2s whole-sec span
-        return {
-          body: {
-            status: {
-              phase: "Succeeded",
-              containerStatuses: [
-                {
-                  state: {
-                    terminated: {
-                      exitCode: 0,
-                      startedAt: new Date(nowFloorSec).toISOString().replace(/\.\d+Z$/, "Z"),
-                      finishedAt: new Date(nowFloorSec + 2_000).toISOString().replace(/\.\d+Z$/, "Z"),
+        },
+        onPodLogs: (_podName, marker) => ({
+          body: `${marker}${JSON.stringify({
+            passed: 1,
+            total: 1,
+            cases: [{ name: "test_overtime", passed: true }],
+          })}\n`,
+        }),
+      });
+      try {
+        process.env.K8S_API_URL = obsOvertimeMock.apiUrl;
+        const obsOvertime = await executeInSandbox({
+          language: "python",
+          mode: "k8s",
+          timeoutMs: 1_500,
+          workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
+          testFiles: [{ path: "tests/test_a.py", content: "", readOnly: true }],
+        });
+        expect(obsOvertime.status).toBe("TIMEOUT");
+        expect(obsOvertime.exitCode).toBe(124);
+      } finally {
+        await obsOvertimeMock.close();
+      }
+
+      // (c) Worker clock +250ms ahead of web Pod: 11.76s run under 12s budget stays PASSED (no skew false timeout)
+      fakeNow = Date.parse("2026-12-28T10:00:00.000Z");
+      const skewMock = await startMockK8sServer({
+        onPodGet: (_podName, pollCount) => {
+          if (pollCount === 1) {
+            fakeNow = Date.parse("2026-12-28T10:00:00.000Z");
+            return {
+              body: {
+                status: {
+                  phase: "Running",
+                  containerStatuses: [
+                    { state: { running: { startedAt: "2026-12-28T10:00:00Z" } } },
+                  ],
+                },
+              },
+            };
+          }
+          fakeNow = Date.parse("2026-12-28T10:00:11.800Z");
+          return {
+            body: {
+              status: {
+                phase: "Succeeded",
+                containerStatuses: [
+                  {
+                    state: {
+                      terminated: {
+                        exitCode: 0,
+                        startedAt: "2026-12-28T10:00:00Z",
+                        finishedAt: "2026-12-28T10:00:12Z",
+                      },
                     },
                   },
-                },
-              ],
+                ],
+              },
             },
-          },
-        };
-      },
-      onPodLogs: (_podName, marker) => ({
-        body: `${marker}${JSON.stringify({
-          passed: 1,
-          total: 1,
-          cases: [{ name: "test_overtime", passed: true }],
-        })}\n`,
-      }),
-    });
-    try {
-      process.env.K8S_API_URL = obsOvertimeMock.apiUrl;
-      const obsOvertime = await executeInSandbox({
-        language: "python",
-        mode: "k8s",
-        timeoutMs: 500,
-        workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
-        testFiles: [{ path: "tests/test_a.py", content: "", readOnly: true }],
+          };
+        },
+        onPodLogs: (_podName, marker) => ({
+          body: `${marker}${JSON.stringify({
+            passed: 1,
+            total: 1,
+            cases: [{ name: "test_skew_ok", passed: true }],
+          })}\n`,
+        }),
       });
-      expect(obsOvertime.status).toBe("TIMEOUT");
-      expect(obsOvertime.exitCode).toBe(124);
+      try {
+        process.env.K8S_API_URL = skewMock.apiUrl;
+        const skewRes = await executeInSandbox({
+          language: "python",
+          mode: "k8s",
+          timeoutMs: 12_000,
+          workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
+          testFiles: [{ path: "tests/test_a.py", content: "", readOnly: true }],
+        });
+        expect(skewRes.status).toBe("PASSED");
+      } finally {
+        await skewMock.close();
+      }
     } finally {
-      await obsOvertimeMock.close();
+      nowSpy.mockRestore();
     }
 
     // 4. Exactly 3 consecutive socket resets -> returns UNAVAILABLE and cleans up Pod + ConfigMap

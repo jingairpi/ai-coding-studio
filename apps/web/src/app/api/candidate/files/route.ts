@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   assertCandidateCanWritePath,
+  buildRevealedWorkspaceBaseline,
   getProtectedUnrevealedPhaseFiles,
   parseJsonWithSchema,
   ProblemSnapshotSchema,
@@ -37,7 +38,7 @@ const SaveFileSchema = z.object({
         mode: z.enum(["REPLACE_FILE", "REPLACE_SELECTION"]).default("REPLACE_FILE"),
       })
     )
-    .max(20)
+    .max(100)
     .optional(),
 });
 
@@ -258,11 +259,16 @@ export async function PUT(req: Request) {
                 f.path === safePath ? { ...f, content: body.content } : f
               )
             : [...allCurrentFiles, { path: safePath, content: body.content, readOnly: false }];
+          const snapshotBaseline = buildRevealedWorkspaceBaseline(
+            problemSnapshot.starterFiles,
+            problemSnapshot.hiddenPhases ?? [],
+            Array.from(freshRevealedIds)
+          );
           applySnapshotEvt = await createWorkspaceSnapshotInTx(
             tx,
             latest.id,
             "AI_APPLY",
-            problemSnapshot.starterFiles,
+            snapshotBaseline,
             postSaveFiles
           );
         }

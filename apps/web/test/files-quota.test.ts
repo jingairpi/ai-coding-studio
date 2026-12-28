@@ -54,6 +54,8 @@ vi.mock("@/lib/prisma", () => ({
   ensureDbReady: vi.fn(async () => undefined),
   prisma: {
     workspaceFile: txMock.workspaceFile,
+    aiMessage: txMock.aiMessage,
+    interviewSession: txMock.interviewSession,
     $transaction: vi.fn(async (fn: (tx: typeof txMock) => Promise<unknown>) => fn(txMock)),
   },
 }));
@@ -95,6 +97,7 @@ vi.mock("@/lib/session-service", () => ({
 }));
 
 import { PUT as saveFilePUT } from "../src/app/api/candidate/files/route.ts";
+import { POST as candidateEventPOST } from "../src/app/api/candidate/events/route.ts";
 import { appendTimelineEventInTx, broadcastTimelineEvent } from "@/lib/event-bus";
 import { createWorkspaceSnapshotInTx } from "@/lib/session-service";
 
@@ -240,6 +243,65 @@ describe("apps/web — PUT /api/candidate/files quota with revealed editable pha
     );
     expect(resDupApply.status).toBe(200);
     expect(txMock.aiMessage.updateMany).not.toHaveBeenCalled();
+
+    // 25 queued applies commit in ONE atomic PUT strictly before FILE_SAVED MANUAL (preserving chronology)
+    txMock.aiMessage.updateMany.mockClear();
+    vi.mocked(appendTimelineEventInTx).mockClear();
+    txMock.timelineEvent.findMany.mockResolvedValueOnce([]);
+    const twentyFiveApplies = Array.from({ length: 25 }, (_, i) => ({
+      clientApplyId: `bulk-${i}`,
+      messageId: `msg-${i}`,
+      linesInserted: 1,
+    }));
+    const resBulk = await saveFilePUT(
+      new Request("http://localhost/api/candidate/files", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          path: "src/mod_0.py",
+          content: "VAL = 200\n",
+          source: "MANUAL",
+          applyAttributions: twentyFiveApplies,
+        }),
+      })
+    );
+    expect(resBulk.status).toBe(200);
+    expect(txMock.aiMessage.updateMany).toHaveBeenCalledTimes(25);
+    const bulkTypes = vi.mocked(appendTimelineEventInTx).mock.calls.map((c) => c[1].type);
+    expect(bulkTypes.slice(0, 25).every((t) => t === "AI_CODE_APPLIED")).toBe(true);
+    expect(bulkTypes[25]).toBe("FILE_SAVED");
+
+    // Legacy standalone POST /api/candidate/events AI_CODE_APPLIED bypass is rejected (400)
+    const legacyBypass = await candidateEventPOST(
+      new Request("http://localhost/api/candidate/events", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: "AI_CODE_APPLIED",
+          messageId: "fake-id",
+          filePath: "src/mod_0.py",
+          linesInserted: 1,
+        }),
+      })
+    );
+    expect(legacyBypass.status).toBe(400);
+
+    // AI_HUNK_REVIEWED rejects invalid / non-ASSISTANT message references (400)
+    txMock.aiMessage.updateMany.mockResolvedValueOnce({ count: 0 });
+    const badHunkReview = await candidateEventPOST(
+      new Request("http://localhost/api/candidate/events", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: "AI_HUNK_REVIEWED",
+          messageId: "user-msg-id",
+          filePath: "src/mod_0.py",
+          action: "KEEP",
+          count: 1,
+        }),
+      })
+    );
+    expect(badHunkReview.status).toBe(400);
 
     const resPhase = await saveFilePUT(
       new Request("http://localhost/api/candidate/files", {

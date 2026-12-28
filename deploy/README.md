@@ -88,28 +88,21 @@ After initial sign-in as the bootstrapped Admin, configure an enabled real LLM m
    # In a second terminal:
    curl http://127.0.0.1:3100/api/health
    ```
-4. **Live production upgrade ordering (fail-fast migration barrier before Deployment rollout)**:
-   Never roll out a new application Deployment image in parallel with an unfinished schema migration. Run the following fail-fast sequence so any lookup error, non-terminal Job, or failed/timed-out migration immediately aborts before `deployment/ai-coding-studio` is touched:
+4. **Live production upgrade ordering (race-free, fail-fast migration barrier before Deployment rollout)**:
+   Never roll out a new application Deployment image in parallel with an unfinished schema migration. Run the following fail-fast sequence so any lookup error, active migration, or failed/timed-out Job immediately aborts before `deployment/ai-coding-studio` is touched, and a uniquely named migration Job avoids delete-by-name races while keeping prior migration history (cleaned automatically by `ttlSecondsAfterFinished: 600`):
    ```bash
    set -euo pipefail
-   # 1) Inspect existing db-init Job without swallowing API errors; only delete if confirmed terminal
-   if conds="$(kubectl -n ai-coding-studio get job ai-coding-studio-db-init -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>&1)"; then
-     case "$conds" in
-       *Complete*|*Failed*)
-         kubectl -n ai-coding-studio delete job ai-coding-studio-db-init --wait=true
-         ;;
-       *)
-         echo "Migration job ai-coding-studio-db-init is not in a terminal state (${conds:-running}); aborting." >&2
-         exit 1
-         ;;
-     esac
-   elif ! printf '%s' "$conds" | grep -q "NotFound"; then
-     echo "Unable to inspect migration job: $conds" >&2
+   # 1) Verify no migration Job is currently active (keep stderr separate; any kubectl error aborts immediately)
+   active_jobs="$(kubectl -n ai-coding-studio get jobs -l app.kubernetes.io/name=ai-coding-studio -o jsonpath='{range .items[*]}{.metadata.name}:{.status.active}{"\n"}{end}')"
+   if printf '%s\n' "$active_jobs" | grep -Eq ':[1-9][0-9]*$'; then
+     echo "A migration job is currently running; aborting upgrade." >&2
      exit 1
    fi
-   kubectl apply -f deploy/k8s/04b-db-init-job.yaml &&
-     kubectl -n ai-coding-studio wait --for=condition=complete job/ai-coding-studio-db-init --timeout=180s &&
-     # 2) Only after migrations succeed, roll out the new application Deployment
+   # 2) Create a uniquely named migration Job and wait for completion FIRST
+   JOB_NAME="ai-coding-studio-db-init-$(date +%Y%m%d%H%M%S)"
+   sed "s/name: ai-coding-studio-db-init/name: ${JOB_NAME}/" deploy/k8s/04b-db-init-job.yaml | kubectl create -f - &&
+     kubectl -n ai-coding-studio wait --for=condition=complete "job/${JOB_NAME}" --timeout=180s &&
+     # 3) Only after migrations succeed, roll out the new application Deployment
      kubectl apply -f deploy/k8s/05-deployment.yaml &&
      kubectl -n ai-coding-studio rollout status deployment/ai-coding-studio
    ```

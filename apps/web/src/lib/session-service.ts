@@ -357,8 +357,14 @@ export async function createWorkspaceSnapshot(
         readOnly: f.readOnly,
       })
     );
+  const revealedIds = JSON.parse(session.revealedPhaseIdsJson || "[]") as string[];
+  const snapshotBaseline = buildRevealedWorkspaceBaseline(
+    problemSnapshot.starterFiles,
+    problemSnapshot.hiddenPhases ?? [],
+    revealedIds
+  );
   const evt = await prisma.$transaction((tx) =>
-    createWorkspaceSnapshotInTx(tx, sessionId, trigger, problemSnapshot.starterFiles, currentFiles)
+    createWorkspaceSnapshotInTx(tx, sessionId, trigger, snapshotBaseline, currentFiles)
   );
   broadcastTimelineEvent(evt);
 }
@@ -433,7 +439,13 @@ export async function freezeSubmissionAndCreateSnapshot(
       content: f.content,
       readOnly: f.readOnly,
     }));
-    const { summary } = computeWorkspaceDiff(problemSnapshot.starterFiles, currentFiles);
+    const revealedIds = JSON.parse(session.revealedPhaseIdsJson || "[]") as string[];
+    const submitBaseline = buildRevealedWorkspaceBaseline(
+      problemSnapshot.starterFiles,
+      problemSnapshot.hiddenPhases ?? [],
+      revealedIds
+    );
+    const { summary } = computeWorkspaceDiff(submitBaseline, currentFiles);
 
     // Reserve two sequential slots atomically: SNAPSHOT_CREATED (seq-1) + candidate-visible status event (seq)
     const updated = await tx.interviewSession.update({
@@ -1058,12 +1070,9 @@ export async function runEvaluationPipeline(
       );
     }
 
-    // Reuse the reveal-order runtime baseline for diff computation so interviewer-injected
-    // read-only phase files in any reveal order never inflate candidate linesAdded metrics.
-    const diffBaseline = runtimeBaseline.filter(
-      (f) => f.readOnly || problemSnapshot.starterFiles.some((sf) => sf.path === f.path)
-    );
-    const { summary: diffSummary, unifiedDiff } = computeWorkspaceDiff(diffBaseline, frozenFiles);
+    // Reuse the complete reveal-order runtime baseline for diff computation so interviewer-injected
+    // phase files (both read-only briefings and editable starter templates) never inflate candidate metrics.
+    const { summary: diffSummary, unifiedDiff } = computeWorkspaceDiff(runtimeBaseline, frozenFiles);
 
     // Derive process telemetry counts strictly up to the frozen submission boundary
     const frozenTimeline = session.timeline.filter((e) => e.seq <= submitSeqCutoff);

@@ -499,6 +499,7 @@ export async function executeInK8sPod(params: {
     let terminatedReason = "";
     let terminatedElapsedMs: number | null = null;
     let terminatedFinishMs: number | null = null;
+    let terminatedObservedAtMs: number | null = null;
     let terminatedTimestampsSubsecond = false;
     let infraError: string | null = null;
     let lastUnschedulableMsg: string | null = null;
@@ -513,16 +514,16 @@ export async function executeInK8sPod(params: {
         break;
       }
       if (execDeadline !== null && now >= execDeadline) {
-        if (consecutiveApiErrors > 0) {
-          infraError =
-            "Kubernetes API failed while polling sandbox Pod before the execution deadline.";
-          break;
-        }
         if (finalDeadlineCheckDone) {
+          if (consecutiveApiErrors > 0) {
+            infraError =
+              "Kubernetes API failed while polling sandbox Pod before the execution deadline.";
+          }
           break;
         }
-        // Perform one final status refresh at the deadline so a container that completed
-        // within budget between the previous Running poll and execDeadline is not falsely timed out.
+        // Perform one final bounded status refresh at the deadline (even after a prior
+        // recoverable transient API error) so a container that completed within budget
+        // is not falsely timed out or marked UNAVAILABLE.
         finalDeadlineCheckDone = true;
       }
 
@@ -620,6 +621,7 @@ export async function executeInK8sPod(params: {
       }
 
       if (phase === "Succeeded" || phase === "Failed" || cState?.terminated) {
+        terminatedObservedAtMs = Date.now();
         terminatedExitCode = cState?.terminated?.exitCode ?? (phase === "Succeeded" ? 0 : 1);
         terminatedReason = cState?.terminated?.reason ?? podReason;
         const rawStart = cState?.terminated?.startedAt;
@@ -670,15 +672,16 @@ export async function executeInK8sPod(params: {
 
     // Kubernetes metav1.Time truncates down to whole seconds (actualFinish >= tFinish,
     // actualDuration in (tFinish - tStart - 1000ms, tFinish - tStart + 1000ms)).
-    // Flag overtime whenever:
-    //  1) Sub-second timestamps directly exceed timeoutMs, OR
-    //  2) Whole-second span is >= timeoutMs + 1000ms (provably overtime across rounding), OR
-    //  3) We observed Running at runningObservedAt and earliest possible finish (tFinish)
-    //     already exceeds runningObservedAt + timeoutMs (provably overtime despite rounding).
+    // Clamp terminatedFinishMs against terminatedObservedAtMs so a worker clock slightly ahead
+    // of the web Pod cannot produce a false overtime timeout.
+    const adjustedFinishMs =
+      terminatedFinishMs !== null && terminatedObservedAtMs !== null
+        ? Math.min(terminatedFinishMs, terminatedObservedAtMs)
+        : terminatedFinishMs;
     const observedRunningOvertime =
       runningObservedAt !== null &&
-      terminatedFinishMs !== null &&
-      terminatedFinishMs > runningObservedAt + params.timeoutMs;
+      adjustedFinishMs !== null &&
+      adjustedFinishMs > runningObservedAt + params.timeoutMs;
     const overtimeExecution =
       observedRunningOvertime ||
       (terminatedElapsedMs !== null &&
