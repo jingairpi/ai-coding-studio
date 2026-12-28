@@ -272,12 +272,6 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
   const pendingChatTurnRef = useRef<PendingChatTurnState | null>(null);
   const restoredRetryRef = useRef<{ text: string; clientRequestId: string } | null>(null);
 
-  useEffect(() => {
-    return () => {
-      saveControllerRef.current?.dispose();
-    };
-  }, []);
-
   const hydrate = useCallback((dto: CandidateSessionDTO) => {
     setSession(dto);
     setRemainingSec(dto.remainingSec);

@@ -153,9 +153,12 @@ export function getPrecedingPendingApplyPaths(
 /**
  * Orders dirty files for `flushAllDirtyFiles()`:
  * - Normally sorts strictly ascending by `effectiveOpSeq` (exact cross-file chronology).
- * - If any dirty file's current revision was rejected with HTTP 413, places strictly shrinking
- *   non-quota-rejected files first (ascending by `effectiveOpSeq`) so they free workspace quota
- *   before the remaining files flush in exact `effectiveOpSeq` order.
+ * - If any dirty file's current revision was rejected with HTTP 413:
+ *   - Stratum 0: non-quota-rejected files that precede the earliest quota-rejected file OR
+ *     carry their own non-quota-rejected pending Apply (clears dependencies before shrinks).
+ *   - Stratum 1: strictly shrinking non-quota-rejected files (frees quota before 413 retries).
+ *   - Stratum 2: remaining files (quota-rejected files and later non-shrinking edits) in
+ *     exact ascending `effectiveOpSeq` order.
  */
 export function sortDirtyFilesForFlush(
   dirtyByPath: ReadonlyMap<string, DirtyFileEntry>,
@@ -163,34 +166,41 @@ export function sortDirtyFilesForFlush(
   quotaRejectedRevByPath: ReadonlyMap<string, number>,
   lastSavedBytesByPath: ReadonlyMap<string, number>
 ): Array<[string, DirtyFileEntry]> {
-  let anyQuotaRejected = false;
-  for (const path of dirtyByPath.keys()) {
+  let earliestQuotaRejectedOpSeq = Number.POSITIVE_INFINITY;
+  for (const [path, entry] of dirtyByPath.entries()) {
     if (isFileCurrentlyQuotaRejected(path, dirtyByPath, quotaRejectedRevByPath)) {
-      anyQuotaRejected = true;
-      break;
+      const eff = getEffectiveFileOpSeq(path, entry.opSeq, pendingAppliesByPath);
+      if (eff < earliestQuotaRejectedOpSeq) earliestQuotaRejectedOpSeq = eff;
     }
   }
+  const anyQuotaRejected = Number.isFinite(earliestQuotaRejectedOpSeq);
 
   const rank = (
     path: string,
     entry: DirtyFileEntry
-  ): { shrinkFirstBucket: number; effectiveOpSeq: number } => {
+  ): { stratum: number; effectiveOpSeq: number } => {
     const eff = getEffectiveFileOpSeq(path, entry.opSeq, pendingAppliesByPath);
     if (!anyQuotaRejected) {
-      return { shrinkFirstBucket: 1, effectiveOpSeq: eff };
+      return { stratum: 0, effectiveOpSeq: eff };
     }
     const quotaRejected = isFileCurrentlyQuotaRejected(path, dirtyByPath, quotaRejectedRevByPath);
+    if (quotaRejected) {
+      return { stratum: 2, effectiveOpSeq: eff };
+    }
+    const hasOwnPendingApply = (pendingAppliesByPath.get(path)?.length ?? 0) > 0;
+    if (eff < earliestQuotaRejectedOpSeq || hasOwnPendingApply) {
+      return { stratum: 0, effectiveOpSeq: eff };
+    }
     const savedBytes = lastSavedBytesByPath.get(path);
-    const shrinking =
-      !quotaRejected && savedBytes !== undefined && utf8ByteLength(entry.content) < savedBytes;
-    return { shrinkFirstBucket: shrinking ? 0 : 1, effectiveOpSeq: eff };
+    const shrinking = savedBytes !== undefined && utf8ByteLength(entry.content) < savedBytes;
+    return { stratum: shrinking ? 1 : 2, effectiveOpSeq: eff };
   };
 
   return Array.from(dirtyByPath.entries()).sort(([pA, eA], [pB, eB]) => {
     const rA = rank(pA, eA);
     const rB = rank(pB, eB);
-    if (rA.shrinkFirstBucket !== rB.shrinkFirstBucket) {
-      return rA.shrinkFirstBucket - rB.shrinkFirstBucket;
+    if (rA.stratum !== rB.stratum) {
+      return rA.stratum - rB.stratum;
     }
     return rA.effectiveOpSeq - rB.effectiveOpSeq;
   });
@@ -208,6 +218,7 @@ export function createWorkspaceSaveController(options: WorkspaceSaveControllerOp
   const fileRevision = new Map<string, number>();
   const lastSavedRev = new Map<string, number>();
   const lastSavedBytes = new Map<string, number>();
+  const locallyConfirmedPaths = new Set<string>();
   const quotaRejectedRev = new Map<string, number>();
   const dirtyContents = new Map<string, DirtyFileEntry>();
   const pendingApplyQueue = new Map<string, PendingApplyAttribution[]>();
@@ -224,13 +235,15 @@ export function createWorkspaceSaveController(options: WorkspaceSaveControllerOp
 
   function syncSavedFiles(files: ReadonlyArray<{ path: string; content: string }>) {
     for (const f of files) {
-      if (!dirtyContents.has(f.path)) {
+      // Never let a stale GET reconciliation overwrite a baseline already confirmed by a local PUT
+      if (!dirtyContents.has(f.path) && !locallyConfirmedPaths.has(f.path)) {
         lastSavedBytes.set(f.path, utf8ByteLength(f.content));
       }
     }
   }
 
   function recordSavedContent(path: string, content: string) {
+    locallyConfirmedPaths.add(path);
     lastSavedBytes.set(path, utf8ByteLength(content));
   }
 
@@ -374,6 +387,7 @@ export function createWorkspaceSaveController(options: WorkspaceSaveControllerOp
         }
 
         lastSavedRev.set(path, Math.max(lastSavedRev.get(path) ?? 0, targetRev));
+        locallyConfirmedPaths.add(path);
         lastSavedBytes.set(path, utf8ByteLength(content));
         if (quotaRejectedRev.get(path) === targetRev) {
           quotaRejectedRev.delete(path);
@@ -514,8 +528,7 @@ export function createWorkspaceSaveController(options: WorkspaceSaveControllerOp
       return dirtyContents.size === 0;
     }
     const results = await Promise.all(pendingPromises);
-    await saveChain;
-    return results.every(Boolean) && dirtyContents.size === 0;
+    return results.every(Boolean);
   }
 
   function enqueueSerialized(task: () => Promise<boolean>): Promise<boolean> {

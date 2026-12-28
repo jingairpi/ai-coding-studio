@@ -226,9 +226,10 @@ describe("apps/web — production WorkspaceSaveController ordering & Apply defer
     expect(ctrl.hasDirtyFiles()).toBe(false);
     expect(puts.slice(-2).map((p) => `${p.path}:${p.content.length}`)).toEqual(["B:10", "A:60"]);
 
-    // 4. Stale quota flag check: Apply A returns 413 (115 + 10 = 125 > 120), then candidate
-    //    shrinks A to 30 bytes AND grows B to 80 bytes (30 + 80 = 110 <= 120).
-    //    Editing A clears the stale 413 flag so A flushes BEFORE growing B and succeeds!
+    // 4. Stale quota flag check with competing shrink: Apply A returns 413 (115 + 10 = 125 > 120),
+    //    then candidate shrinks A to 30 bytes (clearing stale 413 on rev 2) AND shrinks B to 5 bytes.
+    //    Because A's 413 flag is revision-scoped and cleared, anyQuotaRejected is false and exact
+    //    chronology A -> B is preserved (a stale 413 flag would wrongly hoist shrinking B ahead of A!).
     expect(
       await ctrl.applyAiSnippet("A", "a".repeat(115), {
         clientApplyId: "app-a2",
@@ -237,10 +238,10 @@ describe("apps/web — production WorkspaceSaveController ordering & Apply defer
       })
     ).toBe(false);
     ctrl.scheduleManualSave("A", "a".repeat(30));
-    ctrl.scheduleManualSave("B", "b".repeat(80));
+    ctrl.scheduleManualSave("B", "b".repeat(5));
     expect(await ctrl.flushAllDirtyFiles()).toBe(true);
     expect(ctrl.hasDirtyFiles()).toBe(false);
-    expect(puts.slice(-2).map((p) => `${p.path}:${p.content.length}`)).toEqual(["A:30", "B:80"]);
+    expect(puts.slice(-2).map((p) => `${p.path}:${p.content.length}`)).toEqual(["A:30", "B:5"]);
     ctrl.dispose();
   });
 
@@ -295,6 +296,177 @@ describe("apps/web — production WorkspaceSaveController ordering & Apply defer
     expect(await ctrl.flushAllDirtyFiles()).toBe(true);
     expect(ctrl.hasDirtyFiles()).toBe(false);
     expect(puts.filter((p) => p.path === "B")).toHaveLength(1);
+    ctrl.dispose();
+  });
+
+  it("returns true from flushAllDirtyFiles even if the candidate types a newer edit while the flush is in flight", async () => {
+    vi.useFakeTimers();
+    let releaseFirstPut!: () => void;
+    const firstPutGate = new Promise<void>((resolve) => {
+      releaseFirstPut = resolve;
+    });
+    const puts: WorkspaceSavePutPayload[] = [];
+    const ctrl = createWorkspaceSaveController({
+      putFile: async (payload) => {
+        puts.push(payload);
+        if (puts.length === 1) await firstPutGate;
+        return { ok: true, status: 200 };
+      },
+    });
+    ctrl.syncSavedFiles([{ path: "A", content: "v0" }]);
+
+    ctrl.scheduleManualSave("A", "v1");
+    const flushPromise = ctrl.flushAllDirtyFiles();
+    // Candidate keeps typing mid-flush (e.g., after clicking Run Tests or Chat Send)
+    ctrl.scheduleManualSave("A", "v2");
+    releaseFirstPut();
+
+    expect(await flushPromise).toBe(true);
+    expect(ctrl.hasDirtyFiles()).toBe(true);
+    // Subsequent flush (e.g., submit drain loop) persists v2 cleanly
+    expect(await ctrl.flushAllDirtyFiles()).toBe(true);
+    expect(ctrl.hasDirtyFiles()).toBe(false);
+    expect(puts.map((p) => p.content)).toEqual(["v1", "v2"]);
+    ctrl.dispose();
+  });
+
+  it("preserves locally confirmed PUT byte baselines against stale GET reconciliation", async () => {
+    vi.useFakeTimers();
+    const serverFiles = new Map<string, string>([
+      ["A", "a".repeat(20)],
+      ["B", "b".repeat(80)],
+    ]);
+    const MAX_BYTES = 120;
+    const puts: WorkspaceSavePutPayload[] = [];
+    const ctrl = createWorkspaceSaveController({
+      putFile: async (payload) => {
+        puts.push(payload);
+        const next = new Map(serverFiles);
+        next.set(payload.path, payload.content);
+        let total = 0;
+        for (const v of next.values()) total += v.length;
+        if (total > MAX_BYTES) return { ok: false, status: 413 };
+        serverFiles.set(payload.path, payload.content);
+        return { ok: true, status: 200 };
+      },
+    });
+    ctrl.syncSavedFiles([
+      { path: "A", content: serverFiles.get("A")! },
+      { path: "B", content: serverFiles.get("B")! },
+    ]);
+
+    // Shrink B from 80 -> 10 bytes and confirm PUT
+    ctrl.scheduleManualSave("B", "b".repeat(10));
+    expect(await ctrl.flushAllDirtyFiles()).toBe(true);
+    // Stale GET arrives with pre-shrink 80-byte B; MUST NOT overwrite confirmed 10-byte baseline
+    ctrl.syncSavedFiles([
+      { path: "A", content: "a".repeat(20) },
+      { path: "B", content: "b".repeat(80) },
+    ]);
+
+    // Apply A fails with 413 (115 + 10 = 125 > 120)
+    expect(
+      await ctrl.applyAiSnippet("A", "a".repeat(115), {
+        clientApplyId: "app-a",
+        messageId: "m1",
+        linesInserted: 1,
+      })
+    ).toBe(false);
+
+    // Same-size 10-byte edit on B is NOT shrinking relative to confirmed 10-byte baseline -> MUST defer!
+    const putsBefore = puts.length;
+    ctrl.scheduleManualSave("B", "x".repeat(10));
+    await vi.advanceTimersByTimeAsync(500);
+    await ctrl.waitForIdle();
+    expect(puts.slice(putsBefore).filter((p) => p.path === "B")).toHaveLength(0);
+    ctrl.dispose();
+  });
+
+  it("recovers three-file mixed failure (503 Apply A -> 413 Apply C -> shrink B) on the first flush in A -> B -> C order", async () => {
+    const serverFiles = new Map<string, string>([
+      ["A", "a".repeat(10)],
+      ["B", "b".repeat(80)],
+      ["C", "c".repeat(10)],
+    ]);
+    const MAX_BYTES = 120;
+    let aOffline = true;
+    const puts: WorkspaceSavePutPayload[] = [];
+    const ctrl = createWorkspaceSaveController({
+      putFile: async (payload) => {
+        puts.push(payload);
+        if (payload.path === "A" && aOffline) {
+          return { ok: false, status: 503 };
+        }
+        const next = new Map(serverFiles);
+        next.set(payload.path, payload.content);
+        let total = 0;
+        for (const v of next.values()) total += v.length;
+        if (total > MAX_BYTES) return { ok: false, status: 413 };
+        serverFiles.set(payload.path, payload.content);
+        return { ok: true, status: 200 };
+      },
+    });
+    ctrl.syncSavedFiles([
+      { path: "A", content: serverFiles.get("A")! },
+      { path: "B", content: serverFiles.get("B")! },
+      { path: "C", content: serverFiles.get("C")! },
+    ]);
+
+    // Apply A20 -> 503, Apply C60 -> 413 (10 + 80 + 60 = 150 > 120), then shrink B10
+    expect(
+      await ctrl.applyAiSnippet("A", "a".repeat(20), {
+        clientApplyId: "app-a",
+        messageId: "m1",
+        linesInserted: 1,
+      })
+    ).toBe(false);
+    expect(
+      await ctrl.applyAiSnippet("C", "c".repeat(60), {
+        clientApplyId: "app-c",
+        messageId: "m1",
+        linesInserted: 1,
+      })
+    ).toBe(false);
+    ctrl.scheduleManualSave("B", "b".repeat(10));
+
+    // Reconnect A and flush once: Stratum 0 runs A (clears non-quota Apply), Stratum 1 runs B (frees quota), Stratum 2 runs C!
+    aOffline = false;
+    const putsBefore = puts.length;
+    expect(await ctrl.flushAllDirtyFiles()).toBe(true);
+    expect(ctrl.hasDirtyFiles()).toBe(false);
+    expect(puts.slice(putsBefore).map((p) => p.path)).toEqual(["A", "B", "C"]);
+    ctrl.dispose();
+  });
+
+  it("suppresses duplicate PUTs via lastSavedRev when overlapping flushes queue the same revision", async () => {
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let failSubsequent = false;
+    const puts: WorkspaceSavePutPayload[] = [];
+    const ctrl = createWorkspaceSaveController({
+      putFile: async (payload) => {
+        puts.push(payload);
+        if (puts.length === 1) {
+          await gate;
+          failSubsequent = true;
+          return { ok: true, status: 200 };
+        }
+        return { ok: !failSubsequent, status: failSubsequent ? 503 : 200 };
+      },
+    });
+    ctrl.syncSavedFiles([{ path: "A", content: "v0" }]);
+
+    ctrl.scheduleManualSave("A", "v1");
+    // Two overlapping flushes both see A rev=1 dirty before the first PUT completes
+    const flush1 = ctrl.flushAllDirtyFiles();
+    const flush2 = ctrl.flushAllDirtyFiles();
+    releaseFirst();
+
+    expect(await Promise.all([flush1, flush2])).toEqual([true, true]);
+    expect(puts).toHaveLength(1);
+    expect(ctrl.hasDirtyFiles()).toBe(false);
     ctrl.dispose();
   });
 });
