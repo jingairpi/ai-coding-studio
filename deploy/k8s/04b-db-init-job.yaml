@@ -5,6 +5,8 @@ kind: Job
 metadata:
   name: ai-coding-studio-db-init
   namespace: ai-coding-studio
+  labels:
+    app: ai-coding-studio-db-init
 spec:
   backoffLimit: 4
   ttlSecondsAfterFinished: 600

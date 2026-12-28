@@ -672,8 +672,9 @@ export async function executeInK8sPod(params: {
 
     // Kubernetes metav1.Time truncates down to whole seconds (actualFinish >= tFinish,
     // actualDuration in (tFinish - tStart - 1000ms, tFinish - tStart + 1000ms)).
-    // Clamp terminatedFinishMs against terminatedObservedAtMs so a worker clock slightly ahead
-    // of the web Pod cannot produce a false overtime timeout.
+    // Require same-clock terminatedElapsedMs > timeoutMs AND clamp terminatedFinishMs against
+    // terminatedObservedAtMs so a worker clock slightly ahead of the web Pod can never cause
+    // a false overtime timeout for a within-budget run.
     const adjustedFinishMs =
       terminatedFinishMs !== null && terminatedObservedAtMs !== null
         ? Math.min(terminatedFinishMs, terminatedObservedAtMs)
@@ -681,6 +682,8 @@ export async function executeInK8sPod(params: {
     const observedRunningOvertime =
       runningObservedAt !== null &&
       adjustedFinishMs !== null &&
+      terminatedElapsedMs !== null &&
+      terminatedElapsedMs > params.timeoutMs &&
       adjustedFinishMs > runningObservedAt + params.timeoutMs;
     const overtimeExecution =
       observedRunningOvertime ||

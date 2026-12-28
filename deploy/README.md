@@ -88,14 +88,15 @@ After initial sign-in as the bootstrapped Admin, configure an enabled real LLM m
    # In a second terminal:
    curl http://127.0.0.1:3100/api/health
    ```
-4. **Live production upgrade ordering (race-free, fail-fast migration barrier before Deployment rollout)**:
-   Never roll out a new application Deployment image in parallel with an unfinished schema migration. Run the following fail-fast sequence so any lookup error, active migration, or failed/timed-out Job immediately aborts before `deployment/ai-coding-studio` is touched, and a uniquely named migration Job avoids delete-by-name races while keeping prior migration history (cleaned automatically by `ttlSecondsAfterFinished: 600`):
+4. **Live production upgrade ordering (fail-fast migration barrier before Deployment rollout)**:
+   Never roll out a new application Deployment image in parallel with an unfinished schema migration. Serialize production deployments in CI/CD (e.g., a single-concurrency deployment workflow) and run the following fail-fast sequence so any lookup error, non-terminal migration Job, or failed/timed-out migration immediately aborts before `deployment/ai-coding-studio` is touched:
    ```bash
    set -euo pipefail
-   # 1) Verify no migration Job is currently active (keep stderr separate; any kubectl error aborts immediately)
-   active_jobs="$(kubectl -n ai-coding-studio get jobs -l app.kubernetes.io/name=ai-coding-studio -o jsonpath='{range .items[*]}{.metadata.name}:{.status.active}{"\n"}{end}')"
-   if printf '%s\n' "$active_jobs" | grep -Eq ':[1-9][0-9]*$'; then
-     echo "A migration job is currently running; aborting upgrade." >&2
+   # 1) Abort if any existing db-init Job is non-terminal (missing Complete/Failed condition);
+   #    keep stderr separate so any kubectl lookup error immediately aborts.
+   job_states="$(kubectl -n ai-coding-studio get jobs -l app=ai-coding-studio-db-init -o jsonpath='{range .items[*]}{.metadata.name}={range .status.conditions[?(@.status=="True")]}{.type},{end}{"\n"}{end}')"
+   if printf '%s\n' "$job_states" | grep -E '.=' | grep -Ev '=(.*,)?(Complete|Failed),'; then
+     echo "A migration job is still non-terminal; aborting upgrade." >&2
      exit 1
    fi
    # 2) Create a uniquely named migration Job and wait for completion FIRST

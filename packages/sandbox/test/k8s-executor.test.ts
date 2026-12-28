@@ -1469,12 +1469,13 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
         await obsOvertimeMock.close();
       }
 
-      // (c) Worker clock +250ms ahead of web Pod: 11.76s run under 12s budget stays PASSED (no skew false timeout)
-      fakeNow = Date.parse("2026-12-28T10:00:00.000Z");
+      // (c) Worker clock +250ms ahead of web Pod (including delayed final response):
+      //     11.95s run under 12s budget stays PASSED (unclamped/unbounded check would wrongly TIME OUT!)
+      fakeNow = Date.parse("2026-12-28T09:59:59.800Z");
       const skewMock = await startMockK8sServer({
         onPodGet: (_podName, pollCount) => {
           if (pollCount === 1) {
-            fakeNow = Date.parse("2026-12-28T10:00:00.000Z");
+            fakeNow = Date.parse("2026-12-28T09:59:59.850Z");
             return {
               body: {
                 status: {
@@ -1486,7 +1487,7 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
               },
             };
           }
-          fakeNow = Date.parse("2026-12-28T10:00:11.800Z");
+          fakeNow = Date.parse("2026-12-28T10:00:11.950Z");
           return {
             body: {
               status: {

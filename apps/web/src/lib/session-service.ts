@@ -339,7 +339,8 @@ export async function createWorkspaceSnapshotInTx(
 export async function createWorkspaceSnapshot(
   sessionId: string,
   trigger: "INIT" | "PERIODIC" | "RUN" | "AI_APPLY" | "SUBMIT",
-  explicitFiles?: CodeFile[]
+  explicitFiles?: CodeFile[],
+  explicitRevealedPhaseIds?: string[]
 ): Promise<void> {
   const session = await prisma.interviewSession.findUnique({
     where: { id: sessionId },
@@ -357,7 +358,8 @@ export async function createWorkspaceSnapshot(
         readOnly: f.readOnly,
       })
     );
-  const revealedIds = JSON.parse(session.revealedPhaseIdsJson || "[]") as string[];
+  const revealedIds =
+    explicitRevealedPhaseIds ?? (JSON.parse(session.revealedPhaseIdsJson || "[]") as string[]);
   const snapshotBaseline = buildRevealedWorkspaceBaseline(
     problemSnapshot.starterFiles,
     problemSnapshot.hiddenPhases ?? [],

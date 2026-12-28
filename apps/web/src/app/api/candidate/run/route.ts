@@ -65,14 +65,30 @@ export async function POST(req: Request) {
   }
 
   const problemSnapshot = parseJsonWithSchema(latest.problemSnapshotJson, ProblemSnapshotSchema);
-  const files = await prisma.workspaceFile.findMany({ where: { sessionId: latest.id } });
-  const workspaceFiles: CodeFile[] = files.map((f) => ({
-    path: f.path,
-    content: f.content,
-    readOnly: f.readOnly,
-  }));
+  // Read files and revealedPhaseIds together in one Serializable transaction so an intervening
+  // phase reveal cannot add files to the RUN snapshot baseline without matching workspaceFiles.
+  const { workspaceFiles, revealedPhaseIds } = await prisma.$transaction(
+    async (tx) => {
+      const [sessRow, files] = await Promise.all([
+        tx.interviewSession.findUnique({
+          where: { id: latest.id },
+          select: { revealedPhaseIdsJson: true },
+        }),
+        tx.workspaceFile.findMany({ where: { sessionId: latest.id } }),
+      ]);
+      return {
+        workspaceFiles: files.map((f) => ({
+          path: f.path,
+          content: f.content,
+          readOnly: f.readOnly,
+        })) as CodeFile[],
+        revealedPhaseIds: JSON.parse(sessRow?.revealedPhaseIdsJson || "[]") as string[],
+      };
+    },
+    { isolationLevel: "Serializable" }
+  );
 
-  await createWorkspaceSnapshot(latest.id, "RUN", workspaceFiles);
+  await createWorkspaceSnapshot(latest.id, "RUN", workspaceFiles, revealedPhaseIds);
   await appendTimelineEvent({
     sessionId: latest.id,
     type: "RUN_STARTED",

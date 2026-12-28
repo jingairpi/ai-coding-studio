@@ -953,7 +953,8 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     }
 
     if (pendingPromises.length === 0) {
-      return await saveChainRef.current;
+      await saveChainRef.current;
+      return dirtyContentsRef.current.size === 0;
     }
     const results = await Promise.all(pendingPromises);
     return results.every(Boolean);
@@ -1001,6 +1002,20 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       targetPath,
       setTimeout(() => {
         saveTimersRef.current.delete(targetPath);
+        // Flush any dirty file with pending failed AI Apply attributions FIRST so cross-file
+        // recovery preserves AI_CODE_APPLIED -> manual FILE_SAVED chronology for postApplyEditCount.
+        for (const [otherPath, queue] of pendingApplyQueueRef.current.entries()) {
+          if (otherPath === targetPath || queue.length === 0) continue;
+          const otherDirty = dirtyContentsRef.current.get(otherPath);
+          if (otherDirty) {
+            const otherTimer = saveTimersRef.current.get(otherPath);
+            if (otherTimer) {
+              clearTimeout(otherTimer);
+              saveTimersRef.current.delete(otherPath);
+            }
+            void persistFile(otherPath, otherDirty.content, false, otherDirty.rev, otherDirty.source);
+          }
+        }
         const now = Date.now();
         const shouldSnapshot = now - lastPeriodicSnapshotAtRef.current >= 60_000;
         if (shouldSnapshot) lastPeriodicSnapshotAtRef.current = now;
@@ -1462,6 +1477,12 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     }
     const target = activeFile ?? Object.values(filesMap).find((f) => !f.readOnly);
     if (!target) return;
+    if ((pendingApplyQueueRef.current.get(target.path)?.length ?? 0) >= 100) {
+      setChatError(
+        `Too many unsaved AI applies queued for "${target.path}". Wait for autosave to reconnect before applying another snippet.`
+      );
+      return;
+    }
 
     const previousContent = target.content;
     setActivePath(target.path);
