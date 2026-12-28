@@ -242,7 +242,10 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     Map<string, { content: string; rev: number; source: "MANUAL" | "AI_APPLY" | "AI_UNDO" }>
   >(new Map());
   const pendingApplyQueueRef = useRef<
-    Map<string, Array<{ clientApplyId: string; messageId: string; linesInserted: number }>>
+    Map<
+      string,
+      Array<{ clientApplyId: string; messageId: string; linesInserted: number; rev: number }>
+    >
   >(new Map());
   const saveChainsRef = useRef<Map<string, Promise<boolean>>>(new Map());
   const lastPeriodicSnapshotAtRef = useRef<number>(Date.now());
@@ -855,34 +858,46 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       const prevChain = saveChainsRef.current.get(path) ?? Promise.resolve(true);
       const nextChain = prevChain.then(async () => {
         setSaveState("saving");
-        const queuedApplies = [...(pendingApplyQueueRef.current.get(path) ?? [])];
         try {
-          const res = await fetch("/api/candidate/files", {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              path,
-              content,
-              createSnapshot,
-              source,
-              ...(queuedApplies.length > 0
-                ? {
-                    applyAttributions: queuedApplies.map((a) => ({
-                      clientApplyId: a.clientApplyId,
-                      messageId: a.messageId,
-                      linesInserted: a.linesInserted,
-                      mode: "REPLACE_FILE" as const,
-                    })),
-                  }
-                : {}),
-            }),
-          });
-          if (res.ok) {
-            if (dirtyContentsRef.current.get(path)?.rev === targetRev) {
-              dirtyContentsRef.current.delete(path);
+          // Drain eligible queued attributions (rev <= targetRev) in bounded batches of <= 20
+          // so earlier saves never consume later revisions and >20 offline applies never hit HTTP 400.
+          let firstAttempt = true;
+          while (true) {
+            const eligible = (pendingApplyQueueRef.current.get(path) ?? []).filter(
+              (a) => a.rev <= targetRev
+            );
+            const batch = eligible.slice(0, 20);
+            if (!firstAttempt && batch.length === 0) break;
+            firstAttempt = false;
+            const res = await fetch("/api/candidate/files", {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                path,
+                content,
+                createSnapshot: createSnapshot && eligible.length <= 20,
+                source,
+                ...(batch.length > 0
+                  ? {
+                      applyAttributions: batch.map((a) => ({
+                        clientApplyId: a.clientApplyId,
+                        messageId: a.messageId,
+                        linesInserted: a.linesInserted,
+                        mode: "REPLACE_FILE" as const,
+                      })),
+                    }
+                  : {}),
+              }),
+            });
+            if (!res.ok) {
+              if ((fileRevisionRef.current.get(path) ?? 0) === targetRev) {
+                dirtyContentsRef.current.set(path, { content, rev: targetRev, source });
+              }
+              setSaveState("dirty");
+              return false;
             }
-            if (queuedApplies.length > 0) {
-              const sentIds = new Set(queuedApplies.map((a) => a.clientApplyId));
+            if (batch.length > 0) {
+              const sentIds = new Set(batch.map((a) => a.clientApplyId));
               const remaining = (pendingApplyQueueRef.current.get(path) ?? []).filter(
                 (a) => !sentIds.has(a.clientApplyId)
               );
@@ -890,7 +905,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
               else pendingApplyQueueRef.current.set(path, remaining);
 
               const deltaByMsg = new Map<string, number>();
-              for (const a of queuedApplies) {
+              for (const a of batch) {
                 deltaByMsg.set(a.messageId, (deltaByMsg.get(a.messageId) ?? 0) + 1);
               }
               setSession((prev) =>
@@ -905,14 +920,13 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
                   : prev
               );
             }
-            setSaveState(dirtyContentsRef.current.size === 0 ? "saved" : "dirty");
-            return true;
+            if (eligible.length <= 20) break;
           }
-          if ((fileRevisionRef.current.get(path) ?? 0) === targetRev) {
-            dirtyContentsRef.current.set(path, { content, rev: targetRev, source });
+          if (dirtyContentsRef.current.get(path)?.rev === targetRev) {
+            dirtyContentsRef.current.delete(path);
           }
-          setSaveState("dirty");
-          return false;
+          setSaveState(dirtyContentsRef.current.size === 0 ? "saved" : "dirty");
+          return true;
         } catch {
           if ((fileRevisionRef.current.get(path) ?? 0) === targetRev) {
             dirtyContentsRef.current.set(path, { content, rev: targetRev, source });
@@ -1474,6 +1488,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       clientApplyId,
       messageId,
       linesInserted: code.split("\n").length,
+      rev,
     });
     pendingApplyQueueRef.current.set(target.path, queue);
     setDiffBaselines((prev) => ({

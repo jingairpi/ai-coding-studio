@@ -10,6 +10,7 @@ import { prisma } from "@/lib/prisma";
 import {
   checkAndEnforceTimeout,
   createWorkspaceSnapshot,
+  createWorkspaceSnapshotInTx,
   requireCandidateSession,
 } from "@/lib/session-service";
 
@@ -204,23 +205,12 @@ export async function PUT(req: Request) {
           readOnly: false,
         },
       });
-      const evt = changed
-        ? await appendTimelineEventInTx(tx, {
-            sessionId: latest.id,
-            type: "FILE_SAVED",
-            actorRole: "CANDIDATE",
-            visibility: "INTERVIEWER_ONLY",
-            payload: {
-              path: safePath,
-              bytes: body.content.length,
-              ...(body.source ? { source: body.source } : {}),
-            },
-          })
-        : null;
 
-      // Atomically persist any queued AI_CODE_APPLIED attributions in the same transaction
-      // (idempotently keyed by clientApplyId) so retries & submit drains never lose attribution.
-      const applyEvts: Array<NonNullable<typeof evt>> = [];
+      // Atomically validate and persist queued AI_CODE_APPLIED attributions BEFORE FILE_SAVED
+      // so recovered manual edits stay chronologically ordered after AI_CODE_APPLIED for
+      // postApplyEditCount, and invalid/non-ASSISTANT message references roll back cleanly.
+      const applyEvts: Array<Awaited<ReturnType<typeof appendTimelineEventInTx>>> = [];
+      let applySnapshotEvt: Awaited<ReturnType<typeof createWorkspaceSnapshotInTx>> | null = null;
       if (body.applyAttributions && body.applyAttributions.length > 0) {
         const priorApplyRows = await tx.timelineEvent.findMany({
           where: { sessionId: latest.id, type: "AI_CODE_APPLIED" },
@@ -239,11 +229,14 @@ export async function PUT(req: Request) {
         }
         for (const attr of body.applyAttributions) {
           if (recordedIds.has(attr.clientApplyId)) continue;
-          recordedIds.add(attr.clientApplyId);
-          await tx.aiMessage.updateMany({
-            where: { id: attr.messageId, sessionId: latest.id },
+          const updatedMsg = await tx.aiMessage.updateMany({
+            where: { id: attr.messageId, sessionId: latest.id, role: "ASSISTANT" },
             data: { appliedCount: { increment: 1 } },
           });
+          if (updatedMsg.count === 0) {
+            throw new Error(`Invalid AI assistant message attribution reference: ${attr.messageId}`);
+          }
+          recordedIds.add(attr.clientApplyId);
           const applyEvt = await appendTimelineEventInTx(tx, {
             sessionId: latest.id,
             type: "AI_CODE_APPLIED",
@@ -259,8 +252,37 @@ export async function PUT(req: Request) {
           });
           applyEvts.push(applyEvt);
         }
+        if (applyEvts.length > 0) {
+          const postSaveFiles = allCurrentFiles.some((f) => f.path === safePath)
+            ? allCurrentFiles.map((f) =>
+                f.path === safePath ? { ...f, content: body.content } : f
+              )
+            : [...allCurrentFiles, { path: safePath, content: body.content, readOnly: false }];
+          applySnapshotEvt = await createWorkspaceSnapshotInTx(
+            tx,
+            latest.id,
+            "AI_APPLY",
+            problemSnapshot.starterFiles,
+            postSaveFiles
+          );
+        }
       }
-      return { kind: "SAVED" as const, row, evt, applyEvts };
+
+      const evt = changed
+        ? await appendTimelineEventInTx(tx, {
+            sessionId: latest.id,
+            type: "FILE_SAVED",
+            actorRole: "CANDIDATE",
+            visibility: "INTERVIEWER_ONLY",
+            payload: {
+              path: safePath,
+              bytes: body.content.length,
+              ...(body.source ? { source: body.source } : {}),
+            },
+          })
+        : null;
+
+      return { kind: "SAVED" as const, row, evt, applyEvts, applySnapshotEvt };
     });
 
     if (saved.kind === "NOT_ACTIVE") {
@@ -285,16 +307,17 @@ export async function PUT(req: Request) {
       return Response.json({ error: saved.reason }, { status: 413 });
     }
 
-    if (saved.evt) {
-      broadcastTimelineEvent(saved.evt);
-    }
     for (const applyEvt of saved.applyEvts) {
       broadcastTimelineEvent(applyEvt);
     }
+    if (saved.applySnapshotEvt) {
+      broadcastTimelineEvent(saved.applySnapshotEvt);
+    }
+    if (saved.evt) {
+      broadcastTimelineEvent(saved.evt);
+    }
 
-    if (saved.applyEvts.length > 0) {
-      await createWorkspaceSnapshot(latest.id, "AI_APPLY");
-    } else if (body.createSnapshot) {
+    if (!saved.applySnapshotEvt && body.createSnapshot) {
       await createWorkspaceSnapshot(latest.id, "PERIODIC");
     }
 

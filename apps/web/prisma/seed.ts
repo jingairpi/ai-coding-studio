@@ -66,47 +66,26 @@ async function main() {
     },
   });
 
-  const ollamaEnabled = Boolean(process.env.OLLAMA_BASE_URL?.trim());
-  const existingOllama = await prisma.modelProfile.findUnique({
+  await prisma.modelProfile.upsert({
     where: { name: "Ollama Qwen2.5-Coder 14B (Local)" },
+    update: {},
+    create: {
+      name: "Ollama Qwen2.5-Coder 14B (Local)",
+      provider: "OPENAI_COMPATIBLE",
+      modelId: "qwen2.5-coder:14b",
+      roleScope: "BOTH",
+      baseUrl: process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434/v1",
+      encryptedApiKey: encryptSecret("ollama"),
+      maskedKeyHint: "olla...lama",
+      temperature: 0.2,
+      maxOutputTokens: 4096,
+      inputCostPer1k: 0,
+      outputCostPer1k: 0,
+      enabled: Boolean(process.env.OLLAMA_BASE_URL?.trim()),
+    },
   });
-  if (!existingOllama) {
-    await prisma.modelProfile.create({
-      data: {
-        name: "Ollama Qwen2.5-Coder 14B (Local)",
-        provider: "OPENAI_COMPATIBLE",
-        modelId: "qwen2.5-coder:14b",
-        roleScope: "BOTH",
-        baseUrl: process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434/v1",
-        encryptedApiKey: encryptSecret("ollama"),
-        maskedKeyHint: "olla...lama",
-        temperature: 0.2,
-        maxOutputTokens: 4096,
-        inputCostPer1k: 0,
-        outputCostPer1k: 0,
-        enabled: ollamaEnabled,
-      },
-    });
-  } else if (
-    !ollamaEnabled &&
-    existingOllama.enabled &&
-    existingOllama.provider === "OPENAI_COMPATIBLE" &&
-    existingOllama.modelId === "qwen2.5-coder:14b" &&
-    existingOllama.baseUrl === "http://127.0.0.1:11434/v1" &&
-    existingOllama.maskedKeyHint === "olla...lama" &&
-    existingOllama.apiKeyEnvVar === null &&
-    existingOllama.inputCostPer1k === 0 &&
-    existingOllama.outputCostPer1k === 0
-  ) {
-    // Disable unmodified legacy factory-default Ollama profile on upgrade when OLLAMA_BASE_URL is unset
-    // (independent of updatedAt, which session creation bumps for row locking)
-    await prisma.modelProfile.update({
-      where: { id: existingOllama.id },
-      data: { enabled: false },
-    });
-  }
 
-  const gpt6Luna = await prisma.modelProfile.upsert({
+  await prisma.modelProfile.upsert({
     where: { name: "GPT-6 Luna (OpenAI)" },
     update: {},
     create: {
@@ -122,17 +101,6 @@ async function main() {
       enabled: Boolean(process.env.OPENAI_API_KEY?.trim()),
     },
   });
-  if (
-    gpt6Luna.provider === "OPENAI" &&
-    gpt6Luna.modelId === "gpt-6-luna" &&
-    gpt6Luna.inputCostPer1k === 0.002 &&
-    gpt6Luna.outputCostPer1k === 0.008
-  ) {
-    await prisma.modelProfile.update({
-      where: { id: gpt6Luna.id },
-      data: { inputCostPer1k: 0.0001, outputCostPer1k: 0.0005 },
-    });
-  }
 
   await prisma.modelProfile.upsert({
     where: { name: "Claude Sonnet 4.6 (Anthropic)" },

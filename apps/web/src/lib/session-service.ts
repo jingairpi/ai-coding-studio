@@ -1,4 +1,5 @@
 import {
+  buildRevealedWorkspaceBaseline,
   computeRemainingSec,
   computeWorkspaceDiff,
   filterApplicableByPhases,
@@ -24,7 +25,11 @@ import {
   type RuntimeModelConfig,
 } from "@ais/ai";
 import { getCandidateCookie } from "./auth.ts";
-import { appendTimelineEvent, broadcastTimelineEvent } from "./event-bus.ts";
+import {
+  appendTimelineEvent,
+  appendTimelineEventInTx,
+  broadcastTimelineEvent,
+} from "./event-bus.ts";
 import { ensureDbReady, prisma } from "./prisma.ts";
 import type {
   AiMessage,
@@ -279,6 +284,58 @@ export async function requireCandidateSession(): Promise<
   return { session };
 }
 
+export function projectFrozenCodingModel<
+  T extends { id: string; name: string; provider: string; modelId: string },
+>(aiPolicySnapshotJson: string | null | undefined, liveCodingModel: T): T {
+  try {
+    const parsedPolicy = AiPolicySnapshotSchema.safeParse(
+      JSON.parse(aiPolicySnapshotJson || "{}")
+    );
+    if (parsedPolicy.success && parsedPolicy.data.codingModel) {
+      return {
+        ...liveCodingModel,
+        id: parsedPolicy.data.codingModel.id,
+        name: parsedPolicy.data.codingModel.name,
+        provider: parsedPolicy.data.codingModel.provider,
+        modelId: parsedPolicy.data.codingModel.modelId,
+      };
+    }
+  } catch {
+    // fallback to live relation
+  }
+  return liveCodingModel;
+}
+
+export async function createWorkspaceSnapshotInTx(
+  tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0],
+  sessionId: string,
+  trigger: "INIT" | "PERIODIC" | "RUN" | "AI_APPLY" | "SUBMIT",
+  starterFiles: ReadonlyArray<CodeFile>,
+  currentFiles: ReadonlyArray<CodeFile>
+): Promise<Awaited<ReturnType<typeof appendTimelineEventInTx>>> {
+  const { summary } = computeWorkspaceDiff(
+    starterFiles as CodeFile[],
+    currentFiles as CodeFile[]
+  );
+  const evt = await appendTimelineEventInTx(tx, {
+    sessionId,
+    type: "SNAPSHOT_CREATED",
+    actorRole: "SYSTEM",
+    visibility: "INTERVIEWER_ONLY",
+    payload: { trigger, diffSummary: summary },
+  });
+  await tx.workspaceSnapshot.create({
+    data: {
+      sessionId,
+      seq: evt.seq,
+      trigger,
+      filesJson: JSON.stringify(currentFiles),
+      diffSummaryJson: JSON.stringify(summary),
+    },
+  });
+  return evt;
+}
+
 export async function createWorkspaceSnapshot(
   sessionId: string,
   trigger: "INIT" | "PERIODIC" | "RUN" | "AI_APPLY" | "SUBMIT",
@@ -300,25 +357,10 @@ export async function createWorkspaceSnapshot(
         readOnly: f.readOnly,
       })
     );
-  const { summary } = computeWorkspaceDiff(problemSnapshot.starterFiles, currentFiles);
-
-  const evt = await appendTimelineEvent({
-    sessionId,
-    type: "SNAPSHOT_CREATED",
-    actorRole: "SYSTEM",
-    visibility: "INTERVIEWER_ONLY",
-    payload: { trigger, diffSummary: summary },
-  });
-
-  await prisma.workspaceSnapshot.create({
-    data: {
-      sessionId,
-      seq: evt.seq,
-      trigger,
-      filesJson: JSON.stringify(currentFiles),
-      diffSummaryJson: JSON.stringify(summary),
-    },
-  });
+  const evt = await prisma.$transaction((tx) =>
+    createWorkspaceSnapshotInTx(tx, sessionId, trigger, problemSnapshot.starterFiles, currentFiles)
+  );
+  broadcastTimelineEvent(evt);
 }
 
 /**
@@ -963,22 +1005,14 @@ export async function runEvaluationPipeline(
       });
     }
 
-    // Build baseline files using runtime reveal order & non-overwriting preservation rules
-    // BEFORE throwing on UNAVAILABLE so tampering attempts are always surfaced to interviewers.
-    const tamperBaselineMap = new Map<string, CodeFile>();
-    for (const f of problemSnapshot.starterFiles) tamperBaselineMap.set(f.path, f);
-    const phaseByIdForBaseline = new Map((problemSnapshot.hiddenPhases ?? []).map((ph) => [ph.id, ph]));
-    for (const pid of revealedPhaseIds) {
-      const ph = phaseByIdForBaseline.get(pid);
-      if (!ph) continue;
-      for (const f of ph.files) {
-        const existing = tamperBaselineMap.get(f.path);
-        if (!existing || existing.readOnly) {
-          tamperBaselineMap.set(f.path, f);
-        }
-      }
-    }
-    const tamperBaselineFiles = Array.from(tamperBaselineMap.values()).map((f) => ({
+    // Reconstruct the exact runtime baseline (actual reveal order, non-overwriting preservation)
+    // once and reuse it for BOTH tamper detection (before UNAVAILABLE throw) and candidate diff metrics.
+    const runtimeBaseline = buildRevealedWorkspaceBaseline(
+      problemSnapshot.starterFiles,
+      problemSnapshot.hiddenPhases ?? [],
+      revealedPhaseIds
+    );
+    const tamperBaselineFiles = runtimeBaseline.map((f) => ({
       path: f.path,
       content: f.content,
     }));
@@ -1024,18 +1058,12 @@ export async function runEvaluationPipeline(
       );
     }
 
-    // Include revealed read-only briefing files in the diff baseline so interviewer-injected
-    // phase docs do not inflate candidate linesAdded metrics.
-    const revealedReadOnlyFiles = revealedPhases.flatMap((ph) =>
-      ph.files.filter((f) => f.readOnly)
+    // Reuse the reveal-order runtime baseline for diff computation so interviewer-injected
+    // read-only phase files in any reveal order never inflate candidate linesAdded metrics.
+    const diffBaseline = runtimeBaseline.filter(
+      (f) => f.readOnly || problemSnapshot.starterFiles.some((sf) => sf.path === f.path)
     );
-    const baselineMap = new Map<string, CodeFile>();
-    for (const f of problemSnapshot.starterFiles) baselineMap.set(f.path, f);
-    for (const f of revealedReadOnlyFiles) baselineMap.set(f.path, f);
-    const { summary: diffSummary, unifiedDiff } = computeWorkspaceDiff(
-      Array.from(baselineMap.values()),
-      frozenFiles
-    );
+    const { summary: diffSummary, unifiedDiff } = computeWorkspaceDiff(diffBaseline, frozenFiles);
 
     // Derive process telemetry counts strictly up to the frozen submission boundary
     const frozenTimeline = session.timeline.filter((e) => e.seq <= submitSeqCutoff);

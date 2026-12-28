@@ -63,6 +63,35 @@ function pathsCollideAsAncestorOrDescendant(a: string, b: string): boolean {
 }
 
 /**
+ * Reconstructs the exact workspace baseline following runtime reveal order and
+ * non-overwriting preservation semantics: starts with `starterFiles`, then applies
+ * each revealed phase in `revealedPhaseIds` order, adding missing files or updating
+ * files that are still `readOnly` (never overwriting an already-editable file).
+ */
+export function buildRevealedWorkspaceBaseline(
+  starterFiles: ReadonlyArray<CodeFile>,
+  hiddenPhases: ReadonlyArray<HiddenPhase> = [],
+  revealedPhaseIds: ReadonlyArray<string> = []
+): CodeFile[] {
+  const baselineMap = new Map<string, CodeFile>();
+  for (const f of starterFiles) {
+    baselineMap.set(f.path, { ...f });
+  }
+  const phaseById = new Map(hiddenPhases.map((ph) => [ph.id, ph]));
+  for (const pid of revealedPhaseIds) {
+    const ph = phaseById.get(pid);
+    if (!ph) continue;
+    for (const f of ph.files) {
+      const existing = baselineMap.get(f.path);
+      if (!existing || existing.readOnly) {
+        baselineMap.set(f.path, { ...f });
+      }
+    }
+  }
+  return Array.from(baselineMap.values());
+}
+
+/**
  * Returns files from unrevealed phases that remain write-protected for the candidate.
  * Any path already introduced as editable (!readOnly) in starterFiles OR in an already-revealed
  * phase remains writable even if a later unrevealed phase also references that path.

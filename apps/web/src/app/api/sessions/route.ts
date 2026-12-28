@@ -16,6 +16,7 @@ import { ensureDbReady, prisma } from "@/lib/prisma";
 import {
   checkAndEnforceTimeout,
   createWorkspaceSnapshot,
+  projectFrozenCodingModel,
   recoverInterruptedSessionsOnce,
   toRuntimeModelConfig,
 } from "@/lib/session-service";
@@ -82,22 +83,7 @@ export async function GET(req: Request) {
 
   return Response.json({
     sessions: filtered.map((s) => {
-      let frozenCodingModel = s.codingModel;
-      try {
-        const parsedPolicy = AiPolicySnapshotSchema.safeParse(
-          JSON.parse(s.aiPolicySnapshotJson || "{}")
-        );
-        if (parsedPolicy.success && parsedPolicy.data.codingModel) {
-          frozenCodingModel = {
-            id: parsedPolicy.data.codingModel.id,
-            name: parsedPolicy.data.codingModel.name,
-            provider: parsedPolicy.data.codingModel.provider,
-            modelId: parsedPolicy.data.codingModel.modelId,
-          };
-        }
-      } catch {
-        // fallback to live relation
-      }
+      const frozenCodingModel = projectFrozenCodingModel(s.aiPolicySnapshotJson, s.codingModel);
       return {
         id: s.id,
         candidateName: s.candidateName,

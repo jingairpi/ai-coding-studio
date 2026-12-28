@@ -225,14 +225,28 @@ export function normalizeAndValidateExercise(raw: unknown): NormalizedExercise {
     throw new Error("starterFiles must contain at least one editable (non-readOnly) file");
   }
 
-  // Ensure hidden phase IDs are unique
+  // Ensure hidden phase IDs are unique and read-only phase files do not conflict across phases
+  // (conflicting readOnly contents across phases would make reveal order A->B vs B->A ambiguous)
   const phaseIds = new Set<string>();
+  const readOnlyPhaseFiles = new Map<string, { phaseId: string; content: string }>();
   for (const ph of hiddenPhases) {
     if (phaseIds.has(ph.id)) {
       throw new Error(`Duplicate hiddenPhase id "${ph.id}"`);
     }
     phaseIds.add(ph.id);
     assertUniquePaths(ph.files, `hiddenPhases[${ph.id}].files`);
+    for (const f of ph.files) {
+      if (!f.readOnly) continue;
+      const prior = readOnlyPhaseFiles.get(f.path);
+      if (prior && prior.content !== f.content) {
+        throw new Error(
+          `hiddenPhases "${prior.phaseId}" and "${ph.id}" define conflicting readOnly content for "${f.path}" (ambiguous reveal order)`
+        );
+      }
+      if (!prior) {
+        readOnlyPhaseFiles.set(f.path, { phaseId: ph.id, content: f.content });
+      }
+    }
   }
 
   // Referential integrity: every phaseId referenced by hiddenTests or rubric must exist

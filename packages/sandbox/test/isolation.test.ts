@@ -6,6 +6,7 @@ import {
   isDockerImageCached,
   isDockerInfraFailure,
   markDockerImageCachedForTest,
+  removeDockerContainerAsync,
 } from "../src/index.ts";
 import {
   buildGoExactTestRegex,
@@ -165,12 +166,26 @@ describe("packages/sandbox — isolation, capture & fail-closed security", () =>
         })
       ).toBe(false);
       expect(isDockerInfraFailure(1)).toBe(false);
-      // Verify Docker image availability cache invalidation helper
+      // Verify Docker image availability cache invalidation & async container removal retry
       const testImg = "python:3.12-alpine@sha256:test-cache";
       markDockerImageCachedForTest(testImg, 30_000);
       expect(isDockerImageCached(testImg)).toBe(true);
       invalidateDockerImageCache(testImg);
       expect(isDockerImageCached(testImg)).toBe(false);
+
+      let rmAttempts = 0;
+      const rmOk = await removeDockerContainerAsync("ais-run-test-retry", async () => {
+        rmAttempts += 1;
+        if (rmAttempts === 1) throw new Error("transient daemon busy");
+        return { stdout: "", stderr: "" };
+      });
+      expect(rmOk).toBe(true);
+      expect(rmAttempts).toBe(2);
+
+      const rmAlreadyGone = await removeDockerContainerAsync("ais-run-gone", async () => {
+        throw new Error("Error response from daemon: No such container: ais-run-gone");
+      });
+      expect(rmAlreadyGone).toBe(true);
       expect(buildGoExactTestRegex("TestAdd/case")).toBe("^TestAdd$/^case$");
     } finally {
       if (prev === undefined) delete process.env.SANDBOX_REQUIRE_DOCKER;

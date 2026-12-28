@@ -490,12 +490,15 @@ export async function executeInK8sPod(params: {
 
     const startupDeadline = startedAt + startupTimeoutMs;
     let execDeadline: number | null = null;
+    let runningObservedAt: number | null = null;
+    let finalDeadlineCheckDone = false;
     let phase = "Pending";
     let podReason = "";
     let podMessage = "";
     let terminatedExitCode = 1;
     let terminatedReason = "";
     let terminatedElapsedMs: number | null = null;
+    let terminatedFinishMs: number | null = null;
     let terminatedTimestampsSubsecond = false;
     let infraError: string | null = null;
     let lastUnschedulableMsg: string | null = null;
@@ -513,8 +516,14 @@ export async function executeInK8sPod(params: {
         if (consecutiveApiErrors > 0) {
           infraError =
             "Kubernetes API failed while polling sandbox Pod before the execution deadline.";
+          break;
         }
-        break;
+        if (finalDeadlineCheckDone) {
+          break;
+        }
+        // Perform one final status refresh at the deadline so a container that completed
+        // within budget between the previous Running poll and execDeadline is not falsely timed out.
+        finalDeadlineCheckDone = true;
       }
 
       let statusRes: { status: number; body: string };
@@ -597,15 +606,16 @@ export async function executeInK8sPod(params: {
       // container running.startedAt (clamped to pod creation time for clock-skew safety)
       // so delayed polling after transient errors never extends the execution budget.
       if (execDeadline === null && (phase === "Running" || Boolean(cState?.running))) {
+        runningObservedAt = Date.now();
         const rawRunStart = cState?.running?.startedAt;
         const parsedRunStart = rawRunStart ? Date.parse(rawRunStart) : NaN;
         const hasSubsecRunStart = Boolean(rawRunStart && /\.\d+/.test(rawRunStart));
         const effectiveStartMs = Number.isFinite(parsedRunStart)
           ? Math.max(
               startedAt,
-              Math.min(Date.now(), parsedRunStart + (hasSubsecRunStart ? 0 : 999))
+              Math.min(runningObservedAt, parsedRunStart + (hasSubsecRunStart ? 0 : 999))
             )
-          : Date.now();
+          : runningObservedAt;
         execDeadline = effectiveStartMs + params.timeoutMs;
       }
 
@@ -616,6 +626,9 @@ export async function executeInK8sPod(params: {
         const rawFinish = cState?.terminated?.finishedAt;
         const tStart = rawStart ? Date.parse(rawStart) : NaN;
         const tFinish = rawFinish ? Date.parse(rawFinish) : NaN;
+        if (Number.isFinite(tFinish)) {
+          terminatedFinishMs = tFinish;
+        }
         if (Number.isFinite(tStart) && Number.isFinite(tFinish) && tFinish >= tStart) {
           terminatedElapsedMs = tFinish - tStart;
           terminatedTimestampsSubsecond = Boolean(
@@ -632,6 +645,9 @@ export async function executeInK8sPod(params: {
         break;
       }
 
+      if (finalDeadlineCheckDone) {
+        break;
+      }
       const activeDeadline = execDeadline ?? startupDeadline;
       await sleep(Math.min(200, Math.max(25, activeDeadline - Date.now())));
     }
@@ -652,14 +668,23 @@ export async function executeInK8sPod(params: {
       };
     }
 
-    // Kubernetes metav1.Time truncates to whole seconds (creating +/-1000ms boundary rounding);
-    // require >= timeoutMs + 1000ms for whole-second timestamps so short passing runs crossing
-    // a second boundary never falsely time out, while exact millisecond timestamps compare directly.
+    // Kubernetes metav1.Time truncates down to whole seconds (actualFinish >= tFinish,
+    // actualDuration in (tFinish - tStart - 1000ms, tFinish - tStart + 1000ms)).
+    // Flag overtime whenever:
+    //  1) Sub-second timestamps directly exceed timeoutMs, OR
+    //  2) Whole-second span is >= timeoutMs + 1000ms (provably overtime across rounding), OR
+    //  3) We observed Running at runningObservedAt and earliest possible finish (tFinish)
+    //     already exceeds runningObservedAt + timeoutMs (provably overtime despite rounding).
+    const observedRunningOvertime =
+      runningObservedAt !== null &&
+      terminatedFinishMs !== null &&
+      terminatedFinishMs > runningObservedAt + params.timeoutMs;
     const overtimeExecution =
-      terminatedElapsedMs !== null &&
-      (terminatedTimestampsSubsecond
-        ? terminatedElapsedMs > params.timeoutMs
-        : terminatedElapsedMs >= params.timeoutMs + 1000);
+      observedRunningOvertime ||
+      (terminatedElapsedMs !== null &&
+        (terminatedTimestampsSubsecond
+          ? terminatedElapsedMs > params.timeoutMs
+          : terminatedElapsedMs >= params.timeoutMs + 1000));
     const timedOut =
       overtimeExecution ||
       (phase !== "Succeeded" &&

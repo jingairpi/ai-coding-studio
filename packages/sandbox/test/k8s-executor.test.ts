@@ -1341,7 +1341,131 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       }
     }
 
-    // 3. Exactly 3 consecutive socket resets -> returns UNAVAILABLE and cleans up Pod + ConfigMap
+    // 3. Observed-Running boundary checks:
+    //    (a) Final status refresh at deadline recovers a container that completed cleanly within budget
+    const finalRefreshStart = new Date();
+    const finalRefreshMock = await startMockK8sServer({
+      onPodGet: (_podName, pollCount) => {
+        if (pollCount === 1) {
+          return {
+            body: {
+              status: {
+                phase: "Running",
+                containerStatuses: [
+                  {
+                    state: {
+                      running: {
+                        // Started slightly before poll; execDeadline will expire on next sleep
+                        startedAt: new Date(finalRefreshStart.getTime() - 200).toISOString(),
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        return {
+          body: {
+            status: {
+              phase: "Succeeded",
+              containerStatuses: [
+                {
+                  state: {
+                    terminated: {
+                      exitCode: 0,
+                      startedAt: finalRefreshStart.toISOString(),
+                      finishedAt: new Date(finalRefreshStart.getTime() + 150).toISOString(),
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        };
+      },
+      onPodLogs: (_podName, marker) => ({
+        body: `${marker}${JSON.stringify({
+          passed: 1,
+          total: 1,
+          cases: [{ name: "test_within_budget", passed: true }],
+        })}\n`,
+      }),
+    });
+    try {
+      process.env.K8S_API_URL = finalRefreshMock.apiUrl;
+      const withinBudget = await executeInSandbox({
+        language: "python",
+        mode: "k8s",
+        timeoutMs: 250,
+        workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
+        testFiles: [{ path: "tests/test_a.py", content: "", readOnly: true }],
+      });
+      expect(withinBudget.status).toBe("PASSED");
+    } finally {
+      await finalRefreshMock.close();
+    }
+
+    //    (b) Observed Running + whole-second finishedAt exceeding runningObservedAt + timeoutMs -> TIMEOUT
+    const obsOvertimeMock = await startMockK8sServer({
+      onPodGet: (_podName, pollCount) => {
+        const nowFloorSec = Math.floor(Date.now() / 1000) * 1000;
+        if (pollCount === 1) {
+          return {
+            body: {
+              status: {
+                phase: "Running",
+                containerStatuses: [
+                  { state: { running: { startedAt: new Date(nowFloorSec).toISOString().replace(/\.\d+Z$/, "Z") } } },
+                ],
+              },
+            },
+          };
+        }
+        // Whole-second finish 2s later exceeds 500ms budget despite only 2s whole-sec span
+        return {
+          body: {
+            status: {
+              phase: "Succeeded",
+              containerStatuses: [
+                {
+                  state: {
+                    terminated: {
+                      exitCode: 0,
+                      startedAt: new Date(nowFloorSec).toISOString().replace(/\.\d+Z$/, "Z"),
+                      finishedAt: new Date(nowFloorSec + 2_000).toISOString().replace(/\.\d+Z$/, "Z"),
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        };
+      },
+      onPodLogs: (_podName, marker) => ({
+        body: `${marker}${JSON.stringify({
+          passed: 1,
+          total: 1,
+          cases: [{ name: "test_overtime", passed: true }],
+        })}\n`,
+      }),
+    });
+    try {
+      process.env.K8S_API_URL = obsOvertimeMock.apiUrl;
+      const obsOvertime = await executeInSandbox({
+        language: "python",
+        mode: "k8s",
+        timeoutMs: 500,
+        workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
+        testFiles: [{ path: "tests/test_a.py", content: "", readOnly: true }],
+      });
+      expect(obsOvertime.status).toBe("TIMEOUT");
+      expect(obsOvertime.exitCode).toBe(124);
+    } finally {
+      await obsOvertimeMock.close();
+    }
+
+    // 4. Exactly 3 consecutive socket resets -> returns UNAVAILABLE and cleans up Pod + ConfigMap
     let failPolls = 0;
     const failMock = await startMockK8sServer({
       onPodGet: (_podName, pollCount) => {

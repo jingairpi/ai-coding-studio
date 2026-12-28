@@ -82,10 +82,21 @@ vi.mock("@/lib/session-service", () => ({
     revealedPhaseIdsJson: state.revealedPhaseIdsJson,
   })),
   createWorkspaceSnapshot: vi.fn(async () => undefined),
+  createWorkspaceSnapshotInTx: vi.fn(async () => ({
+    id: "evt-snap",
+    sessionId: state.sessionId,
+    seq: 2,
+    type: "SNAPSHOT_CREATED",
+    actorRole: "SYSTEM",
+    visibility: "INTERVIEWER_ONLY",
+    payload: { trigger: "AI_APPLY" },
+    createdAt: new Date().toISOString(),
+  })),
 }));
 
 import { PUT as saveFilePUT } from "../src/app/api/candidate/files/route.ts";
 import { appendTimelineEventInTx, broadcastTimelineEvent } from "@/lib/event-bus";
+import { createWorkspaceSnapshotInTx } from "@/lib/session-service";
 
 describe("apps/web — PUT /api/candidate/files quota with revealed editable phases", () => {
   beforeEach(() => {
@@ -153,8 +164,11 @@ describe("apps/web — PUT /api/candidate/files quota with revealed editable pha
     expect(resUnchanged.status).toBe(200);
     expect(appendTimelineEventInTx).toHaveBeenCalledTimes(1);
 
-    // Transactional applyAttributions records overlapping applies atomically and deduplicates by clientApplyId
+    // Transactional applyAttributions records overlapping applies BEFORE FILE_SAVED (preserving
+    // postApplyEditCount chronology), creates the AI_APPLY snapshot inside the tx, and deduplicates by clientApplyId
     txMock.aiMessage.updateMany.mockClear();
+    vi.mocked(appendTimelineEventInTx).mockClear();
+    vi.mocked(createWorkspaceSnapshotInTx).mockClear();
     txMock.timelineEvent.findMany.mockResolvedValueOnce([]);
     const resApply = await saveFilePUT(
       new Request("http://localhost/api/candidate/files", {
@@ -173,20 +187,37 @@ describe("apps/web — PUT /api/candidate/files quota with revealed editable pha
     );
     expect(resApply.status).toBe(200);
     expect(txMock.aiMessage.updateMany).toHaveBeenCalledTimes(2);
-    expect(appendTimelineEventInTx).toHaveBeenCalledWith(
-      txMock,
+    expect(txMock.aiMessage.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        type: "AI_CODE_APPLIED",
-        payload: expect.objectContaining({ clientApplyId: "apply-a", messageId: "msg-1" }),
+        where: { id: "msg-1", sessionId: state.sessionId, role: "ASSISTANT" },
       })
     );
-    expect(appendTimelineEventInTx).toHaveBeenCalledWith(
-      txMock,
-      expect.objectContaining({
-        type: "AI_CODE_APPLIED",
-        payload: expect.objectContaining({ clientApplyId: "apply-b", messageId: "msg-2" }),
+    expect(createWorkspaceSnapshotInTx).toHaveBeenCalledTimes(1);
+    const recordedEventTypes = vi
+      .mocked(appendTimelineEventInTx)
+      .mock.calls.map((c) => c[1].type);
+    expect(recordedEventTypes).toEqual(["AI_CODE_APPLIED", "AI_CODE_APPLIED", "FILE_SAVED"]);
+
+    // Invalid / non-ASSISTANT messageId attribution MUST fail with 400 and never record events
+    txMock.aiMessage.updateMany.mockResolvedValueOnce({ count: 0 });
+    txMock.timelineEvent.findMany.mockResolvedValueOnce([]);
+    vi.mocked(appendTimelineEventInTx).mockClear();
+    const resInvalidAttr = await saveFilePUT(
+      new Request("http://localhost/api/candidate/files", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          path: "src/mod_0.py",
+          content: "VAL = 102\n",
+          source: "MANUAL",
+          applyAttributions: [
+            { clientApplyId: "apply-bad", messageId: "nonexistent-or-user-msg", linesInserted: 1 },
+          ],
+        }),
       })
     );
+    expect(resInvalidAttr.status).toBe(400);
+    expect(appendTimelineEventInTx).not.toHaveBeenCalled();
 
     // Re-submitting already-recorded clientApplyId is idempotently ignored
     txMock.aiMessage.updateMany.mockClear();

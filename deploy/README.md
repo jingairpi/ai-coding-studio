@@ -89,17 +89,25 @@ After initial sign-in as the bootstrapped Admin, configure an enabled real LLM m
    curl http://127.0.0.1:3100/api/health
    ```
 4. **Live production upgrade ordering (fail-fast migration barrier before Deployment rollout)**:
-   Never roll out a new application Deployment image in parallel with an unfinished schema migration. Run the following fail-fast sequence so any failed or timed-out migration immediately aborts before `deployment/ai-coding-studio` is touched, and an already-running migration Job is never deleted:
+   Never roll out a new application Deployment image in parallel with an unfinished schema migration. Run the following fail-fast sequence so any lookup error, non-terminal Job, or failed/timed-out migration immediately aborts before `deployment/ai-coding-studio` is touched:
    ```bash
    set -euo pipefail
-   # 1) Abort if an existing db-init Job is still actively running; otherwise delete finished Job
-   active="$(kubectl -n ai-coding-studio get job ai-coding-studio-db-init -o jsonpath='{.status.active}' 2>/dev/null || true)"
-   if [ -n "$active" ] && [ "$active" != "0" ]; then
-     echo "Migration job ai-coding-studio-db-init is currently running; aborting." >&2
+   # 1) Inspect existing db-init Job without swallowing API errors; only delete if confirmed terminal
+   if conds="$(kubectl -n ai-coding-studio get job ai-coding-studio-db-init -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>&1)"; then
+     case "$conds" in
+       *Complete*|*Failed*)
+         kubectl -n ai-coding-studio delete job ai-coding-studio-db-init --wait=true
+         ;;
+       *)
+         echo "Migration job ai-coding-studio-db-init is not in a terminal state (${conds:-running}); aborting." >&2
+         exit 1
+         ;;
+     esac
+   elif ! printf '%s' "$conds" | grep -q "NotFound"; then
+     echo "Unable to inspect migration job: $conds" >&2
      exit 1
    fi
-   kubectl -n ai-coding-studio delete job ai-coding-studio-db-init --ignore-not-found &&
-     kubectl apply -f deploy/k8s/04b-db-init-job.yaml &&
+   kubectl apply -f deploy/k8s/04b-db-init-job.yaml &&
      kubectl -n ai-coding-studio wait --for=condition=complete job/ai-coding-studio-db-init --timeout=180s &&
      # 2) Only after migrations succeed, roll out the new application Deployment
      kubectl apply -f deploy/k8s/05-deployment.yaml &&

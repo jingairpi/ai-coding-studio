@@ -1,8 +1,11 @@
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import { sanitizeTestNameFilter, sanitizeWorkspacePath, type Language } from "@ais/shared";
 import {
   executeInK8sPod,
@@ -88,26 +91,57 @@ export function isDockerInfraFailure(
   return DOCKER_INFRA_STDERR_RE.test(stderr);
 }
 
-function inspectDockerContainerState(containerName: string): DockerContainerInspectState | null {
-  const res = spawnSync(
-    "docker",
-    [
-      "inspect",
-      "--format",
-      "{{.State.StartedAt}}\t{{.State.Error}}\t{{.State.ExitCode}}",
-      containerName,
-    ],
-    { encoding: "utf8", timeout: 5000 }
-  );
-  if (res.status !== 0 || !res.stdout) return null;
-  const line = res.stdout.trim().split(/\r?\n/)[0] ?? "";
-  const parts = line.split("\t");
-  if (parts.length < 3) return null;
-  return {
-    startedAt: parts[0].trim(),
-    stateError: parts[1].trim(),
-    exitCode: Number(parts[2].trim()) || 0,
-  };
+async function inspectDockerContainerStateAsync(
+  containerName: string
+): Promise<DockerContainerInspectState | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      "docker",
+      [
+        "inspect",
+        "--format",
+        "{{.State.StartedAt}}\t{{.State.Error}}\t{{.State.ExitCode}}",
+        containerName,
+      ],
+      { encoding: "utf8", timeout: 5000 }
+    );
+    if (!stdout) return null;
+    const line = stdout.trim().split(/\r?\n/)[0] ?? "";
+    const parts = line.split("\t");
+    if (parts.length < 3) return null;
+    return {
+      startedAt: parts[0].trim(),
+      stateError: parts[1].trim(),
+      exitCode: Number(parts[2].trim()) || 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function removeDockerContainerAsync(
+  containerName: string,
+  runner: (cmd: string, args: string[], opts: { timeout: number }) => Promise<unknown> = (
+    cmd,
+    args,
+    opts
+  ) => execFileAsync(cmd, args, opts)
+): Promise<boolean> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await runner("docker", ["rm", "-f", containerName], { timeout: 5000 });
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/No such container/i.test(msg)) return true;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 200));
+      } else {
+        console.warn(`[sandbox] Failed to remove Docker container "${containerName}": ${msg}`);
+      }
+    }
+  }
+  return false;
 }
 
 export function resolveDefaultSandboxTimeoutMs(language: Language): number {
@@ -510,6 +544,8 @@ export async function executeInSandbox(
       command = "docker";
       args = [
         "run",
+        "--label",
+        "ais.managed=true",
         "--name",
         dockerContainerName!,
         ...uidGidFlags,
@@ -661,7 +697,7 @@ export async function executeInSandbox(
       (runResult.exitCode === 125 || runResult.exitCode === 126 || runResult.exitCode === 127)
     ) {
       const inspectState = dockerContainerName
-        ? inspectDockerContainerState(dockerContainerName)
+        ? await inspectDockerContainerStateAsync(dockerContainerName)
         : null;
       if (isDockerInfraFailure(runResult.exitCode, runResult.stderr, { inspectState })) {
         invalidateDockerImageCache(resolveSandboxImage(request.language));
@@ -698,10 +734,7 @@ export async function executeInSandbox(
     });
   } finally {
     if (dockerContainerToClean) {
-      spawnSync("docker", ["rm", "-f", dockerContainerToClean], {
-        stdio: "ignore",
-        timeout: 5000,
-      });
+      await removeDockerContainerAsync(dockerContainerToClean);
     }
     await fs.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
   }

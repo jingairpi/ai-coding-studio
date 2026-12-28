@@ -5,6 +5,7 @@ import { MarkdownContent } from "../src/components/MarkdownContent.tsx";
 import { formatPacketAsHtml, formatPacketAsMarkdown } from "../src/lib/export.ts";
 import {
   extractLegacyRunFilterBySeq,
+  projectFrozenCodingModel,
   serializeModelProfile,
   toCandidateSessionDTO,
 } from "../src/lib/session-service.ts";
@@ -501,6 +502,29 @@ describe("apps/web — zero-leakage security DTO projections", () => {
     );
     expect(dto.aiBudget.modelDisplayName).toBe("Frozen Original Model");
     expect(dto.visibleRuns[0].testNameFilter).toBe("test_only_one");
+
+    // 2b. Dashboard frozen codingModel projection prefers frozen snapshot over renamed live relation
+    const projectedDashboardModel = projectFrozenCodingModel(
+      JSON.stringify({
+        systemPrompt: "Helpful",
+        maxTurns: 10,
+        maxTokens: 10000,
+        allowFileContext: true,
+        codingModel: {
+          id: "m1",
+          name: "Frozen Original Model",
+          provider: "OPENAI",
+          modelId: "gpt-6-luna",
+          temperature: 0.2,
+          maxOutputTokens: 2048,
+          inputCostPer1k: 0.0001,
+          outputCostPer1k: 0.0005,
+        },
+      }),
+      { id: "m1", name: "Renamed Live Model", provider: "OPENAI", modelId: "gpt-other" }
+    );
+    expect(projectedDashboardModel.name).toBe("Frozen Original Model");
+    expect(projectedDashboardModel.modelId).toBe("gpt-6-luna");
 
     // 3. serializeModelProfile aligns hasApiKey with resolveApiKey (default OPENAI_API_KEY & loopback)
     const prevKey = process.env.OPENAI_API_KEY;

@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { executeInSandbox, resolveDefaultSandboxTimeoutMs } from "@ais/sandbox";
 import {
   assertCandidateCanWritePath,
+  buildRevealedWorkspaceBaseline,
   filterApplicableByPhases,
   getProtectedUnrevealedPhaseFiles,
   normalizeAndValidateExercise,
@@ -204,42 +205,44 @@ async function main() {
     }
 
     // 3. Per-reveal-state checks for EVERY exercise that defines hiddenPhases:
-    //    test each phase individually (when multiple exist) plus all phases together,
-    //    applying phase files with the exact runtime non-overwriting merge semantics.
+    //    for <= 4 phases, validate EVERY non-empty subset (order-independent because conflicting
+    //    readOnly phase overlaps are rejected by normalizeAndValidateExercise); for > 4 phases,
+    //    validate every singleton plus all phases together.
     if (ex.hiddenPhases.length > 0) {
       const revealConfigs: Array<{ label: string; phaseIds: string[] }> = [];
-      if (ex.hiddenPhases.length > 1) {
+      if (ex.hiddenPhases.length <= 4) {
+        const totalMasks = 1 << ex.hiddenPhases.length;
+        for (let mask = 1; mask < totalMasks; mask += 1) {
+          const ids = ex.hiddenPhases.filter((_, idx) => (mask & (1 << idx)) !== 0).map((p) => p.id);
+          const label =
+            ids.length === ex.hiddenPhases.length ? "all phases revealed" : `phases [${ids.join(", ")}]`;
+          revealConfigs.push({ label, phaseIds: ids });
+        }
+      } else {
         for (const ph of ex.hiddenPhases) {
           revealConfigs.push({ label: `phase "${ph.id}" only`, phaseIds: [ph.id] });
         }
+        revealConfigs.push({
+          label: "all phases revealed",
+          phaseIds: ex.hiddenPhases.map((p) => p.id),
+        });
       }
-      revealConfigs.push({
-        label: "all phases revealed",
-        phaseIds: ex.hiddenPhases.map((p) => p.id),
-      });
 
       let phasedFailed = false;
       for (const cfg of revealConfigs) {
         const revealedSet = new Set(cfg.phaseIds);
-        // Mirror runtime REVEAL_PHASE merge: preserve existing editable files, only add missing or update readOnly
-        const workspaceMap = new Map(ex.starterFiles.map((f) => [f.path, { ...f }]));
-        for (const pid of cfg.phaseIds) {
-          const ph = ex.hiddenPhases.find((p) => p.id === pid);
-          if (!ph) continue;
-          for (const pf of ph.files) {
-            const existing = workspaceMap.get(pf.path);
-            if (!existing || existing.readOnly) {
-              workspaceMap.set(pf.path, { ...pf });
-            }
-          }
-        }
+        const baselineFiles = buildRevealedWorkspaceBaseline(
+          ex.starterFiles,
+          ex.hiddenPhases,
+          cfg.phaseIds
+        );
         const stillUnrevealedPaths = new Set(
           getProtectedUnrevealedPhaseFiles(ex.starterFiles, ex.hiddenPhases, revealedSet).map(
             (f) => f.path
           )
         );
         const allowedRefFiles = ex.referenceSolution.filter((f) => !stillUnrevealedPaths.has(f.path));
-        const phasedWorkspace = mergeFiles(Array.from(workspaceMap.values()), allowedRefFiles);
+        const phasedWorkspace = mergeFiles(baselineFiles, allowedRefFiles);
 
         const refPhasedVisible = await executeInSandbox({
           language: ex.language,
