@@ -32,6 +32,15 @@ import {
   type CoalescedReconciler,
   type PendingChatTurnState,
 } from "@/lib/chat-recovery";
+import {
+  getPrecedingPendingApplyPaths,
+  getUnblockedDeferredPaths,
+  shouldDeferManualFileSave,
+  sortDirtyFilesForFlush,
+  type DirtyFileEntry,
+  type FileSaveSource,
+  type PendingApplyAttribution,
+} from "@/lib/workspace-save-order";
 import { BrandMark, useBrand } from "./BrandProvider";
 import { CodeEditor } from "./CodeEditor";
 import { CommandPalette, type PaletteAction } from "./CommandPalette";
@@ -238,15 +247,9 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
 
   const saveTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const fileRevisionRef = useRef<Map<string, number>>(new Map());
-  const dirtyContentsRef = useRef<
-    Map<string, { content: string; rev: number; source: "MANUAL" | "AI_APPLY" | "AI_UNDO" }>
-  >(new Map());
-  const pendingApplyQueueRef = useRef<
-    Map<
-      string,
-      Array<{ clientApplyId: string; messageId: string; linesInserted: number; rev: number }>
-    >
-  >(new Map());
+  const mutationSeqRef = useRef<number>(0);
+  const dirtyContentsRef = useRef<Map<string, DirtyFileEntry>>(new Map());
+  const pendingApplyQueueRef = useRef<Map<string, PendingApplyAttribution[]>>(new Map());
   const saveChainRef = useRef<Promise<boolean>>(Promise.resolve(true));
   const deferredManualPathsRef = useRef<Set<string>>(new Set());
   const lastPeriodicSnapshotAtRef = useRef<number>(Date.now());
@@ -837,12 +840,13 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     (
       path: string,
       content: string,
-      source: "MANUAL" | "AI_APPLY" | "AI_UNDO" = "MANUAL"
-    ): number => {
+      source: FileSaveSource = "MANUAL"
+    ): { rev: number; opSeq: number } => {
       const rev = (fileRevisionRef.current.get(path) ?? 0) + 1;
+      const opSeq = ++mutationSeqRef.current;
       fileRevisionRef.current.set(path, rev);
-      dirtyContentsRef.current.set(path, { content, rev, source });
-      return rev;
+      dirtyContentsRef.current.set(path, { content, rev, opSeq, source });
+      return { rev, opSeq };
     },
     []
   );
@@ -853,31 +857,62 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       content: string,
       createSnapshot = false,
       expectedRev?: number,
-      source: "MANUAL" | "AI_APPLY" | "AI_UNDO" = "MANUAL"
+      source: FileSaveSource = "MANUAL",
+      expectedOpSeq?: number
     ): Promise<boolean> => {
       const targetRev = expectedRev ?? fileRevisionRef.current.get(path) ?? 0;
+      const targetOpSeq =
+        expectedOpSeq ?? dirtyContentsRef.current.get(path)?.opSeq ?? ++mutationSeqRef.current;
+      const flushUnblockedDeferred = (excludePath: string) => {
+        if (deferredManualPathsRef.current.size === 0) return;
+        const readyPaths = getUnblockedDeferredPaths(
+          deferredManualPathsRef.current,
+          dirtyContentsRef.current,
+          pendingApplyQueueRef.current
+        );
+        for (const deferredPath of readyPaths) {
+          deferredManualPathsRef.current.delete(deferredPath);
+          if (deferredPath === excludePath || saveTimersRef.current.has(deferredPath)) continue;
+          const deferredEntry = dirtyContentsRef.current.get(deferredPath);
+          if (deferredEntry) {
+            void persistFile(
+              deferredPath,
+              deferredEntry.content,
+              false,
+              deferredEntry.rev,
+              deferredEntry.source,
+              deferredEntry.opSeq
+            );
+          }
+        }
+      };
+
       // Serialize all workspace file mutations on one session-wide chain so cross-file chronology
       // (e.g., recovered AI Apply on file A before manual edit on file B) is strictly preserved.
       const prevChain = saveChainRef.current;
       const nextChain = prevChain.then(async () => {
-        // Never allow a manual edit on another file to commit ahead of an unresolved earlier
-        // AI Apply on a different file, which would invert AI_CODE_APPLIED -> FILE_SAVED chronology.
-        if (source === "MANUAL") {
-          let hasOtherPendingApply = false;
-          for (const [otherPath, queue] of pendingApplyQueueRef.current.entries()) {
-            if (otherPath !== path && queue.length > 0) {
-              hasOtherPendingApply = true;
-              break;
-            }
+        // Never allow a manual edit without its own pending Apply to overtake an earlier,
+        // non-quota-blocked unresolved AI Apply on another file.
+        if (
+          shouldDeferManualFileSave(
+            path,
+            targetRev,
+            targetOpSeq,
+            source,
+            pendingApplyQueueRef.current
+          )
+        ) {
+          deferredManualPathsRef.current.add(path);
+          if ((fileRevisionRef.current.get(path) ?? 0) === targetRev) {
+            dirtyContentsRef.current.set(path, {
+              content,
+              rev: targetRev,
+              opSeq: targetOpSeq,
+              source,
+            });
           }
-          if (hasOtherPendingApply) {
-            deferredManualPathsRef.current.add(path);
-            if ((fileRevisionRef.current.get(path) ?? 0) === targetRev) {
-              dirtyContentsRef.current.set(path, { content, rev: targetRev, source });
-            }
-            setSaveState("dirty");
-            return false;
-          }
+          setSaveState("dirty");
+          return false;
         }
         deferredManualPathsRef.current.delete(path);
         setSaveState("saving");
@@ -907,13 +942,24 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             }),
           });
           if (!res.ok) {
+            const isQuotaReject = res.status === 413;
+            for (const a of eligible) {
+              a.quotaBlocked = isQuotaReject;
+            }
             if ((fileRevisionRef.current.get(path) ?? 0) === targetRev) {
-              dirtyContentsRef.current.set(path, { content, rev: targetRev, source });
+              dirtyContentsRef.current.set(path, {
+                content,
+                rev: targetRev,
+                opSeq: targetOpSeq,
+                source,
+              });
+            }
+            if (isQuotaReject) {
+              flushUnblockedDeferred(path);
             }
             setSaveState("dirty");
             return false;
           }
-          let drainedAllPendingApplies = false;
           if (eligible.length > 0) {
             const consumedIds = new Set(eligible.map((a) => a.clientApplyId));
             const remaining = (pendingApplyQueueRef.current.get(path) ?? []).filter(
@@ -921,7 +967,6 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             );
             if (remaining.length === 0) pendingApplyQueueRef.current.delete(path);
             else pendingApplyQueueRef.current.set(path, remaining);
-            drainedAllPendingApplies = pendingApplyQueueRef.current.size === 0;
 
             const deltaByMsg = new Map<string, number>();
             for (const a of batch) {
@@ -942,28 +987,19 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           if (dirtyContentsRef.current.get(path)?.rev === targetRev) {
             dirtyContentsRef.current.delete(path);
           }
-          if (drainedAllPendingApplies && deferredManualPathsRef.current.size > 0) {
-            const deferredPaths = Array.from(deferredManualPathsRef.current);
-            deferredManualPathsRef.current.clear();
-            for (const deferredPath of deferredPaths) {
-              if (deferredPath === path || saveTimersRef.current.has(deferredPath)) continue;
-              const deferredEntry = dirtyContentsRef.current.get(deferredPath);
-              if (deferredEntry) {
-                void persistFile(
-                  deferredPath,
-                  deferredEntry.content,
-                  false,
-                  deferredEntry.rev,
-                  deferredEntry.source
-                );
-              }
-            }
+          if (eligible.length > 0) {
+            flushUnblockedDeferred(path);
           }
           setSaveState(dirtyContentsRef.current.size === 0 ? "saved" : "dirty");
           return true;
         } catch {
           if ((fileRevisionRef.current.get(path) ?? 0) === targetRev) {
-            dirtyContentsRef.current.set(path, { content, rev: targetRev, source });
+            dirtyContentsRef.current.set(path, {
+              content,
+              rev: targetRev,
+              opSeq: targetOpSeq,
+              source,
+            });
           }
           setSaveState("dirty");
           return false;
@@ -981,18 +1017,20 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     }
     saveTimersRef.current.clear();
 
-    // Flush files with pending AI Apply attributions FIRST so postApplyEditCount chronology is preserved
-    const entries = Array.from(dirtyContentsRef.current.entries()).sort(([pA], [pB]) => {
-      const aHas = (pendingApplyQueueRef.current.get(pA)?.length ?? 0) > 0 ? 0 : 1;
-      const bHas = (pendingApplyQueueRef.current.get(pB)?.length ?? 0) > 0 ? 0 : 1;
-      return aHas - bHas;
-    });
+    // Flush non-quota-blocked files in exact mutation chronology first, then quota-blocked
+    // files last so shrinking manual edits can free workspace quota before retrying 413 Applies.
+    const entries = sortDirtyFilesForFlush(
+      dirtyContentsRef.current,
+      pendingApplyQueueRef.current
+    );
     for (const [path] of entries) {
       deferredManualPathsRef.current.delete(path);
     }
     const pendingPromises: Array<Promise<boolean>> = [];
     for (const [path, entry] of entries) {
-      pendingPromises.push(persistFile(path, entry.content, false, entry.rev, entry.source));
+      pendingPromises.push(
+        persistFile(path, entry.content, false, entry.rev, entry.source, entry.opSeq)
+      );
     }
 
     if (pendingPromises.length === 0) {
@@ -1017,9 +1055,9 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       clearTimeout(existingTimer);
       saveTimersRef.current.delete(targetPath);
     }
-    const rev = markDirty(targetPath, newContent, source);
+    const { rev, opSeq } = markDirty(targetPath, newContent, source);
     setSaveState("dirty");
-    void persistFile(targetPath, newContent, false, rev, source);
+    void persistFile(targetPath, newContent, false, rev, source, opSeq);
   }
 
   function handleCodeChange(newContent: string) {
@@ -1037,7 +1075,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       ...prev,
       [targetPath]: { ...prev[targetPath], content: newContent },
     }));
-    const rev = markDirty(targetPath, newContent);
+    const { rev, opSeq } = markDirty(targetPath, newContent);
     setSaveState("dirty");
     const existingTimer = saveTimersRef.current.get(targetPath);
     if (existingTimer) clearTimeout(existingTimer);
@@ -1046,10 +1084,16 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       setTimeout(() => {
         saveTimersRef.current.delete(targetPath);
         deferredManualPathsRef.current.delete(targetPath);
-        // Flush any dirty file with pending failed AI Apply attributions FIRST so cross-file
-        // recovery preserves AI_CODE_APPLIED -> manual FILE_SAVED chronology for postApplyEditCount.
-        for (const [otherPath, queue] of pendingApplyQueueRef.current.entries()) {
-          if (otherPath === targetPath || queue.length === 0) continue;
+        // Retry only earlier, non-quota-blocked pending AI Applies first so cross-file
+        // recovery preserves AI_CODE_APPLIED -> manual FILE_SAVED chronology without
+        // delaying earlier manual edits behind later Applies or blocking 413 quota recovery.
+        const precedingPaths = getPrecedingPendingApplyPaths(
+          targetPath,
+          opSeq,
+          dirtyContentsRef.current,
+          pendingApplyQueueRef.current
+        );
+        for (const otherPath of precedingPaths) {
           const otherDirty = dirtyContentsRef.current.get(otherPath);
           if (otherDirty) {
             const otherTimer = saveTimersRef.current.get(otherPath);
@@ -1057,13 +1101,21 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
               clearTimeout(otherTimer);
               saveTimersRef.current.delete(otherPath);
             }
-            void persistFile(otherPath, otherDirty.content, false, otherDirty.rev, otherDirty.source);
+            deferredManualPathsRef.current.delete(otherPath);
+            void persistFile(
+              otherPath,
+              otherDirty.content,
+              false,
+              otherDirty.rev,
+              otherDirty.source,
+              otherDirty.opSeq
+            );
           }
         }
         const now = Date.now();
         const shouldSnapshot = now - lastPeriodicSnapshotAtRef.current >= 60_000;
         if (shouldSnapshot) lastPeriodicSnapshotAtRef.current = now;
-        void persistFile(targetPath, newContent, shouldSnapshot, rev, "MANUAL");
+        void persistFile(targetPath, newContent, shouldSnapshot, rev, "MANUAL", opSeq);
       }, 500)
     );
   }
@@ -1539,7 +1591,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       clearTimeout(oldTimer);
       saveTimersRef.current.delete(target.path);
     }
-    const rev = markDirty(target.path, code, "AI_APPLY");
+    const { rev, opSeq } = markDirty(target.path, code, "AI_APPLY");
     const clientApplyId =
       typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
         ? crypto.randomUUID()
@@ -1550,6 +1602,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       messageId,
       linesInserted: code.split("\n").length,
       rev,
+      opSeq,
     });
     pendingApplyQueueRef.current.set(target.path, queue);
     setDiffBaselines((prev) => ({
@@ -1558,7 +1611,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     }));
     setUndoApply({ path: target.path, previousContent });
 
-    const ok = await persistFile(target.path, code, false, rev, "AI_APPLY");
+    const ok = await persistFile(target.path, code, false, rev, "AI_APPLY", opSeq);
     if (!ok) {
       setChatError(
         `Could not save applied code to "${target.path}". Changes remain queued and will retry before running tests or submitting.`
@@ -1594,14 +1647,14 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       clearTimeout(oldTimer);
       saveTimersRef.current.delete(path);
     }
-    const rev = markDirty(path, previousContent, "AI_UNDO");
+    const { rev, opSeq } = markDirty(path, previousContent, "AI_UNDO");
     setUndoApply(null);
     setDiffBaselines((prev) => {
       const next = { ...prev };
       delete next[path];
       return next;
     });
-    await persistFile(path, previousContent, false, rev, "AI_UNDO");
+    await persistFile(path, previousContent, false, rev, "AI_UNDO", opSeq);
     if (activeDiff) {
       await logHunkReview(path, activeDiff.messageId, "UNDO", 1);
     }
