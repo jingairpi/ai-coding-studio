@@ -643,4 +643,80 @@ describe("apps/web — production WorkspaceSaveController ordering & Apply defer
     expect(ctrl.hasDirtyFiles()).toBe(false);
     ctrl.dispose();
   });
+
+  it("accepts fresher server updatedAt baselines even while a file is dirty and rejects delayed older create acknowledgements", async () => {
+    const MAX_BYTES = 120;
+    const t0 = "2026-12-28T10:00:00.000Z";
+    const t1 = "2026-12-28T10:00:01.000Z";
+    const t2 = "2026-12-28T10:00:02.000Z";
+    const t3 = "2026-12-28T10:00:03.000Z";
+
+    // Race 1: Create B0@t1 -> another tab grows B80@t2 -> Apply A60 gets 413 ->
+    //         user types B10 (B is now dirty!) -> fresh GET B80@t2 arrives -> flush MUST succeed!
+    const server1 = new Map<string, string>([
+      ["A", "a".repeat(20)],
+      ["B", "b".repeat(80)],
+    ]);
+    const ctrl1 = createWorkspaceSaveController({
+      putFile: async (payload) => {
+        const next = new Map(server1);
+        next.set(payload.path, payload.content);
+        let total = 0;
+        for (const v of next.values()) total += v.length;
+        if (total > MAX_BYTES) return { ok: false, status: 413 };
+        server1.set(payload.path, payload.content);
+        return { ok: true, status: 200, updatedAt: t3 };
+      },
+    });
+    ctrl1.syncSavedFiles([{ path: "A", content: "a".repeat(20), updatedAt: t0 }]);
+    ctrl1.recordSavedContent("B", "", t1);
+    expect(
+      await ctrl1.applyAiSnippet("A", "a".repeat(60), {
+        clientApplyId: "app-a1",
+        messageId: "m1",
+        linesInserted: 1,
+      })
+    ).toBe(false);
+    ctrl1.scheduleManualSave("B", "b".repeat(10));
+    // Fresh GET arrives AFTER B became dirty locally
+    ctrl1.syncSavedFiles([{ path: "B", content: "b".repeat(80), updatedAt: t2 }]);
+    expect(await ctrl1.flushAllDirtyFiles()).toBe(true);
+    expect(ctrl1.hasDirtyFiles()).toBe(false);
+    ctrl1.dispose();
+
+    // Race 2: Cross-tab GET B80@t2 arrives BEFORE delayed create acknowledgement B0@t1 ->
+    //         stale B0@t1 MUST NOT clobber B80@t2 baseline, so shrinking B10 unblocks A60!
+    const server2 = new Map<string, string>([
+      ["A", "a".repeat(20)],
+      ["B", "b".repeat(80)],
+    ]);
+    const ctrl2 = createWorkspaceSaveController({
+      putFile: async (payload) => {
+        const next = new Map(server2);
+        next.set(payload.path, payload.content);
+        let total = 0;
+        for (const v of next.values()) total += v.length;
+        if (total > MAX_BYTES) return { ok: false, status: 413 };
+        server2.set(payload.path, payload.content);
+        return { ok: true, status: 200, updatedAt: t3 };
+      },
+    });
+    ctrl2.syncSavedFiles([
+      { path: "A", content: "a".repeat(20), updatedAt: t0 },
+      { path: "B", content: "b".repeat(80), updatedAt: t2 },
+    ]);
+    // Delayed older createFile ack arrives out of order
+    ctrl2.recordSavedContent("B", "", t1);
+    expect(
+      await ctrl2.applyAiSnippet("A", "a".repeat(60), {
+        clientApplyId: "app-a2",
+        messageId: "m1",
+        linesInserted: 1,
+      })
+    ).toBe(false);
+    ctrl2.scheduleManualSave("B", "b".repeat(10));
+    expect(await ctrl2.flushAllDirtyFiles()).toBe(true);
+    expect(ctrl2.hasDirtyFiles()).toBe(false);
+    ctrl2.dispose();
+  });
 });

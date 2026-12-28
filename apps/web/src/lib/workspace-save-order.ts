@@ -244,39 +244,54 @@ export function createWorkspaceSaveController(options: WorkspaceSaveControllerOp
     return utf8ByteLength(content) < savedBytes;
   }
 
+  function updateSavedBaseline(
+    path: string,
+    content: string,
+    updatedAt: string | undefined,
+    isLocalConfirmation: boolean
+  ): boolean {
+    const incomingTs = parseUpdatedAtMs(updatedAt);
+    const knownTs = lastSavedUpdatedAtMs.get(path);
+    if (incomingTs !== null) {
+      if (knownTs !== undefined) {
+        if (incomingTs <= knownTs) return false;
+      } else if (!isLocalConfirmation && locallyConfirmedWithoutTs.has(path)) {
+        return false;
+      }
+      lastSavedBytes.set(path, utf8ByteLength(content));
+      lastSavedUpdatedAtMs.set(path, incomingTs);
+      locallyConfirmedWithoutTs.delete(path);
+      return true;
+    }
+
+    if (isLocalConfirmation) {
+      lastSavedBytes.set(path, utf8ByteLength(content));
+      locallyConfirmedWithoutTs.add(path);
+      return true;
+    }
+    if (!dirtyContents.has(path) && knownTs === undefined && !locallyConfirmedWithoutTs.has(path)) {
+      lastSavedBytes.set(path, utf8ByteLength(content));
+      return true;
+    }
+    return false;
+  }
+
   function syncSavedFiles(
     files: ReadonlyArray<{ path: string; content: string; updatedAt?: string }>
   ) {
+    let anyUpdated = false;
     for (const f of files) {
-      if (dirtyContents.has(f.path)) continue;
-      const incomingTs = parseUpdatedAtMs(f.updatedAt);
-      const knownTs = lastSavedUpdatedAtMs.get(f.path);
-      if (incomingTs !== null && knownTs !== undefined) {
-        // Accept only strictly newer server timestamps so stale GETs never clobber a
-        // confirmed local PUT while fresher cross-tab updates still refresh the baseline.
-        if (incomingTs > knownTs) {
-          lastSavedBytes.set(f.path, utf8ByteLength(f.content));
-          lastSavedUpdatedAtMs.set(f.path, incomingTs);
-          locallyConfirmedWithoutTs.delete(f.path);
-        }
-      } else if (knownTs === undefined && !locallyConfirmedWithoutTs.has(f.path)) {
-        lastSavedBytes.set(f.path, utf8ByteLength(f.content));
-        if (incomingTs !== null) {
-          lastSavedUpdatedAtMs.set(f.path, incomingTs);
-        }
+      if (updateSavedBaseline(f.path, f.content, f.updatedAt, false)) {
+        anyUpdated = true;
       }
+    }
+    if (anyUpdated) {
+      flushUnblockedDeferred("");
     }
   }
 
   function recordSavedContent(path: string, content: string, updatedAt?: string) {
-    lastSavedBytes.set(path, utf8ByteLength(content));
-    const ts = parseUpdatedAtMs(updatedAt);
-    if (ts !== null) {
-      lastSavedUpdatedAtMs.set(path, Math.max(lastSavedUpdatedAtMs.get(path) ?? 0, ts));
-      locallyConfirmedWithoutTs.delete(path);
-    } else {
-      locallyConfirmedWithoutTs.add(path);
-    }
+    updateSavedBaseline(path, content, updatedAt, true);
   }
 
   function clearTimer(path: string) {
