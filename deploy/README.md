@@ -92,10 +92,11 @@ After initial sign-in as the bootstrapped Admin, configure an enabled real LLM m
    Never roll out a new application Deployment image in parallel with an unfinished schema migration. Serialize production deployments in CI/CD (e.g., a single-concurrency deployment workflow) and run the following fail-fast sequence so any lookup error, non-terminal migration Job, or failed/timed-out migration immediately aborts before `deployment/ai-coding-studio` is touched:
    ```bash
    set -euo pipefail
-   # 1) Abort if any existing db-init Job is non-terminal (missing Complete/Failed condition);
-   #    keep stderr separate so any kubectl lookup error immediately aborts.
-   job_states="$(kubectl -n ai-coding-studio get jobs -l app=ai-coding-studio-db-init -o jsonpath='{range .items[*]}{.metadata.name}={range .status.conditions[?(@.status=="True")]}{.type},{end}{"\n"}{end}')"
-   if printf '%s\n' "$job_states" | grep -E '.=' | grep -Ev '=(.*,)?(Complete|Failed),'; then
+   # 1) Abort if any existing db-init Job (including pre-upgrade unlabeled
+   #    ai-coding-studio-db-init Jobs and newly labeled/timestamped Jobs) is non-terminal
+   #    (missing Complete/Failed condition); keep stderr separate so any kubectl error aborts.
+   job_states="$(kubectl -n ai-coding-studio get jobs -o jsonpath='{range .items[*]}{.metadata.name}|{.metadata.labels.app}={range .status.conditions[?(@.status=="True")]}{.type},{end}{"\n"}{end}')"
+   if printf '%s\n' "$job_states" | grep -E '^(ai-coding-studio-db-init(-[0-9]+)?\|[^=]*|[^|]+\|ai-coding-studio-db-init)=' | grep -Ev '=(.*,)?(Complete|Failed),'; then
      echo "A migration job is still non-terminal; aborting upgrade." >&2
      exit 1
    fi

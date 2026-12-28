@@ -248,6 +248,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     >
   >(new Map());
   const saveChainRef = useRef<Promise<boolean>>(Promise.resolve(true));
+  const deferredManualPathsRef = useRef<Set<string>>(new Set());
   const lastPeriodicSnapshotAtRef = useRef<number>(Date.now());
   const reconcilerRef = useRef<CoalescedReconciler | null>(null);
   const chatSendGuardRef = useRef(createAsyncSingleFlightGuard());
@@ -859,6 +860,26 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       // (e.g., recovered AI Apply on file A before manual edit on file B) is strictly preserved.
       const prevChain = saveChainRef.current;
       const nextChain = prevChain.then(async () => {
+        // Never allow a manual edit on another file to commit ahead of an unresolved earlier
+        // AI Apply on a different file, which would invert AI_CODE_APPLIED -> FILE_SAVED chronology.
+        if (source === "MANUAL") {
+          let hasOtherPendingApply = false;
+          for (const [otherPath, queue] of pendingApplyQueueRef.current.entries()) {
+            if (otherPath !== path && queue.length > 0) {
+              hasOtherPendingApply = true;
+              break;
+            }
+          }
+          if (hasOtherPendingApply) {
+            deferredManualPathsRef.current.add(path);
+            if ((fileRevisionRef.current.get(path) ?? 0) === targetRev) {
+              dirtyContentsRef.current.set(path, { content, rev: targetRev, source });
+            }
+            setSaveState("dirty");
+            return false;
+          }
+        }
+        deferredManualPathsRef.current.delete(path);
         setSaveState("saving");
         try {
           const eligible = (pendingApplyQueueRef.current.get(path) ?? []).filter(
@@ -892,6 +913,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             setSaveState("dirty");
             return false;
           }
+          let drainedAllPendingApplies = false;
           if (eligible.length > 0) {
             const consumedIds = new Set(eligible.map((a) => a.clientApplyId));
             const remaining = (pendingApplyQueueRef.current.get(path) ?? []).filter(
@@ -899,6 +921,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             );
             if (remaining.length === 0) pendingApplyQueueRef.current.delete(path);
             else pendingApplyQueueRef.current.set(path, remaining);
+            drainedAllPendingApplies = pendingApplyQueueRef.current.size === 0;
 
             const deltaByMsg = new Map<string, number>();
             for (const a of batch) {
@@ -918,6 +941,23 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
           }
           if (dirtyContentsRef.current.get(path)?.rev === targetRev) {
             dirtyContentsRef.current.delete(path);
+          }
+          if (drainedAllPendingApplies && deferredManualPathsRef.current.size > 0) {
+            const deferredPaths = Array.from(deferredManualPathsRef.current);
+            deferredManualPathsRef.current.clear();
+            for (const deferredPath of deferredPaths) {
+              if (deferredPath === path || saveTimersRef.current.has(deferredPath)) continue;
+              const deferredEntry = dirtyContentsRef.current.get(deferredPath);
+              if (deferredEntry) {
+                void persistFile(
+                  deferredPath,
+                  deferredEntry.content,
+                  false,
+                  deferredEntry.rev,
+                  deferredEntry.source
+                );
+              }
+            }
           }
           setSaveState(dirtyContentsRef.current.size === 0 ? "saved" : "dirty");
           return true;
@@ -947,6 +987,9 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       const bHas = (pendingApplyQueueRef.current.get(pB)?.length ?? 0) > 0 ? 0 : 1;
       return aHas - bHas;
     });
+    for (const [path] of entries) {
+      deferredManualPathsRef.current.delete(path);
+    }
     const pendingPromises: Array<Promise<boolean>> = [];
     for (const [path, entry] of entries) {
       pendingPromises.push(persistFile(path, entry.content, false, entry.rev, entry.source));
@@ -1002,6 +1045,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       targetPath,
       setTimeout(() => {
         saveTimersRef.current.delete(targetPath);
+        deferredManualPathsRef.current.delete(targetPath);
         // Flush any dirty file with pending failed AI Apply attributions FIRST so cross-file
         // recovery preserves AI_CODE_APPLIED -> manual FILE_SAVED chronology for postApplyEditCount.
         for (const [otherPath, queue] of pendingApplyQueueRef.current.entries()) {

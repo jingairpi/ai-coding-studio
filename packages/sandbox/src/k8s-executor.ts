@@ -490,7 +490,6 @@ export async function executeInK8sPod(params: {
 
     const startupDeadline = startedAt + startupTimeoutMs;
     let execDeadline: number | null = null;
-    let runningObservedAt: number | null = null;
     let finalDeadlineCheckDone = false;
     let phase = "Pending";
     let podReason = "";
@@ -498,8 +497,6 @@ export async function executeInK8sPod(params: {
     let terminatedExitCode = 1;
     let terminatedReason = "";
     let terminatedElapsedMs: number | null = null;
-    let terminatedFinishMs: number | null = null;
-    let terminatedObservedAtMs: number | null = null;
     let terminatedTimestampsSubsecond = false;
     let infraError: string | null = null;
     let lastUnschedulableMsg: string | null = null;
@@ -607,30 +604,26 @@ export async function executeInK8sPod(params: {
       // container running.startedAt (clamped to pod creation time for clock-skew safety)
       // so delayed polling after transient errors never extends the execution budget.
       if (execDeadline === null && (phase === "Running" || Boolean(cState?.running))) {
-        runningObservedAt = Date.now();
+        const runningNow = Date.now();
         const rawRunStart = cState?.running?.startedAt;
         const parsedRunStart = rawRunStart ? Date.parse(rawRunStart) : NaN;
         const hasSubsecRunStart = Boolean(rawRunStart && /\.\d+/.test(rawRunStart));
         const effectiveStartMs = Number.isFinite(parsedRunStart)
           ? Math.max(
               startedAt,
-              Math.min(runningObservedAt, parsedRunStart + (hasSubsecRunStart ? 0 : 999))
+              Math.min(runningNow, parsedRunStart + (hasSubsecRunStart ? 0 : 999))
             )
-          : runningObservedAt;
+          : runningNow;
         execDeadline = effectiveStartMs + params.timeoutMs;
       }
 
       if (phase === "Succeeded" || phase === "Failed" || cState?.terminated) {
-        terminatedObservedAtMs = Date.now();
         terminatedExitCode = cState?.terminated?.exitCode ?? (phase === "Succeeded" ? 0 : 1);
         terminatedReason = cState?.terminated?.reason ?? podReason;
         const rawStart = cState?.terminated?.startedAt;
         const rawFinish = cState?.terminated?.finishedAt;
         const tStart = rawStart ? Date.parse(rawStart) : NaN;
         const tFinish = rawFinish ? Date.parse(rawFinish) : NaN;
-        if (Number.isFinite(tFinish)) {
-          terminatedFinishMs = tFinish;
-        }
         if (Number.isFinite(tStart) && Number.isFinite(tFinish) && tFinish >= tStart) {
           terminatedElapsedMs = tFinish - tStart;
           terminatedTimestampsSubsecond = Boolean(
@@ -670,27 +663,15 @@ export async function executeInK8sPod(params: {
       };
     }
 
-    // Kubernetes metav1.Time truncates down to whole seconds (actualFinish >= tFinish,
-    // actualDuration in (tFinish - tStart - 1000ms, tFinish - tStart + 1000ms)).
-    // Require same-clock terminatedElapsedMs > timeoutMs AND clamp terminatedFinishMs against
-    // terminatedObservedAtMs so a worker clock slightly ahead of the web Pod can never cause
-    // a false overtime timeout for a within-budget run.
-    const adjustedFinishMs =
-      terminatedFinishMs !== null && terminatedObservedAtMs !== null
-        ? Math.min(terminatedFinishMs, terminatedObservedAtMs)
-        : terminatedFinishMs;
-    const observedRunningOvertime =
-      runningObservedAt !== null &&
-      adjustedFinishMs !== null &&
-      terminatedElapsedMs !== null &&
-      terminatedElapsedMs > params.timeoutMs &&
-      adjustedFinishMs > runningObservedAt + params.timeoutMs;
+    // Use same-clock container timestamps exclusively so NTP skew between worker nodes and
+    // the web Pod can never cause false timeouts on whole-second or fractional-second budgets.
+    // Kubernetes metav1.Time truncates down to whole seconds (actualDuration > tFinish - tStart - 1000ms),
+    // so whole-second spans conclusively prove overtime only when terminatedElapsedMs >= timeoutMs + 1000.
     const overtimeExecution =
-      observedRunningOvertime ||
-      (terminatedElapsedMs !== null &&
-        (terminatedTimestampsSubsecond
-          ? terminatedElapsedMs > params.timeoutMs
-          : terminatedElapsedMs >= params.timeoutMs + 1000));
+      terminatedElapsedMs !== null &&
+      (terminatedTimestampsSubsecond
+        ? terminatedElapsedMs > params.timeoutMs
+        : terminatedElapsedMs >= params.timeoutMs + 1000);
     const timedOut =
       overtimeExecution ||
       (phase !== "Succeeded" &&
