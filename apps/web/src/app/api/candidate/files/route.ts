@@ -5,7 +5,7 @@ import {
   parseJsonWithSchema,
   ProblemSnapshotSchema,
 } from "@ais/shared";
-import { appendTimelineEvent } from "@/lib/event-bus";
+import { appendTimelineEventInTx, broadcastTimelineEvent } from "@/lib/event-bus";
 import { prisma } from "@/lib/prisma";
 import {
   checkAndEnforceTimeout,
@@ -193,7 +193,20 @@ export async function PUT(req: Request) {
           readOnly: false,
         },
       });
-      return { kind: "SAVED" as const, row, changed };
+      const evt = changed
+        ? await appendTimelineEventInTx(tx, {
+            sessionId: latest.id,
+            type: "FILE_SAVED",
+            actorRole: "CANDIDATE",
+            visibility: "INTERVIEWER_ONLY",
+            payload: {
+              path: safePath,
+              bytes: body.content.length,
+              ...(body.source ? { source: body.source } : {}),
+            },
+          })
+        : null;
+      return { kind: "SAVED" as const, row, evt };
     });
 
     if (saved.kind === "NOT_ACTIVE") {
@@ -218,18 +231,8 @@ export async function PUT(req: Request) {
       return Response.json({ error: saved.reason }, { status: 413 });
     }
 
-    if (saved.changed) {
-      await appendTimelineEvent({
-        sessionId: latest.id,
-        type: "FILE_SAVED",
-        actorRole: "CANDIDATE",
-        visibility: "INTERVIEWER_ONLY",
-        payload: {
-          path: safePath,
-          bytes: body.content.length,
-          ...(body.source ? { source: body.source } : {}),
-        },
-      });
+    if (saved.evt) {
+      broadcastTimelineEvent(saved.evt);
     }
 
     if (body.createSnapshot) {

@@ -49,6 +49,7 @@ interface ModelOption {
   provider: string;
   modelId: string;
   roleScope: string;
+  hasApiKey?: boolean;
   enabled: boolean;
 }
 
@@ -135,7 +136,10 @@ export function InterviewerDashboard() {
           setCodingModelId((prev) => prev || preferredCoding?.id || codingEligible[0].id);
         }
         if (evalEligible.length > 0) {
-          const preferredEval = evalEligible.find((m: ModelOption) => m.provider !== "MOCK") ?? evalEligible[0];
+          const preferredEval =
+            evalEligible.find((m: ModelOption) => m.provider !== "MOCK" && m.hasApiKey) ??
+            evalEligible.find((m: ModelOption) => m.provider === "MOCK") ??
+            evalEligible[0];
           setEvaluatorModelId((prev) => prev || preferredEval.id);
         }
       }

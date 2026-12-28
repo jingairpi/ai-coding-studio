@@ -11,7 +11,19 @@ const { state, txMock } = vi.hoisted(() => {
   const tx = {
     interviewSession: {
       updateMany: vi.fn(async () => ({ count: 1 })),
+      update: vi.fn(async () => ({ lastSeq: 1 })),
       findUnique: vi.fn(async () => ({ revealedPhaseIdsJson: s.revealedPhaseIdsJson })),
+    },
+    timelineEvent: {
+      create: vi.fn(async () => ({
+        id: "evt-1",
+        sessionId: s.sessionId,
+        seq: 1,
+        type: "FILE_SAVED",
+        actorRole: "CANDIDATE",
+        visibility: "INTERVIEWER_ONLY",
+        createdAt: new Date(),
+      })),
     },
     workspaceFile: {
       findMany: vi.fn(async () => s.files.map((f) => ({ path: f.path, content: f.content, readOnly: f.readOnly }))),
@@ -44,6 +56,17 @@ vi.mock("@/lib/prisma", () => ({
 
 vi.mock("@/lib/event-bus", () => ({
   appendTimelineEvent: vi.fn(async () => undefined),
+  appendTimelineEventInTx: vi.fn(async () => ({
+    id: "evt-1",
+    sessionId: state.sessionId,
+    seq: 1,
+    type: "FILE_SAVED",
+    actorRole: "CANDIDATE",
+    visibility: "INTERVIEWER_ONLY",
+    payload: {},
+    createdAt: new Date().toISOString(),
+  })),
+  broadcastTimelineEvent: vi.fn(),
 }));
 
 vi.mock("@/lib/session-service", () => ({

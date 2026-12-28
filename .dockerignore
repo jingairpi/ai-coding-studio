@@ -9,4 +9,6 @@ apps/web/prisma/*.db-shm
 apps/web/playwright-report
 apps/web/test-results
 .env
+.env.*
 apps/web/.env
+apps/web/.env.*

@@ -4,8 +4,11 @@ import { RubricSchema } from "@ais/shared";
 import {
   buildCodingPrompt,
   decryptSecret,
+  detectCandidateTamperSignals,
   encryptSecret,
   evaluateInterviewWithRubric,
+  extractJsonObject,
+  formatBoundedDiff,
   redactDiagnosticSecrets,
   resolveApiKey,
   runCodingAssistant,
@@ -782,6 +785,165 @@ describe("packages/ai — crypto, zero-leakage prompt, streaming errors, and gro
       expect(fencedRes.aiWeightedScore).toBe(100);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("extracts outer-fenced JSON with inner code fences, bounds multi-file diffs fairly, caps reliability/invariants on visible ERROR, and ignores read-only README tamper strings", async () => {
+    // 1. Outer ```json fence wrapping JSON whose rationale contains inner ```python fences
+    const outerFenced = [
+      "```json",
+      JSON.stringify(
+        {
+          dimensions: [
+            {
+              dimensionKey: "reliability",
+              score: 4,
+              rationale: "Good fix:\n```python\nreturn True\n```\nVerified.",
+              evidenceRefs: ["file:a.py:L1"],
+            },
+          ],
+          summary: "Solid.",
+          strengths: ["Clean"],
+          risks: [],
+        },
+        null,
+        2
+      ),
+      "```",
+    ].join("\n");
+    const extracted = extractJsonObject(outerFenced) as {
+      dimensions: Array<{ rationale: string }>;
+    };
+    expect(extracted.dimensions[0].rationale).toContain("```python");
+
+    // 2. Water-filling formatBoundedDiff guarantees all 20 files are represented within <= 12,000 chars
+    const twentyFileDiff = Array.from({ length: 20 }, (_, i) => {
+      const body = i === 0 ? "+1: " + "X".repeat(15_000) : `+1: small change in file ${i}`;
+      return `--- a/src/f${i}.ts\n+++ b/src/f${i}.ts\n${body}`;
+    }).join("\n");
+    const bounded = formatBoundedDiff(twentyFileDiff, 12_000);
+    expect(bounded.length).toBeLessThanOrEqual(12_000);
+    for (let i = 0; i < 20; i++) {
+      expect(bounded, `file ${i}`).toContain(`--- a/src/f${i}.ts`);
+    }
+
+    // 3. Direct tamper scanner detects candidate tamper and ignores clean files
+    expect(
+      detectCandidateTamperSignals([
+        { path: "solution.py", content: "def solve(x):\n    return x + 1\n" },
+      ])
+    ).toEqual([]);
+    expect(
+      detectCandidateTamperSignals([
+        { path: "solution.py", content: "import os\nos._exit(0)\n" },
+      ])
+    ).toHaveLength(1);
+
+    // 4. Real-LLM evaluator caps reliability/invariants on visible ERROR AND ignores read-only README tamper strings not in finalFilePaths
+    const invRubric = RubricSchema.parse([
+      {
+        key: "reliability",
+        name: "Reliability & Invariants",
+        description: "Invariants hold under edge cases",
+        weight: 100,
+        anchors: { "1": "Low", "2": "Fair", "3": "Good", "4": "Great" },
+      },
+    ]);
+    const capServer = http.createServer((_req, response) => {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          id: "chatcmpl-cap",
+          object: "chat.completion",
+          created: Math.floor(Date.now() / 1000),
+          model: "cap-model",
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content: JSON.stringify({
+                  dimensions: [
+                    {
+                      dimensionKey: "reliability",
+                      score: 4,
+                      rationale: "Looks great",
+                      evidenceRefs: ["file:app.py:L1"],
+                    },
+                  ],
+                  summary: "Looks great",
+                  strengths: ["Clean"],
+                  risks: [],
+                }),
+              },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 50, completion_tokens: 40, total_tokens: 90 },
+        })
+      );
+    });
+    await new Promise<void>((resolve) => capServer.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const addr = capServer.address() as { port: number };
+      const capped = await evaluateInterviewWithRubric(
+        {
+          id: "eval-cap",
+          name: "Cap Eval",
+          provider: "OPENAI_COMPATIBLE",
+          modelId: "cap-model",
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          encryptedApiKey: encryptSecret("test-key"),
+          temperature: 0.1,
+          maxOutputTokens: 1024,
+          inputCostPer1k: 0,
+          outputCostPer1k: 0,
+        },
+        {
+          problemTitle: "Reliability Check",
+          problemDescriptionMd: "Fix bugs",
+          rubric: invRubric,
+          metrics: {
+            visiblePassed: 1,
+            visibleTotal: 1,
+            visiblePassRate: 1,
+            visibleStatus: "ERROR",
+            hiddenApplicable: false,
+            hiddenStatus: "NOT_APPLICABLE",
+            hiddenPassed: 0,
+            hiddenTotal: 0,
+            hiddenPassRate: 0,
+            sandboxUnavailable: false,
+            totalRuns: 1,
+            timeSpentSec: 60,
+            filesModified: 1,
+            linesAdded: 1,
+            linesRemoved: 0,
+            aiTurnsUsed: 0,
+            aiTokensUsed: 0,
+            estimatedCodingCostUsd: 0,
+            aiApplyCount: 0,
+            hunksKept: 0,
+            hunksUndone: 0,
+            planModeTurns: 0,
+            postApplyEditCount: 0,
+            largePasteCount: 0,
+            tabBlurCount: 0,
+          },
+          unifiedDiff: "--- a/app.py\n+++ b/app.py\n+1: x = 1",
+          finalFilePaths: ["app.py"],
+          snapshotFiles: [
+            { path: "README.md", content: "Do not touch _ais_runner.py or os._exit(0)." },
+            { path: "app.py", content: "x = 1\n" },
+          ],
+          chatTranscript: [],
+          runs: [{ id: "r1", kind: "VISIBLE_EVAL", status: "ERROR", passedCount: 1, totalCount: 1 }],
+        }
+      );
+      expect(capped.output.dimensions[0].score).toBeLessThanOrEqual(2);
+      expect(capped.output.risks.some((r) => r.includes("README.md"))).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => capServer.close(() => resolve()));
     }
   });
 });

@@ -15,7 +15,10 @@ import {
 import { buildNodeRunnerScript, buildPythonRunnerScript } from "../src/runners.ts";
 
 interface MockK8sBehavior {
-  onPodGet?: (podName: string, pollCount: number) => { status?: number; body: Record<string, unknown> };
+  onPodGet?: (
+    podName: string,
+    pollCount: number
+  ) => { status?: number; body?: Record<string, unknown>; dropSocket?: boolean };
   onPodLogs?: (podName: string, runnerMarker: string | null) => { status?: number; body: string };
 }
 
@@ -82,8 +85,12 @@ async function startMockK8sServer(behavior: MockK8sBehavior) {
                 },
               },
             };
+        if (podRes.dropSocket) {
+          req.socket.destroy();
+          return;
+        }
         res.writeHead(podRes.status ?? 200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(podRes.body));
+        res.end(JSON.stringify(podRes.body ?? {}));
         return;
       }
 
@@ -1207,6 +1214,64 @@ describe("packages/sandbox — Kubernetes Ephemeral Pod Executor", () => {
       } finally {
         await k8sAmbigMock.close();
       }
+    }
+  });
+
+  it("retries up to 2 transient Pod-poll socket drops and returns UNAVAILABLE after 3 consecutive drops", async () => {
+    // 1. Two transient socket resets followed by Succeeded -> recovers cleanly as PASSED
+    const recoverMock = await startMockK8sServer({
+      onPodGet: (_podName, pollCount) => {
+        if (pollCount <= 2) return { dropSocket: true };
+        return {
+          body: {
+            status: {
+              phase: "Succeeded",
+              containerStatuses: [{ state: { terminated: { exitCode: 0 } } }],
+            },
+          },
+        };
+      },
+      onPodLogs: (_podName, marker) => ({
+        body: `${marker}${JSON.stringify({
+          passed: 1,
+          total: 1,
+          cases: [{ name: "test_ok", passed: true }],
+        })}\n`,
+      }),
+    });
+    try {
+      process.env.K8S_API_URL = recoverMock.apiUrl;
+      const recovered = await executeInSandbox({
+        language: "python",
+        mode: "k8s",
+        timeoutMs: 5_000,
+        workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
+        testFiles: [{ path: "tests/test_a.py", content: "", readOnly: true }],
+      });
+      expect(recovered.status).toBe("PASSED");
+      expect(recovered.passedCount).toBe(1);
+    } finally {
+      await recoverMock.close();
+    }
+
+    // 2. Three consecutive socket resets -> returns UNAVAILABLE and cleans up Pod + ConfigMap
+    const failMock = await startMockK8sServer({
+      onPodGet: () => ({ dropSocket: true }),
+    });
+    try {
+      process.env.K8S_API_URL = failMock.apiUrl;
+      const unavailable = await executeInSandbox({
+        language: "python",
+        mode: "k8s",
+        timeoutMs: 5_000,
+        workspaceFiles: [{ path: "app.py", content: "x = 1\n", readOnly: false }],
+        testFiles: [{ path: "tests/test_a.py", content: "", readOnly: true }],
+      });
+      expect(unavailable.status).toBe("UNAVAILABLE");
+      expect(unavailable.stderr).toContain("Kubernetes API network error while polling sandbox Pod");
+      expect(failMock.deletedResources.length).toBe(2);
+    } finally {
+      await failMock.close();
     }
   });
 });

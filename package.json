@@ -20,7 +20,7 @@
     "typecheck": "npm run typecheck -w @ais/shared && npm run typecheck -w @ais/sandbox && npm run typecheck -w @ais/ai && npm run typecheck -w @ais/web"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": "^22.12.0 || ^24.0.0 || >=26.0.0"
   },
   "devDependencies": {
     "esbuild": "^0.28.2",

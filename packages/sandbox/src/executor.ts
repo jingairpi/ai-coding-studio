@@ -44,20 +44,23 @@ const DEFAULT_TIMEOUT_MS = 12_000;
 const DEFAULT_GO_TIMEOUT_MS = 30_000;
 
 const DOCKER_INFRA_STDERR_RE =
-  /(?:^|\n)\s*(?:docker:|Unable to find image|Cannot connect to the Docker daemon|Error response from daemon|OCI runtime|permission denied|exec format error|executable file not found|no such file or directory)/i;
+  /(?:^|\n)\s*(?:docker:|Unable to find image|Cannot connect to the Docker daemon|Error response from daemon|OCI runtime|permission denied|exec format error|executable file not found|no such file or directory|unknown flag|invalid reference|spawn\s+docker\b|sh:\s.*not found)/i;
 
 /**
  * Docker CLI returns 125 (daemon/run error), 126 (cannot invoke container command),
  * or 127 (command not found in image) on infrastructure failures rather than test failures.
- * When `stderr` is provided, 126/127 require a Docker/runtime error signature so candidate
- * code calling `os._exit(127)` inside a running container is graded as ERROR, not UNAVAILABLE.
+ * Exit 125 is always a Docker CLI failure; for 126/127, Go (which never emits 126/127 from
+ * `go test`) or a Docker/shell launch signature in stderr classifies as UNAVAILABLE, whereas
+ * candidate `os._exit(127)` inside Python/Node is graded as ERROR.
  */
-export function isDockerInfraFailure(exitCode: number, stderr?: string): boolean {
+export function isDockerInfraFailure(
+  exitCode: number,
+  stderr?: string,
+  language?: Language
+): boolean {
   if (exitCode !== 125 && exitCode !== 126 && exitCode !== 127) return false;
-  if (stderr === undefined) return true;
-  if (exitCode === 125) {
-    return stderr.trim().length === 0 || DOCKER_INFRA_STDERR_RE.test(stderr);
-  }
+  if (stderr === undefined || exitCode === 125) return true;
+  if (language === "go") return true;
   return DOCKER_INFRA_STDERR_RE.test(stderr);
 }
 
@@ -588,7 +591,11 @@ export async function executeInSandbox(
       };
     }
 
-    if (sandboxMode === "DOCKER" && isDockerInfraFailure(runResult.exitCode, runResult.stderr)) {
+    if (
+      sandboxMode === "DOCKER" &&
+      isDockerInfraFailure(runResult.exitCode, runResult.stderr, request.language)
+    ) {
+      dockerImageAvailableCache.delete(resolveSandboxImage(request.language));
       return {
         status: "UNAVAILABLE",
         sandboxMode,

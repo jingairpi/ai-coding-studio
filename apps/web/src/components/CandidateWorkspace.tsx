@@ -238,7 +238,9 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
 
   const saveTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const fileRevisionRef = useRef<Map<string, number>>(new Map());
-  const dirtyContentsRef = useRef<Map<string, { content: string; rev: number }>>(new Map());
+  const dirtyContentsRef = useRef<
+    Map<string, { content: string; rev: number; source: "MANUAL" | "AI_APPLY" | "AI_UNDO" }>
+  >(new Map());
   const saveChainsRef = useRef<Map<string, Promise<boolean>>>(new Map());
   const lastPeriodicSnapshotAtRef = useRef<number>(Date.now());
   const reconcilerRef = useRef<CoalescedReconciler | null>(null);
@@ -824,12 +826,19 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
     setSelectedCode("");
   }, [activePath]);
 
-  const markDirty = useCallback((path: string, content: string): number => {
-    const rev = (fileRevisionRef.current.get(path) ?? 0) + 1;
-    fileRevisionRef.current.set(path, rev);
-    dirtyContentsRef.current.set(path, { content, rev });
-    return rev;
-  }, []);
+  const markDirty = useCallback(
+    (
+      path: string,
+      content: string,
+      source: "MANUAL" | "AI_APPLY" | "AI_UNDO" = "MANUAL"
+    ): number => {
+      const rev = (fileRevisionRef.current.get(path) ?? 0) + 1;
+      fileRevisionRef.current.set(path, rev);
+      dirtyContentsRef.current.set(path, { content, rev, source });
+      return rev;
+    },
+    []
+  );
 
   const persistFile = useCallback(
     (
@@ -857,13 +866,13 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
             return true;
           }
           if ((fileRevisionRef.current.get(path) ?? 0) === targetRev) {
-            dirtyContentsRef.current.set(path, { content, rev: targetRev });
+            dirtyContentsRef.current.set(path, { content, rev: targetRev, source });
           }
           setSaveState("dirty");
           return false;
         } catch {
           if ((fileRevisionRef.current.get(path) ?? 0) === targetRev) {
-            dirtyContentsRef.current.set(path, { content, rev: targetRev });
+            dirtyContentsRef.current.set(path, { content, rev: targetRev, source });
           }
           setSaveState("dirty");
           return false;
@@ -888,7 +897,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
 
     const entries = Array.from(dirtyContentsRef.current.entries());
     for (const [path, entry] of entries) {
-      void persistFile(path, entry.content, false, entry.rev);
+      void persistFile(path, entry.content, false, entry.rev, entry.source);
     }
 
     const inFlight = Array.from(saveChainsRef.current.values());
@@ -911,7 +920,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       clearTimeout(existingTimer);
       saveTimersRef.current.delete(targetPath);
     }
-    const rev = markDirty(targetPath, newContent);
+    const rev = markDirty(targetPath, newContent, source);
     setSaveState("dirty");
     void persistFile(targetPath, newContent, false, rev, source);
   }
@@ -1412,7 +1421,7 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       clearTimeout(oldTimer);
       saveTimersRef.current.delete(target.path);
     }
-    const rev = markDirty(target.path, code);
+    const rev = markDirty(target.path, code, "AI_APPLY");
     setDiffBaselines((prev) => ({
       ...prev,
       [target.path]: { baseline: previousContent, messageId },
@@ -1474,14 +1483,14 @@ export function CandidateWorkspace({ inviteToken }: { inviteToken: string }) {
       clearTimeout(oldTimer);
       saveTimersRef.current.delete(path);
     }
-    const rev = markDirty(path, previousContent);
+    const rev = markDirty(path, previousContent, "AI_UNDO");
     setUndoApply(null);
     setDiffBaselines((prev) => {
       const next = { ...prev };
       delete next[path];
       return next;
     });
-    await persistFile(path, previousContent, false, rev);
+    await persistFile(path, previousContent, false, rev, "AI_UNDO");
     if (activeDiff) {
       await logHunkReview(path, activeDiff.messageId, "UNDO", 1);
     }

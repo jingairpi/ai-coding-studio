@@ -125,34 +125,68 @@ export function detectCandidateTamperSignals(
 }
 
 /**
- * Distributes the prompt diff character budget fairly across all changed files so one large
- * early file never hides edits in later files, and emits an explicit truncation notice.
+ * Distributes the prompt diff character budget fairly across ALL changed files using
+ * water-filling (smallest files first, redistributing unused budget) so every changed
+ * file is represented and total length strictly stays within `maxChars`.
  */
-function formatBoundedDiff(unifiedDiff: string, maxChars = 12_000): string {
+export function formatBoundedDiff(unifiedDiff: string, maxChars = 12_000): string {
   if (!unifiedDiff) return "";
   if (unifiedDiff.length <= maxChars) return unifiedDiff;
   const sections = unifiedDiff.split(/(?=^--- a\/)/m).filter(Boolean);
   if (sections.length <= 1) {
-    return `${unifiedDiff.slice(0, maxChars)}\n... [diff truncated at ${maxChars} chars]`;
+    const suffix = `\n... [diff truncated at ${maxChars} chars]`;
+    return `${unifiedDiff.slice(0, Math.max(0, maxChars - suffix.length))}${suffix}`;
   }
-  const perFileBudget = Math.max(800, Math.floor((maxChars - 256) / sections.length));
-  const out: string[] = [];
-  let truncatedCount = 0;
-  for (const sec of sections) {
-    if (sec.length <= perFileBudget) {
-      out.push(sec);
+
+  const footerReserve = 110;
+  const truncSuffix = "\n... [truncated]\n";
+  const usableBudget = Math.max(sections.length * 64, maxChars - footerReserve);
+
+  // Water-filling allocation: sort by length ascending so small files keep full content
+  // and remaining budget is distributed equally among larger files.
+  const indexed = sections.map((sec, idx) => ({ idx, sec }));
+  const sorted = [...indexed].sort((a, b) => a.sec.length - b.sec.length);
+  const alloc = new Array<number>(sections.length).fill(0);
+  let remaining = usableBudget;
+  for (let i = 0; i < sorted.length; i++) {
+    const filesLeft = sorted.length - i;
+    const fairShare = Math.floor(remaining / filesLeft);
+    if (sorted[i].sec.length <= fairShare) {
+      alloc[sorted[i].idx] = sorted[i].sec.length;
+      remaining -= sorted[i].sec.length;
     } else {
-      truncatedCount += 1;
-      out.push(`${sec.slice(0, perFileBudget)}\n... [file diff truncated to fit evaluator budget]\n`);
+      alloc[sorted[i].idx] = fairShare;
+      remaining -= fairShare;
     }
   }
-  const joined = out.join("");
-  if (joined.length <= maxChars) {
-    return truncatedCount > 0
-      ? `${joined}\n[Note: ${truncatedCount} file diff(s) truncated to stay within ${maxChars}-char budget]`
-      : joined;
-  }
-  return `${joined.slice(0, maxChars)}\n... [diff truncated at ${maxChars} chars across ${sections.length} files]`;
+
+  let truncatedCount = 0;
+  const out = sections.map((sec, idx) => {
+    const budget = alloc[idx];
+    if (sec.length <= budget) return sec;
+    truncatedCount += 1;
+    const keep = Math.max(0, budget - truncSuffix.length);
+    return `${sec.slice(0, keep)}${truncSuffix}`;
+  });
+
+  const footer =
+    truncatedCount > 0
+      ? `\n[Note: ${truncatedCount} of ${sections.length} file diff(s) truncated to fit ${maxChars}-char budget]`
+      : "";
+  const combined = `${out.join("")}${footer}`;
+  return combined.length <= maxChars ? combined : combined.slice(0, maxChars);
+}
+
+function isCorrectnessDimension(key: string): boolean {
+  const tokens = tokenizeKey(key);
+  return (
+    tokens.has("correctness") ||
+    tokens.has("correct") ||
+    tokens.has("functional") ||
+    tokens.has("problem") ||
+    tokens.has("reliability") ||
+    tokens.has("invariants")
+  );
 }
 
 function buildEvaluatorPrompt(input: EvaluationPipelineInput): {
@@ -366,13 +400,7 @@ function buildMockEvaluation(input: EvaluationPipelineInput): AiEvaluationOutput
     let rationale = "";
     const refs: string[] = [];
 
-    const isCorrectness =
-      tokens.has("correctness") ||
-      tokens.has("correct") ||
-      tokens.has("functional") ||
-      tokens.has("problem") ||
-      tokens.has("reliability") ||
-      tokens.has("invariants");
+    const isCorrectness = isCorrectnessDimension(dim.key);
     const isAiCollab =
       tokens.has("ai") ||
       tokens.has("prompt") ||
@@ -507,14 +535,23 @@ function buildMockEvaluation(input: EvaluationPipelineInput): AiEvaluationOutput
   };
 }
 
-function extractJsonObject(raw: string): unknown {
+export function extractJsonObject(raw: string): unknown {
   const trimmed = raw.trim();
   try {
     return JSON.parse(trimmed);
   } catch {
-    const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
-    if (!fenced) throw new SyntaxError("Model output is not valid JSON");
-    return JSON.parse(fenced[1].trim());
+    // Strip an outer markdown fence anchored at the start/end so embedded ``` inside rationale
+    // strings never truncate the JSON payload; fall back to outermost { ... } slice.
+    const outerFence = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(trimmed);
+    if (outerFence) {
+      return JSON.parse(outerFence[1].trim());
+    }
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start < 0 || end <= start) {
+      throw new SyntaxError("Model output is not valid JSON");
+    }
+    return JSON.parse(trimmed.slice(start, end + 1));
   }
 }
 
@@ -622,7 +659,9 @@ function normalizeAndValidateOutput(
     input.metrics.visibleStatus === "TIMEOUT" ||
     input.metrics.visibleStatus === "ERROR" ||
     input.metrics.visibleStatus === "UNAVAILABLE";
-  const tamperSignals = detectCandidateTamperSignals(input.snapshotFiles);
+  const editablePathSet = new Set(input.finalFilePaths);
+  const editableSnapshotFiles = input.snapshotFiles?.filter((f) => editablePathSet.has(f.path));
+  const tamperSignals = detectCandidateTamperSignals(editableSnapshotFiles);
   const mergedRisks = [
     ...rawOutput.risks,
     ...tamperSignals.filter((sig) => !rawOutput.risks.includes(sig)),
@@ -634,9 +673,7 @@ function normalizeAndValidateOutput(
     dimensions: input.rubric.map((dim) => {
       const item = byKey.get(dim.key)!;
       const check = verifyEvidenceRefs(item.evidenceRefs, input);
-      const tokens = tokenizeKey(dim.key);
-      const isCorrectnessDim =
-        tokens.has("correctness") || tokens.has("correct") || tokens.has("functional");
+      const isCorrectnessDim = isCorrectnessDimension(dim.key);
       // Deterministic safety cap: even for real LLM evaluators, an applicable hidden or
       // visible suite that timed out/errored cannot receive 4/4 correctness.
       const cappedScore =

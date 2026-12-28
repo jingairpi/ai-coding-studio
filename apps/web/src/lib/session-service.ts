@@ -90,7 +90,8 @@ export function toCandidateSessionDTO(
   session: InterviewSession & { codingModel?: { name: string; modelId: string } },
   files: WorkspaceFile[],
   aiMessages: AiMessage[],
-  visibleRuns: ExecutionRun[]
+  visibleRuns: ExecutionRun[],
+  legacyRunFilterBySeq?: Map<number, string>
 ) {
   const problemSnapshot = parseJsonWithSchema(session.problemSnapshotJson, ProblemSnapshotSchema);
   const aiPolicy = parseJsonWithSchema(session.aiPolicySnapshotJson, AiPolicySnapshotSchema);
@@ -213,11 +214,42 @@ export function toCandidateSessionDTO(
         durationMs: r.durationMs,
         stdout: r.stdout,
         stderr: r.stderr,
-        testNameFilter: r.testNameFilter ?? null,
+        testNameFilter: r.testNameFilter ?? legacyRunFilterBySeq?.get(r.seq) ?? null,
         testCases: JSON.parse(r.testCasesJson || "[]"),
         createdAt: r.createdAt.toISOString(),
       })),
   };
+}
+
+export async function loadLegacyRunFilterBySeq(
+  db: Pick<typeof prisma, "timelineEvent">,
+  sessionId: string,
+  visibleRuns: Pick<ExecutionRun, "testNameFilter">[]
+): Promise<Map<number, string> | undefined> {
+  if (!visibleRuns.some((r) => r.testNameFilter === null)) return undefined;
+  const runEvents = await db.timelineEvent.findMany({
+    where: { sessionId, type: "RUN_COMPLETED" },
+    select: { payloadJson: true },
+  });
+  const map = new Map<number, string>();
+  for (const evt of runEvents) {
+    try {
+      const p = JSON.parse(evt.payloadJson || "{}") as {
+        runSeq?: unknown;
+        testNameFilter?: unknown;
+      };
+      if (
+        typeof p.runSeq === "number" &&
+        typeof p.testNameFilter === "string" &&
+        p.testNameFilter.trim()
+      ) {
+        map.set(p.runSeq, p.testNameFilter);
+      }
+    } catch {
+      // ignore malformed historical payload
+    }
+  }
+  return map.size > 0 ? map : undefined;
 }
 
 export async function requireCandidateSession(): Promise<
@@ -1081,13 +1113,38 @@ export async function runEvaluationPipeline(
     const tamperWarnings = detectCandidateTamperSignals(
       frozenFiles.filter((f) => !f.readOnly).map((f) => ({ path: f.path, content: f.content }))
     );
+    const existingTamperDetails = new Set<string>();
+    for (const evt of session.timeline) {
+      if (evt.type !== "INTEGRITY_SIGNAL") continue;
+      try {
+        const p = JSON.parse(evt.payloadJson) as {
+          signal?: string;
+          detail?: string;
+          evaluationEpoch?: number;
+        };
+        if (
+          p.signal === "RUNNER_TAMPER" &&
+          p.detail &&
+          (p.evaluationEpoch === undefined || p.evaluationEpoch === evaluationEpoch)
+        ) {
+          existingTamperDetails.add(p.detail);
+        }
+      } catch {
+        // ignore
+      }
+    }
     for (const warning of tamperWarnings) {
+      if (existingTamperDetails.has(warning)) continue;
       await appendTimelineEvent({
         sessionId,
         type: "INTEGRITY_SIGNAL",
         actorRole: "SYSTEM",
         visibility: "INTERVIEWER_ONLY",
-        payload: { signal: "RUNNER_TAMPER", detail: warning },
+        payload: {
+          signal: "RUNNER_TAMPER",
+          evaluationEpoch,
+          detail: warning,
+        },
       });
     }
 

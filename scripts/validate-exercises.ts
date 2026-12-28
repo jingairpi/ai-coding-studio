@@ -16,6 +16,7 @@ import { executeInSandbox, resolveDefaultSandboxTimeoutMs } from "@ais/sandbox";
 import {
   assertCandidateCanWritePath,
   filterApplicableByPhases,
+  getProtectedUnrevealedPhaseFiles,
   normalizeAndValidateExercise,
   RubricTemplateSchema,
   type CodeFile,
@@ -122,10 +123,25 @@ async function main() {
     }
 
     // Verify every reference-solution file obeys runtime candidate writeability rules
+    // (cannot overwrite readOnly starter files, official visible/hidden tests, or readOnly phase files)
+    const protectedPhaseReadOnly = ex.hiddenPhases
+      .flatMap((ph) => ph.files)
+      .filter((f) => f.readOnly);
+    const allPhaseIds = new Set(ex.hiddenPhases.map((p) => p.id));
+    const unrevealedAtAllRevealed = getProtectedUnrevealedPhaseFiles(
+      ex.starterFiles,
+      ex.hiddenPhases,
+      allPhaseIds
+    );
     let refWriteError: string | null = null;
     for (const refFile of ex.referenceSolution) {
       try {
-        assertCandidateCanWritePath(refFile.path, ex.starterFiles, ex.hiddenTests, []);
+        assertCandidateCanWritePath(
+          refFile.path,
+          [...ex.starterFiles, ...protectedPhaseReadOnly],
+          [...ex.visibleTests, ...ex.hiddenTests],
+          unrevealedAtAllRevealed
+        );
       } catch (err) {
         refWriteError = err instanceof Error ? err.message : String(err);
         break;

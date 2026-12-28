@@ -746,5 +746,48 @@ describe("packages/sandbox — Python runner", () => {
     expect(res.totalCount).toBe(2);
     expect(res.testCases.find((c) => c.name.includes("test_two"))?.passed).toBe(false);
     expect(res.testCases.find((c) => c.name.includes("test_two"))?.error).toContain("Unexpected skipped test");
+
+    // SkipTest inside self.subTest() aggregates under parent test ID with a valid exact rerun ID
+    const subSkipTests = [
+      {
+        path: "tests/test_sub_skip.py",
+        content: [
+          "import unittest",
+          "class T(unittest.TestCase):",
+          "    def test_sub_skip(self):",
+          "        for i in (1, 2):",
+          "            with self.subTest(i=i):",
+          "                if i == 2:",
+          "                    raise unittest.SkipTest('subtest skip bypass')",
+          "                self.assertEqual(i, 1)",
+        ].join("\n"),
+        readOnly: true,
+      },
+    ];
+    const subSkipRes = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      workspaceFiles: [{ path: "sol.py", content: "x = 1\n", readOnly: false }],
+      testFiles: subSkipTests,
+    });
+    expect(subSkipRes.status).toBe("FAILED");
+    expect(subSkipRes.passedCount).toBe(0);
+    expect(subSkipRes.totalCount).toBe(1);
+    expect(subSkipRes.testCases).toHaveLength(1);
+    expect(subSkipRes.testCases[0].passed).toBe(false);
+    expect(subSkipRes.testCases[0].error).toContain("Unexpected skipped subtest");
+    expect(subSkipRes.testCases[0].name).not.toContain("(i=");
+
+    // Returned parent test ID must be directly rerunnable via exact testNameFilter
+    const subSkipRerun = await executeInSandbox({
+      language: "python",
+      mode: "local-fallback",
+      testNameFilter: subSkipRes.testCases[0].name,
+      workspaceFiles: [{ path: "sol.py", content: "x = 1\n", readOnly: false }],
+      testFiles: subSkipTests,
+    });
+    expect(subSkipRerun.status).toBe("FAILED");
+    expect(subSkipRerun.totalCount).toBe(1);
+    expect(subSkipRerun.testCases[0].name).toBe(subSkipRes.testCases[0].name);
   });
 });

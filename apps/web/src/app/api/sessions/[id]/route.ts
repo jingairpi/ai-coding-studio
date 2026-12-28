@@ -54,7 +54,13 @@ export async function GET(
       candidateEmail: session.candidateEmail,
       status: session.status,
       evaluationEpoch: session.evaluationEpoch,
-      inviteToken: decryptSecret(session.inviteTokenEncrypted),
+      inviteToken: (() => {
+        try {
+          return decryptSecret(session.inviteTokenEncrypted);
+        } catch {
+          return null;
+        }
+      })(),
       hasCandidateBinding: Boolean(session.candidateBindingHash),
       interviewer: session.interviewer,
       codingModel: session.codingModel,

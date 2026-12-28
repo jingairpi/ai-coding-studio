@@ -125,6 +125,12 @@ class AisTestResult(unittest.TestResult):
 
     def addSkip(self, test, reason):
         super().addSkip(test, reason)
+        parent = getattr(test, "test_case", None)
+        if parent is not None:
+            self._subtest_failures.setdefault(parent.id(), []).append(
+                f"Unexpected skipped subtest ({test.id()}): {reason}"
+            )
+            return
         tid = test.id()
         self._recorded.add(tid)
         self.cases.append({
@@ -396,6 +402,7 @@ const EXIT_PRELOAD = "data:text/javascript," + encodeURIComponent(
 );
 
 async function executeRun(exactTopTestName) {
+  globalThis.__aisForwardedStdoutBytes = globalThis.__aisForwardedStdoutBytes || 0;
   const localCases = [];
   const loadErrorItems = [];
   const reportedFiles = new Set();
@@ -459,17 +466,24 @@ async function executeRun(exactTopTestName) {
       execArgv: childExecArgv,
     });
 
-    let forwardedStdoutBytes = 0;
     const MAX_FORWARDED_STDOUT = 16384;
     for await (const event of stream) {
       const d = event.data;
       if (event.type === "test:stdout" && typeof d?.message === "string") {
         const sanitized = d.message.split("${marker}").join("[MARKER]");
-        const remaining = MAX_FORWARDED_STDOUT - forwardedStdoutBytes;
+        const remaining = MAX_FORWARDED_STDOUT - globalThis.__aisForwardedStdoutBytes;
         if (remaining > 0) {
-          const chunk = sanitized.slice(0, remaining);
-          forwardedStdoutBytes += Buffer.byteLength(chunk, "utf8");
-          process.stdout.write(chunk);
+          const buf = Buffer.from(sanitized, "utf8");
+          if (buf.length <= remaining) {
+            globalThis.__aisForwardedStdoutBytes += buf.length;
+            process.stdout.write(buf);
+          } else {
+            let cut = remaining;
+            while (cut > 0 && (buf[cut] & 0xc0) === 0x80) cut -= 1;
+            if (cut > 0) process.stdout.write(buf.subarray(0, cut));
+            globalThis.__aisForwardedStdoutBytes = MAX_FORWARDED_STDOUT;
+            process.stdout.write("\\n...[stdout truncated at 16 KiB]\\n");
+          }
         }
       } else if (event.type === "test:stderr" && typeof d?.message === "string") {
         for (const line of d.message.split(/\\r?\\n/)) {
@@ -628,7 +642,7 @@ const fitPayload = (p) => {
   p.cases = []; p.truncatedCases = ordered.length; p.loadErrors = p.loadErrors.slice(0, 4).map((m) => m.slice(0, 128));
   return JSON.stringify(p);
 };
-console.log("${marker}" + fitPayload({ passed, total, cases, loadErrors: effectiveLoadErrors }));
+process.stdout.write("\\n${marker}" + fitPayload({ passed, total, cases, loadErrors: effectiveLoadErrors }) + "\\n");
 process.exitCode = total > 0 && passed === total && effectiveLoadErrors.length === 0 ? 0 : 1;
 `.split("\n").map((l) => l.trim()).filter(Boolean).join("\n") + "\n";
 }

@@ -138,12 +138,19 @@ export async function POST(req: Request) {
       process.env.NODE_ENV === "production" &&
       process.env.AIS_ALLOW_TRUSTED_LOCAL_FALLBACK !== "true";
 
+    const hasUsableKey = (m: (typeof enabledModels)[number]) =>
+      Boolean(
+        m.encryptedApiKey ||
+          (m.apiKeyEnvVar && process.env[m.apiKeyEnvVar]?.trim()) ||
+          m.provider === "MOCK"
+      );
+
     const pickDefault = (role: "CODING" | "EVALUATOR") => {
       const eligible = enabledModels.filter(
         (m) => m.roleScope === role || m.roleScope === "BOTH"
       );
-      const nonMock = eligible.find((m) => m.provider !== "MOCK");
-      return nonMock ?? eligible[0] ?? null;
+      const nonMockReady = eligible.find((m) => m.provider !== "MOCK" && hasUsableKey(m));
+      return nonMockReady ?? eligible.find((m) => m.provider === "MOCK") ?? eligible[0] ?? null;
     };
 
     const defaultCoding = pickDefault("CODING");

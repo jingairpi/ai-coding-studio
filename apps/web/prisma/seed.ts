@@ -86,12 +86,12 @@ async function main() {
   });
 
   await prisma.modelProfile.upsert({
-    where: { name: "GPT-4.1 (OpenAI)" },
+    where: { name: "GPT-6 Luna (OpenAI)" },
     update: {},
     create: {
-      name: "GPT-4.1 (OpenAI)",
+      name: "GPT-6 Luna (OpenAI)",
       provider: "OPENAI",
-      modelId: "gpt-4.1",
+      modelId: "gpt-6-luna",
       roleScope: "BOTH",
       apiKeyEnvVar: "OPENAI_API_KEY",
       temperature: 0.2,
@@ -120,12 +120,12 @@ async function main() {
   });
 
   await prisma.modelProfile.upsert({
-    where: { name: "Gemini 2.5 Flash (Google)" },
+    where: { name: "Gemini 3.5 Flash-Lite (Google)" },
     update: {},
     create: {
-      name: "Gemini 2.5 Flash (Google)",
+      name: "Gemini 3.5 Flash-Lite (Google)",
       provider: "GOOGLE",
-      modelId: "gemini-2.5-flash",
+      modelId: "gemini-3.5-flash-lite",
       roleScope: "BOTH",
       apiKeyEnvVar: "GOOGLE_GENERATIVE_AI_API_KEY",
       temperature: 0.2,

@@ -64,8 +64,10 @@ jobs:
 
       - name: Verify idempotent exercise sync
         run: |
-          npm run exercises:sync -- --dry-run
           npm run exercises:sync
+          sync_out="$(npm run exercises:sync)"
+          echo "$sync_out"
+          echo "$sync_out" | grep -q "0 created, 0 updated"
 
       - name: Production Next.js build
         run: npm run build

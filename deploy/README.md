@@ -24,19 +24,21 @@ Open `http://localhost:3100`.
 > **Security Note**: Single-VM Docker Compose mounts `/var/run/docker.sock` so the container can spawn isolated sibling sandbox containers via `docker-cli`. Pre-pull the language images on the host (`python:3.12-alpine`, `node:22-alpine`, `golang:1.23-alpine`). Production cookies are marked `Secure`, so expose Docker Compose behind a TLS reverse proxy (Caddy/Traefik/Cloud LB) whenever accessed over a non-localhost IP/hostname. For Kubernetes clusters, **never** mount `docker.sock` — use the native `deploy/k8s/` ephemeral Pod runner below.
 
 ```bash
-# Generate strong secrets ONCE and persist them in .env.compose (do NOT regenerate on restarts,
-# or existing Postgres credentials and encrypted API keys / invite tokens will become unreadable)
+# Generate strong secrets ONCE and persist them in .env.compose (gitignored & dockerignored;
+# do NOT regenerate on restarts, or existing Postgres credentials and encrypted secrets break)
 if [ ! -f .env.compose ]; then
-  cat > .env.compose <<EOF
+  (
+    umask 077
+    cat > .env.compose <<EOF
 POSTGRES_PASSWORD=$(openssl rand -hex 16)
 SESSION_SECRET=$(openssl rand -hex 32)
 APP_ENCRYPTION_KEY=$(openssl rand -hex 32)
 BOOTSTRAP_ADMIN_EMAIL=admin@company.dev
-BOOTSTRAP_ADMIN_PASSWORD=ReplaceWithStrongAdminPassword!
+BOOTSTRAP_ADMIN_PASSWORD=$(openssl rand -base64 24)
 DOCKER_GID=$(stat -c '%g' /var/run/docker.sock 2>/dev/null || stat -f '%g' /var/run/docker.sock)
 AIS_SANDBOX_TMPDIR=/tmp/ais-sandbox
 EOF
-  chmod 600 .env.compose
+  )
 fi
 mkdir -p /tmp/ais-sandbox && chmod 1777 /tmp/ais-sandbox
 
@@ -86,4 +88,4 @@ After initial sign-in as the bootstrapped Admin, configure an enabled real LLM m
    # In a second terminal:
    curl http://127.0.0.1:3100/api/health
    ```
-   Confirm your CNI enforces `NetworkPolicy` (e.g., Cilium, Calico, GKE Dataplane, AWS VPC CNI) so `ais-sandbox/sandbox-deny-all` blocks all egress from candidate Pods. Note that community Ingress NGINX maintenance ended in March 2026 — replace `deploy/k8s/06-ingress.yaml` with your cluster's maintained Ingress or Gateway API controller (preserving sticky session affinity and SSE streaming timeouts). For ongoing production releases using versioned migrations instead of `db push`, generate and commit migrations against a staging PostgreSQL instance (`PRISMA_PROVIDER=postgresql node scripts/prisma-prepare.mjs && npx prisma migrate dev --schema=apps/web/prisma/schema.prisma --name init`), baseline any database previously created with `db push` (`node /opt/prisma-cli/node_modules/prisma/build/index.js migrate resolve --applied <initial_migration> --schema=apps/web/prisma/schema.prisma`), and run `node /opt/prisma-cli/node_modules/prisma/build/index.js migrate deploy --schema=apps/web/prisma/schema.prisma` in `04b-db-init-job.yaml`.
+   Confirm your CNI enforces `NetworkPolicy` (e.g., Cilium, Calico, GKE Dataplane, AWS VPC CNI) so `ais-sandbox/sandbox-deny-all` blocks all egress from candidate Pods. Note that community Ingress NGINX maintenance ended in March 2026 — replace `deploy/k8s/06-ingress.yaml` with your cluster's maintained Ingress or Gateway API controller (preserving sticky session affinity and SSE streaming timeouts). For ongoing production releases using versioned migrations instead of `db push`, first generate a baseline migration from the **pre-upgrade** schema that already exists in production, mark only that baseline as applied (`node /opt/prisma-cli/node_modules/prisma/build/index.js migrate resolve --applied <baseline_migration> --schema=apps/web/prisma/schema.prisma`), then generate a separate incremental migration for any new schema changes (such as `ALTER TABLE "ExecutionRun" ADD COLUMN "testNameFilter" TEXT;`) against a staging PostgreSQL instance (`PRISMA_PROVIDER=postgresql node scripts/prisma-prepare.mjs && npx prisma migrate dev --schema=apps/web/prisma/schema.prisma --name <change>`), and execute `node /opt/prisma-cli/node_modules/prisma/build/index.js migrate deploy --schema=apps/web/prisma/schema.prisma` in `04b-db-init-job.yaml` before rolling out the new application image.

@@ -120,6 +120,20 @@ test.describe("AI Interview Studio — Full End-to-End Computer-Use Validation",
       expect(pyOption).toBeTruthy();
       await problemSelect.selectOption(pyOption!);
 
+      // Explicitly select deterministic Built-in Mock models so local cloud API keys never incur live LLM calls during E2E
+      const codingMockVal = await interviewerPage
+        .getByTestId("create-coding-model-select")
+        .locator("option", { hasText: "Studio Mock Coder" })
+        .first()
+        .getAttribute("value");
+      const evalMockVal = await interviewerPage
+        .getByTestId("create-evaluator-model-select")
+        .locator("option", { hasText: "Studio Mock Coder" })
+        .first()
+        .getAttribute("value");
+      if (codingMockVal) await interviewerPage.getByTestId("create-coding-model-select").selectOption(codingMockVal);
+      if (evalMockVal) await interviewerPage.getByTestId("create-evaluator-model-select").selectOption(evalMockVal);
+
       const [createRes] = await Promise.all([
         interviewerPage.waitForResponse(
           (r) => r.url().includes("/api/sessions") && r.request().method() === "POST"
@@ -369,6 +383,19 @@ test.describe("AI Interview Studio — Full End-to-End Computer-Use Validation",
       expect(tsOption).toBeTruthy();
       await problemSelect.selectOption(tsOption!);
 
+      const codingMockVal = await staffPage
+        .getByTestId("create-coding-model-select")
+        .locator("option", { hasText: "Studio Mock Coder" })
+        .first()
+        .getAttribute("value");
+      const evalMockVal = await staffPage
+        .getByTestId("create-evaluator-model-select")
+        .locator("option", { hasText: "Studio Mock Coder" })
+        .first()
+        .getAttribute("value");
+      if (codingMockVal) await staffPage.getByTestId("create-coding-model-select").selectOption(codingMockVal);
+      if (evalMockVal) await staffPage.getByTestId("create-evaluator-model-select").selectOption(evalMockVal);
+
       const [createRes] = await Promise.all([
         staffPage.waitForResponse(
           (r) => r.url().includes("/api/sessions") && r.request().method() === "POST"
@@ -479,6 +506,18 @@ test.describe("AI Interview Studio — Full End-to-End Computer-Use Validation",
         await page.getByTestId("open-create-session-modal").click();
         await page.getByTestId("create-candidate-name").fill(candidateName);
         await page.getByTestId("create-candidate-email").fill(email);
+        const codingMockVal = await page
+          .getByTestId("create-coding-model-select")
+          .locator("option", { hasText: "Studio Mock Coder" })
+          .first()
+          .getAttribute("value");
+        const evalMockVal = await page
+          .getByTestId("create-evaluator-model-select")
+          .locator("option", { hasText: "Studio Mock Coder" })
+          .first()
+          .getAttribute("value");
+        if (codingMockVal) await page.getByTestId("create-coding-model-select").selectOption(codingMockVal);
+        if (evalMockVal) await page.getByTestId("create-evaluator-model-select").selectOption(evalMockVal);
         const [res] = await Promise.all([
           page.waitForResponse(
             (r) => r.url().includes("/api/sessions") && r.request().method() === "POST"

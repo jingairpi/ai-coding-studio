@@ -9,7 +9,8 @@ apps/web/prisma/*.db-journal
 apps/web/prisma/*.db-shm
 apps/web/prisma/*.db-wal
 .env
-.env.local
+.env.*
+!.env.example
 .DS_Store
 *.log
 *.tsbuildinfo

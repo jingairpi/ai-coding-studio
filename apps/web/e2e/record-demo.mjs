@@ -197,7 +197,7 @@ async function assembleFinalMedia(clips) {
 
   const palRes = spawnSync(
     "ffmpeg",
-    ["-y", "-i", mp4Out, "-vf", "fps=6,scale=880:-1:flags=lanczos,palettegen=max_colors=128:stats_mode=diff", "-update", "1", "-frames:v", "1", palettePath],
+    ["-y", "-i", mp4Out, "-vf", "fps=6,scale=800:-1:flags=lanczos,palettegen=max_colors=128:stats_mode=diff", "-update", "1", "-frames:v", "1", palettePath],
     { stdio: "inherit" }
   );
   if (palRes.status !== 0) throw new Error("ffmpeg palettegen failed");
@@ -211,7 +211,7 @@ async function assembleFinalMedia(clips) {
       "-i",
       palettePath,
       "-lavfi",
-      "fps=6,scale=880:-1:flags=lanczos[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle",
+      "fps=6,scale=800:-1:flags=lanczos[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle",
       gifOut,
     ],
     { stdio: "inherit" }

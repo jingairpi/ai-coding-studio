@@ -33,7 +33,7 @@ Recorded via Playwright Computer-Use across **Admin**, **Interviewer**, and **Ca
 
 ## Quick Start
 
-> **Prerequisites**: `Node.js >= 22`, plus `Python 3` and `Go` (or Docker Engine) to run `npm run exercises:validate`. For Playwright E2E tests, install Chromium once via `npx playwright install chromium`.
+> **Prerequisites**: `Node.js` matching `package.json` `engines` (`^22.12.0 || ^24.0.0 || >=26.0.0`), plus `Python 3` and `Go` (or Docker Engine) to run `npm run exercises:validate`. For Playwright E2E tests, install Chromium once via `npx playwright install chromium`.
 
 ```bash
 # 1. Install dependencies

@@ -1418,4 +1418,36 @@ describe("packages/sandbox — Node / TypeScript runner", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("frames result marker cleanly after unterminated stdout, large stdout, and multibyte UTF-8 output", async () => {
+    const scenarios = [
+      {
+        name: "unterminated stdout without trailing newline",
+        code: 'import test from "node:test";\ntest("no_nl", () => { process.stdout.write("done"); });\n',
+        expectInStdout: "done",
+      },
+      {
+        name: "20 KiB stdout bounded cleanly with truncation notice",
+        code: 'import test from "node:test";\ntest("big_out", () => { process.stdout.write("A".repeat(20_480)); });\n',
+        expectInStdout: "[stdout truncated at 16 KiB]",
+      },
+      {
+        name: "multibyte UTF-8 stdout truncated safely on code-point boundaries",
+        code: 'import test from "node:test";\ntest("utf8_out", () => { process.stdout.write("🚀".repeat(5_000)); });\n',
+        expectInStdout: "[stdout truncated at 16 KiB]",
+      },
+    ];
+    for (const sc of scenarios) {
+      const res = await executeInSandbox({
+        language: "typescript",
+        mode: "local-fallback",
+        workspaceFiles: [{ path: "app.ts", content: "export const ok = true;\n", readOnly: false }],
+        testFiles: [{ path: "tests/stdout_framing.test.ts", content: sc.code, readOnly: true }],
+      });
+      expect(res.status, sc.name).toBe("PASSED");
+      expect(res.passedCount, sc.name).toBe(1);
+      expect(res.totalCount, sc.name).toBe(1);
+      expect(res.stdout, sc.name).toContain(sc.expectInStdout);
+    }
+  });
 });
